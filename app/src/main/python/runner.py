@@ -41,28 +41,55 @@ def _open_log_file():
 class _Stream(io.TextIOBase):
     """把 print 的内容同时转发到 App 日志区、logcat 和文件。"""
 
+    #: 未成行的残余内容，等换行再一起发
+    _buf = ""
+
     def writable(self):
         return True
 
     def write(self, text):
-        if text:
-            message = str(text)
-            try:
-                _Bridge.log(message)
-            except BaseException:
-                pass
-            try:
-                _Log.i(_LOG_TAG, message.rstrip("\n"))
-            except BaseException:
-                pass
-            try:
-                if _log_file is not None:
-                    _log_file.write(message)
-            except BaseException:
-                pass
-        return len(text) if text else 0
+        if not text:
+            return 0
+        # print(a, b) 会分多次 write（"a" / " " / "b" / "\n"），如果每次都直接
+        # 落日志，一行输出会被拆成好几条、顺序还乱。这里按行缓冲，攒够一整行再发。
+        try:
+            self._buf += str(text)
+            if "\n" in self._buf or "\r" in self._buf:
+                parts = self._buf.replace("\r", "\n").split("\n")
+                self._buf = parts.pop()
+                for line in parts:
+                    self._emit(line)
+            elif len(self._buf) > 8192:   # 长时间不换行的进度输出，别无限攒
+                self._emit(self._buf)
+                self._buf = ""
+        except BaseException:
+            pass
+        return len(text)
+
+    def _emit(self, message):
+        if not message:
+            return
+        try:
+            _Bridge.log(message)
+        except BaseException:
+            pass
+        try:
+            _Log.i(_LOG_TAG, message)
+        except BaseException:
+            pass
+        try:
+            if _log_file is not None:
+                _log_file.write(message + "\n")
+        except BaseException:
+            pass
 
     def flush(self):
+        try:
+            if self._buf:
+                self._emit(self._buf)
+                self._buf = ""
+        except BaseException:
+            pass
         try:
             if _log_file is not None:
                 _log_file.flush()

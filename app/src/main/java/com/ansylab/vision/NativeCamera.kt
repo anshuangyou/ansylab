@@ -16,6 +16,27 @@ import java.nio.ByteBuffer
  */
 object NativeCamera {
 
+    /** 试 dlopen 一个 .so：成功返回空串，失败返回 dlerror 文本（NPU 诊断用）。 */
+    @JvmStatic
+    external fun dlopenTest(path: String): String
+
+    /**
+     * 用绝对路径把 .so 抢先进进程（RTLD_GLOBAL）。
+     *
+     * QNN 内部按 soname 加载 stub，厂商 ROM 里有同名库时会被抢先命中；
+     * 预加载我们那份可以让版本严格对齐。成功返回空串。
+     */
+    @JvmStatic
+    external fun preloadLib(path: String): String
+
+    /** QNN 自检：dlopen 后端 + 取 providers，返回一行诊断文本。 */
+    @JvmStatic
+    external fun qnnSelfTest(dir: String): String
+
+    /** 设置进程环境变量（Java 层改不了 env，只能走 native）。 */
+    @JvmStatic
+    external fun setEnv(name: String, value: String): Boolean
+
     /**
      * 相机线程调用：把这一帧借给 native，不拷贝像素。
      *

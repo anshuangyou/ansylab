@@ -22,6 +22,9 @@ object PyBridge {
         cameraRef = camera
     }
 
+    /** 当前 Activity（可能为空）；给需要 Context 的模块用。 */
+    fun appContext(): MainActivity? = activityRef?.get()
+
     // ------------------------------------------------------------------ 相机
 
     @JvmStatic
@@ -125,6 +128,20 @@ object PyBridge {
                 f.appendText(text.trimEnd() + "\n")
             } catch (_: Throwable) {
             }
+            // 日志根目录在内部存储时，再镜像一份到 /sdcard/Android/data/<包名>/files/ansylab.log。
+            // 远程排障就靠它：不用调试包、不用 root，让用户把文件发过来即可。
+            if (!Storage.isExternal(ctx)) mirrorExternal(ctx, text)
+        }
+    }
+
+    /** 外部目录里的日志镜像，方便 adb / 文件管理器直接取。 */
+    private fun mirrorExternal(ctx: MainActivity, text: String) {
+        try {
+            val dir = ctx.getExternalFilesDir(null) ?: return
+            val f = java.io.File(dir, "ansylab.log")
+            if (f.length() > 4L * 1024 * 1024) f.delete()
+            f.appendText(text.trimEnd() + "\n")
+        } catch (_: Throwable) {
         }
     }
 
@@ -340,6 +357,13 @@ object PyBridge {
         o.put("rx", SerialPortManager.bytesReceived)
         o.put("tx", SerialPortManager.bytesSent)
         o.put("pending", SerialPortManager.available())
+        o.put("put", SerialPortManager.putBytes)
+        o.put("take", SerialPortManager.takenBytes)
+        o.put("gapMax", SerialPortManager.maxGapMs)
+        o.put("gapAvg", if (SerialPortManager.gapN > 0) SerialPortManager.gapSumMs / SerialPortManager.gapN else 0.0)
+        o.put("gapBig", SerialPortManager.gapBig)
+        o.put("gapN", SerialPortManager.gapN)
+        o.put("drop", SerialPortManager.droppedBytes)
         o.put("error", SerialPortManager.lastError)
         return o.toString()
     }
@@ -518,6 +542,33 @@ object PyBridge {
     /** 模型自检：返回 key=value; 形式的探测结果（测试用）。 */
     @JvmStatic
     fun probeModel(path: String): String = ModelProbe.probe(path)
+
+    /**
+     * NPU 排障：把 QNN 配置阶梯整条跑一遍，返回多行报告（测试用）。
+     *
+     * 换机型后 NPU 起不来时，跑它比看一行错误有用得多。
+     */
+    @JvmStatic
+    fun yoloDiag(path: String): String = YoloSession.diag(path)
+
+    /** NPU 快速体检：不建会话，只报环境（SoC / 架构 / skel / 自检）。 */
+    @JvmStatic
+    fun npuQuick(): String = NpuInfo.quickReport()
+
+    /**
+     * 外部可访问目录（/sdcard/Android/data/<包名>/files）。
+     *
+     * 给「把报告存成文件发给别人」用：不需要权限，文件管理器也看得到。
+     */
+    @JvmStatic
+    fun externalFilesDir(): String {
+        val ctx = activityRef?.get() ?: return ""
+        return try {
+            ctx.getExternalFilesDir(null)?.absolutePath ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 
     /** 控件内容版本号（任何变化都会递增），网页推送用来判断是否需要重建 JSON。 */
     @JvmStatic

@@ -8,6 +8,21 @@ Android 上的**相机 + NPU + 传感器 + 串口**实验平台。
 
 参考设备：nubia NX769J（骁龙 8 Gen 3 / SM8650 / Hexagon V75），Android 16。
 
+**NPU 支持范围**
+
+设计目标是覆盖骁龙 888 及以上（Hexagon V68 / V69 / V73 / V75 / V79 / V81，
+对应 888 ~ 8 Elite Gen 5），六档 HTP skel 与 stub 都随包发布。
+
+但手边没有别的测试机，**实际只在这两台机器上跑过**：
+
+| 机型 | SoC | Hexagon | 系统 | 结果 |
+|---|---|---|---|---|
+| nubia NX769J | SM8650（8 Gen 3） | V75 | Android 16 | 30 fps |
+| vivo V2408A | SM8750（8 Elite） | V79 | Android 16 | 30 fps |
+
+V68 / V69 / V73（888、8 Gen 1、8 Gen 2）尚未实测。装到这些机器上如果 NPU 没起来，
+程序会自动回退 CPU（脚本照常跑，只是慢），并可用 `tools/demo_npu` 一键诊断定位。
+
 | 项 | 值 |
 |---|---|
 | 最低系统 | Android 11（API 30） |
@@ -18,7 +33,6 @@ Android 上的**相机 + NPU + 传感器 + 串口**实验平台。
 **目录**
 
 - [它解决什么问题](#它解决什么问题)
-- [界面预览](#界面预览)
 - [运行机制](#运行机制)
 - [二次开发](#二次开发)
 - [1. 技术栈](#1-技术栈) · [2. 目录结构](#2-目录结构) · [3. 快速开始](#3-快速开始) · [4. 界面](#4-界面) · [5. 程序apps](#5-程序apps) · [6. 数据目录](#6-数据目录)
@@ -60,33 +74,13 @@ while ansylab.running():
 | 能力 | 说明 |
 |---|---|
 | 相机 | CameraX 取帧，零拷贝到 Python，支持多摄像头、固定帧率、对焦模式、闪光灯 |
-| NPU | ONNX Runtime + QNN EP，Hexagon HTP 上运行，覆盖骁龙 888 ~ 8 Elite Gen 5 |
+| NPU | ONNX Runtime + QNN EP，Hexagon HTP 上运行；设计覆盖骁龙 888 ~ 8 Elite Gen 5，实测 8 Gen 3 / 8 Elite |
 | 显示 | `AHardwareBuffer` 零拷贝上屏，支持等比留边 / 铺满 / 裁切 |
 | 控件 | 18 种控件（滑块、下拉、摇杆、折线图、图片……），分固定区与折叠区 |
 | 传感器 | 加速度、陀螺仪、磁力计、旋转矢量、欧拉角，可调采样率 |
 | 串口 | USB 转串口（CH340/CP210x/FTDI/PL2303），文本与 HEX |
 | 网页 | 局域网内浏览器看画面、操作控件、截图录制，无额外依赖 |
 | 脚本管理 | 程序以目录形式存放，支持导入、排序、卸载，无需重新构建 |
-
----
-
-## 界面预览
-
-| 主页 | 目标检测（NPU 30 fps） |
-|---|---|
-| ![主页](docs/screenshots/home.jpg) | ![yolo](docs/screenshots/yolo.jpg) |
-
-| 姿态曲线 | 串口助手 |
-|---|---|
-| ![imu](docs/screenshots/imu.jpg) | ![serial](docs/screenshots/serial.jpg) |
-
-| 控件总览 | 设置页 |
-|---|---|
-| ![widget](docs/screenshots/widget.jpg) | ![settings](docs/screenshots/settings.jpg) |
-
-网页控制台（浏览器访问，无需安装 App）：
-
-![网页控制台](docs/screenshots/web-console.png)
 
 ---
 
@@ -233,7 +227,6 @@ app/src/main/
 app/src/main/assets/demo/  内置示例程序（首次启动释放到 apps/）
 tools/                     模型转换、数据集转换、量化
   model_convert/           .pt → .onnx 转换
-docs/screenshots/          界面截图（README 引用）
 .agent/                    临时脚本与示例源码（不参与构建，已 gitignore）
 wheels/                    离线 pip 依赖
 ```
@@ -277,6 +270,25 @@ release 使用 `keystore/ansylab.jks` 签名（凭据在 `keystore/keystore.prop
 
 ```kotlin
 maven { url = uri("https://jitpack.io") }
+```
+
+### QNN 运行库（新克隆必看）
+
+`app/src/main/jniLibs/arm64-v8a/` 里的 Qualcomm 库**不在仓库里**（体积大 + 非开源）。
+缺了它们 Gradle 不会报错，但 APK 里没有 `libQnnHtp.so`，YOLO 会静默回退 CPU。
+
+```bash
+QNN_SDK_ROOT=/path/to/qairt bash tools/stage_qnn_libs.sh
+```
+
+需要六档 skel/stub（V68/V69/V73/V75/V79/V81）和 `libQnnHtpPrepare.so`
+（设备端编译图必需，删了会明显变慢）。换库之后必须 `:app:clean`：
+Gradle 的增量构建对 `.so` 替换不可靠。
+
+启动日志第一行会打印实际带了哪几档：
+
+```
+[app] Hexagon V75 / 随包 skel V68,V69,V73,V75,V79,V81 / 库 已打包
 ```
 
 ---
@@ -722,8 +734,24 @@ info = ansylab.probe_model("/path/model.onnx")
 | `result` | 含义 |
 |---|---|
 | `ok` | QNN 接管全部节点，推理成功 |
-| `strict_fail` | QNN 认领不全，图被分段 |
+| `strict_fail` | 会话建不起来：可能是 QNN 后端没启动，也可能是图被分段 |
 | `run_fail` | 会话建立成功但执行失败 |
+
+`strict_fail` 有两种完全不同的原因，用 `npu_diag` 区分：
+
+```python
+print(ansylab.npu_diag("/path/model.onnx"))
+# soc=SM8650 arch=V75 socModel=57 page=4KB 随包=V68,V69,V73,V75,V79,V81
+# adsp=set htp=ok sys=ok getProviders rc=0 n=1 page=4KB
+# auto: ok 1868ms
+# auto+noProf: ok 2845ms
+# ...
+# diag_arch=68: ok 2997ms
+# diag_坏路径(应失败): 失败(Error code - ORT_FAIL - message: This session contains ...)
+```
+
+它会把 QNN 配置阶梯逐条跑一遍并列出成败，最后一条故意用不存在的库路径，
+用来确认「彻底失败时」的报错长什么样。换机型后 NPU 起不来，先跑这个。
 
 模型要求见第 8 节。
 
@@ -791,7 +819,26 @@ NPU 通过 ONNX Runtime 的 QNN EP 执行，模型图必须满足以下条件：
 | 输出 | float32 | 非 float 类型无法传回 Python |
 
 **判定方法**：建会话时设置 `session.disable_cpu_ep_fallback=1`。
-会话建立成功即可整图接管；报 `graph nodes assigned to the default CPU EP` 则表示会被分段。
+会话建立成功即可整图接管。
+
+注意：报 `graph nodes assigned to the default CPU EP` 有两种可能——
+QNN EP 根本没起来（后端/设备初始化失败），或图只被认领了一部分。
+实测把 `backend_path` 指向不存在的文件，报错与「图被分段」一字不差，
+所以**不能拿这一句当模型不兼容的证据**，先跑 `ansylab.npu_diag()` 看
+`htp=` / `skel=` 和每组配置的成败。
+
+**跨机型**（骁龙 888 及以上）：
+
+| 项 | 说明 |
+|---|---|
+| `htp_arch` | 只认数字（`68`/`69`/`73`/`75`/`79`/`81`），写 `v75` 会被判 `Invalid HTP architecture` |
+| `soc_model` | 只认数字编号（SM8650 = 57），不是 `SM8650` 字符串 |
+| 默认策略 | 不写 `htp_arch`/`soc_model`，让 QNN 自己按 DSP 判断，跨机型最稳 |
+| 兜底 | 显式架构 → soc_model → 关 fp16 → 默认性能模式 → VTCM 压到 4 MB → `htp_arch=68`（低档图向前兼容） |
+| 建会话后自检 | NPU 会话建好先拿零输入跑一次，6033/1007 这类只在执行时暴露的错误当场就能发现并换下一组 |
+| skel 从哪读 | Hexagon skel 是 **DSP 侧 fastrpc 打开**的，不是 App dlopen。所以拷一份到 `<filesDir>/ansylab/qnn`、放开读权限、排在 `ADSP_LIBRARY_PATH` 最前——绕开「DSP 读不到 nativeLibraryDir」和「厂商同名 skel 顶掉」 |
+| stub 由谁加载 | `libQnnHtpV*Stub.so` 是 `libQnnHtp.so` 按 soname 找的，厂商 `/vendor/lib64` 有同名库就会抢先命中。启动时用绝对路径先把自己那份推进进程（日志 `stub 预载：ok`） |
+| 实机结果 | 只验过 V75（SM8650）与 V79（SM8750），均 30 fps；V68/V69/V73 无机器可测 |
 
 **兼容性**
 
@@ -1005,7 +1052,9 @@ python tools/model_convert/convert.py runs/detect/train/weights/best.pt \
 | `apps/widget` | 全部控件演示（固定区与折叠区各一份） |
 | `apps/imu` | 姿态曲线：加速度 / 角速度 / 欧拉角，固定量程 + 10 秒窗口，可调采样率、暂停清零、导出 CSV |
 
-其中 `serial` / `yolo` / `imu` / `widget` 预置在 APK 内（`assets/demo/`），首次启动释放到 `apps/`；
+其中 `serial` / `yolo` / `imu` / `widget` 预置在 APK 内（`assets/demo/`），
+按单个程序增量释放到 `apps/`：老用户升级后只会补上新增的那几个，已存在的绝不覆盖，
+删掉的也不会再冒出来；
 `mouse` 仅为示例源码，需自行导入。自定义程序用主页「+」导入，或通过 adb 拷贝到 `files/ansylab/apps/<名字>/`。
 
 ---
@@ -1024,12 +1073,32 @@ adb shell am start -n com.ansylab.vision/.MainActivity \
 日志：
 
 ```bash
-adb shell run-as com.ansylab.vision cat files/ansylab/logs/last_run.log   # Python 输出
-adb shell run-as com.ansylab.vision cat files/ansylab/logs/native.log     # Kotlin / 相机 / 串口
+# release 包不能 run-as，Kotlin/Python 日志都会镜像到外部目录，直接 cat 即可
+adb shell cat /sdcard/Android/data/com.ansylab.vision/files/ansylab.log
+
+# 调试包可以进私有目录，Python 的 print 在这里
+adb shell run-as com.ansylab.vision cat files/ansylab/logs/last_run.log
 ```
 
-设备 logcat 输出有限，问题定位以这两个文件为主。
+外部镜像存在的原因是远程排障：测试者装的是 release 包、设备没 root，
+以前只能靠截图设置页，现在让他把 `ansylab.log` 发过来就行。
+
+设备 logcat 输出有限（部分机型主缓冲直接是空的），问题定位以这两个文件为主。
 批量探测、性能测量、串口联调等临时脚本放在 `.agent/tools/`（不随仓库构建）。
+
+NPU 起不来时，有两种排障方式：
+
+`tools/demo_npu/` 是一个**不预装**的诊断程序（界面版）。压成 zip 后在主页「+」导入，
+点「一键完整诊断」就能看到本机 SoC / 架构 / 随包 skel / 自检结果 / 每档 QNN 配置的成败，
+还能把报告存成文件发出来。适合把 APK 发给不会用 adb 的人。
+
+命令行版（不用装东西）：
+
+```bash
+adb push tools/npu_diag.py /sdcard/Android/data/com.ansylab.vision/files/
+adb shell am start -n com.ansylab.vision/.MainActivity \
+    -e script /sdcard/Android/data/com.ansylab.vision/files/npu_diag.py -e autorun true
+```
 
 串口电脑端联调：
 
@@ -1052,6 +1121,7 @@ powershell -File .agent/tools/serial_listen.ps1 -Port COM10 -Seconds 20
 | 模型须整图可接管 | 见第 8 节；分段会导致 HTP 执行失败 |
 | 无 context 缓存 | 每次启动重新编译图，1.5–6 秒 |
 | APK 体积 | 约 140 MB（HTP skel 66 MB + Python 运行时与库 45 MB + 内置示例 12 MB） |
+| NPU 机型覆盖 | 设计支持骁龙 888 以上；实测只有 8 Gen 3（V75）与 8 Elite（V79），V68/V69/V73 未验证 |
 
 ---
 
@@ -1066,7 +1136,7 @@ powershell -File .agent/tools/serial_listen.ps1 -Port COM10 -Seconds 20
 |---|---|
 | 本项目源码（Kotlin / Python / 脚本） | **AGPL-3.0** |
 | `assets/demo/yolo/yolov8n.onnx` | AGPL-3.0（Ultralytics 预训练权重导出） |
-| Qualcomm QNN 运行库（随 ORT AAR 打包） | Qualcomm AI Engine Direct SDK 许可，非开源 |
+| Qualcomm QNN 运行库（`app/src/main/jniLibs/`，来自 QNN/QAIRT SDK，不随仓库分发） | Qualcomm AI Engine Direct SDK 许可，非开源 |
 | 第三方依赖 | MIT / Apache-2.0 / BSD / PSF，见第 1 节 |
 
 AGPL-3.0 的主要义务：

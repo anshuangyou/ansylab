@@ -14,15 +14,92 @@ import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * USB 转串口（CH340/CH341/CH343、CP210x、FTDI、PL2303 等）。
  *
- * 读数据走 SerialInputOutputManager 的后台线程，收到的字节先进队列，
- * Python 侧 `Serial.read()` 从队列里取 —— 和相机/IMU 一样是「Kotlin 收、Python 轮询」。
+ * 读数据走 SerialInputOutputManager 的后台线程，收到的字节先进环形缓冲，
+ * Python 侧 `Serial.read()` 从缓冲里取 —— 和相机/IMU 一样是「Kotlin 收、Python 轮询」。
  */
 object SerialPortManager {
+
+    /**
+     * 字节环形缓冲。
+     *
+     * 之前用 ConcurrentLinkedQueue<Byte> 逐字节入队：每个字节装箱、挂链表节点，
+     * 10 KB/s 就是每秒上万个对象；更糟的是 available() 调 queue.size()，
+     * 而 ConcurrentLinkedQueue.size() 是 O(n) 遍历 —— 脚本每 5 ms 轮询一次，
+     * 等于持续在链表上走一遍。这里改成预分配 byte[]，入队/出队都是 System.arraycopy。
+     */
+    private class ByteRing(private val capacity: Int = 256 * 1024) {
+        private val buf = ByteArray(capacity)
+        private var head = 0
+        private var count = 0
+
+        /** 缓冲满时丢弃的最旧字节数。 */
+        var dropped: Long = 0
+            private set
+
+        /** 累计写入字节数（用来和 USB 计数对账）。 */
+        var putBytes: Long = 0
+            private set
+
+        var takenBytes: Long = 0
+            private set
+
+        @Synchronized
+        fun put(data: ByteArray) {
+            if (data.isEmpty()) return
+            putBytes += data.size
+            if (data.size >= capacity) {
+                System.arraycopy(data, data.size - capacity, buf, 0, capacity)
+                head = 0
+                count = capacity
+                dropped += (data.size - capacity).toLong()
+                return
+            }
+            val tail = (head + count) % capacity
+            val first = minOf(data.size, capacity - tail)
+            System.arraycopy(data, 0, buf, tail, first)
+            if (first < data.size) {
+                System.arraycopy(data, first, buf, 0, data.size - first)
+            }
+            count += data.size
+            if (count > capacity) {
+                val over = count - capacity
+                dropped += over.toLong()
+                head = (head + over) % capacity
+                count = capacity
+            }
+        }
+
+        @Synchronized
+        fun size(): Int = count
+
+        @Synchronized
+        fun take(max: Int): ByteArray {
+            if (max <= 0 || count == 0) return EMPTY
+            val n = minOf(max, count)
+            val out = ByteArray(n)
+            val first = minOf(n, capacity - head)
+            System.arraycopy(buf, head, out, 0, first)
+            if (first < n) {
+                System.arraycopy(buf, 0, out, first, n - first)
+            }
+            head = (head + n) % capacity
+            count -= n
+            takenBytes += n
+            return out
+        }
+
+        @Synchronized
+        fun clear() {
+            head = 0
+            count = 0
+        }
+    }
+
+    private val EMPTY = ByteArray(0)
 
     private const val ACTION_USB_PERMISSION = "com.ansylab.vision.USB_PERMISSION"
 
@@ -30,8 +107,21 @@ object SerialPortManager {
     private var port: UsbSerialPort? = null
     private var ioManager: SerialInputOutputManager? = null
 
+    /** 环形缓冲统计（诊断用）。 */
+    val putBytes: Long get() = rx.putBytes
+    val takenBytes: Long get() = rx.takenBytes
+    val droppedBytes: Long get() = rx.dropped
+
     /** 收到但还没被 Python 取走的字节。 */
-    private val rx = ConcurrentLinkedQueue<Byte>()
+    private val rx = ByteRing()
+
+    @Volatile private var prioSet = false
+
+    @Volatile var maxGapMs: Double = 0.0
+    @Volatile var gapSumMs: Double = 0.0
+    @Volatile var gapBig: Int = 0
+    @Volatile var gapN: Int = 0
+    private var lastRxNs: Long = 0L
 
     @Volatile
     var lastError: String = ""
@@ -140,7 +230,25 @@ object SerialPortManager {
 
             val io = SerialInputOutputManager(p, object : SerialInputOutputManager.Listener {
                 override fun onNewData(data: ByteArray) {
-                    data.forEach { rx.add(it) }
+                    if (!prioSet) {
+                        prioSet = true
+                        // USB 收数线程优先级拉高：CH340 的 32 字节 FIFO 撑不住毫秒级调度抖动
+                        runCatching {
+                            android.os.Process.setThreadPriority(
+                                android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                        }
+                    }
+                    // 诊断：记录回调间隔，判断丢字节是「主机调度停顿」还是「驱动内部丢」
+                    val t = System.nanoTime()
+                    if (lastRxNs != 0L) {
+                        val gapMs = (t - lastRxNs) / 1_000_000.0
+                        if (gapMs > maxGapMs) maxGapMs = gapMs
+                        if (gapMs > 5.0) gapBig++
+                        gapSumMs += gapMs
+                        gapN++
+                    }
+                    lastRxNs = t
+                    rx.put(data)
                     bytesReceived += data.size
                 }
 
@@ -149,6 +257,10 @@ object SerialPortManager {
                     PyBridge.log("[serial] $lastError")
                 }
             })
+            // 小缓冲 + 短超时：CH34x 的 USB 读是按包返回的，
+            // 默认 16KB 缓冲在 921600 下要攒很久才回调一次，期间芯片 FIFO 会溢出丢字节。
+            runCatching { io.readBufferSize = 64 }
+            runCatching { io.readTimeout = 20 }
             ioManager = io
             io.start()
             lastError = ""
@@ -204,16 +316,7 @@ object SerialPortManager {
     }
 
     /** 取走最多 max 个字节；没有数据返回空数组（不阻塞）。 */
-    fun read(max: Int): ByteArray {
-        if (max <= 0) return ByteArray(0)
-        val out = ByteArray(max)
-        var n = 0
-        while (n < max) {
-            val b = rx.poll() ?: break
-            out[n++] = b
-        }
-        return if (n == 0) ByteArray(0) else out.copyOf(n)
-    }
+    fun read(max: Int): ByteArray = rx.take(max)
 
     /** 把整数映射到库里的枚举：1=RTS/CTS 2=DSR/DTR 4=XON/XOFF 5=内联 XON/XOFF。 */
     private fun flowMode(flow: Int): UsbSerialPort.FlowControl = when (flow) {
@@ -225,7 +328,7 @@ object SerialPortManager {
     }
 
     /** 队列里还有多少字节没取走。 */
-    fun available(): Int = rx.size
+    fun available(): Int = rx.size()
 
     /** 控制 DTR / RTS 电平（部分设备用它们做复位或收发使能）。 */
     fun setDtr(on: Boolean): String {

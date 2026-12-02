@@ -26,6 +26,13 @@ object Storage {
     private const val PREF = "ansylab_prefs"
     private const val KEY_LOCATION = "storage_location"
 
+    /** 已经释放过的内置示例名字，避免用户删掉之后又被塞回来。 */
+    private const val KEY_SEEDED_DEMOS = "seeded_demos"
+
+    /** 进程内只释放一次：ensure() 调用非常频繁，不能每次都扫 assets + 写 prefs。 */
+    @Volatile
+    private var demosSeeded = false
+
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
@@ -68,29 +75,43 @@ object Storage {
     }
 
     /**
-     * 首次启动把内置示例程序释放到 apps/ 下。
+     * 把内置示例程序释放到 apps/ 下。
      *
-     * 只在 apps/ 里没有任何子目录时执行，因此：
-     *  - 用户自己导入过程序 → 不再释放，不会覆盖；
-     *  - 用户删光了所有程序 → 下次启动会重新出现示例。
+     * 按**单个程序**增量释放，而不是只在首次启动时整体释放：
+     *  - 版本更新新增的示例，老用户升级后也能看到（否则新 demo 永远发不出去）；
+     *  - 目标目录已存在就一律跳过，绝不覆盖用户改过的程序；
+     *  - 释放过（或用户本来就删掉）的名字记在 prefs 里，删掉的不会再冒出来。
      */
     @Synchronized
     private fun seedDemos(ctx: Context) {
+        if (demosSeeded) return
+        demosSeeded = true
         val dir = apps(ctx)
-        val existing = dir.listFiles { f -> f.isDirectory } ?: emptyArray()
-        if (existing.isNotEmpty()) return
         val names = try {
             ctx.assets.list("demo") ?: emptyArray()
         } catch (_: Throwable) {
             emptyArray()
         }
         if (names.isEmpty()) return
+
+        val p = prefs(ctx)
+        val seeded = HashSet(p.getStringSet(KEY_SEEDED_DEMOS, emptySet()) ?: emptySet())
         var copied = 0
         for (name in names) {
-            if (copyAssetDir(ctx, "demo/$name", File(dir, name))) copied++
+            val dst = File(dir, name)
+            if (dst.exists()) {
+                seeded.add(name)      // 已存在：认下来，以后不再管
+                continue
+            }
+            if (name in seeded) continue   // 释放过但被用户删了，尊重删除
+            if (copyAssetDir(ctx, "demo/$name", dst)) {
+                seeded.add(name)
+                copied++
+            }
         }
+        p.edit().putStringSet(KEY_SEEDED_DEMOS, seeded).apply()
         if (copied > 0) {
-            PyBridge.log("[apps] 首次启动，已释放 $copied 个示例程序")
+            PyBridge.log("[apps] 已释放 $copied 个内置示例")
         }
     }
 

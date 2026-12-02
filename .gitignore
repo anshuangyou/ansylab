@@ -15,21 +15,31 @@
 .cxx
 local.properties
 
-# Python 临时文件
 __pycache__/
 *.pyc
-# 本地临时目录
+
 /.tmp
-# 截图
+
 /shot-*.png
+/screenshots/
+/docs/screenshots/
 
-# 签名密钥（不要提交）
+
 /keystore/
-# 临时脚本与示例源码
-/.agent/
-# 发布包走 GitHub Releases，不提交仓库（单文件 >100MB）
-/*.apk
 
-# IDE / Kotlin 缓存
+/.agent/
+
+/*.apk
+/*.aab
+/release/
+/app/release/
+
+
+
 /.kotlin/
 /.idea/
+
+
+/app/src/main/jniLibs/
+
+/.workbuddy/

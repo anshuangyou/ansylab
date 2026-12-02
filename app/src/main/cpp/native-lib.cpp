@@ -2,6 +2,10 @@
 #include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
 #include <android/log.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <string>
+#include <cstdlib>
 
 #include <atomic>
 #include <cstdint>
@@ -629,4 +633,127 @@ Java_com_ansylab_vision_NativeCamera_hasHardwareDisplay(JNIEnv *, jclass) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_ansylab_vision_MainActivity_nativeVersion(JNIEnv *env, jobject /* this */) {
     return env->NewStringUTF("ansylab-native/0.2 (zero-copy)");
+}
+
+// ===========================================================================
+// NPU 诊断：QNN 在 Android 上要靠 ADSP_LIBRARY_PATH 找到 Hexagon skel。
+// Java 层没法 setenv，这里提供两个小工具：设置环境变量、试探 dlopen。
+// ===========================================================================
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_ansylab_vision_NativeCamera_setEnv(JNIEnv *env, jclass /* clazz */,
+                                            jstring key, jstring value) {
+    const char *k = env->GetStringUTFChars(key, nullptr);
+    const char *v = env->GetStringUTFChars(value, nullptr);
+    int rc = setenv(k, v, 1);
+    env->ReleaseStringUTFChars(key, k);
+    env->ReleaseStringUTFChars(value, v);
+    return rc == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/** 试着 dlopen 一个 .so，成功返回空串，失败返回 dlerror() 文本。 */
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_ansylab_vision_NativeCamera_dlopenTest(JNIEnv *env, jclass /* clazz */,
+                                                jstring path) {
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    void *h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    env->ReleaseStringUTFChars(path, p);
+    if (h != nullptr) {
+        dlclose(h);
+        return env->NewStringUTF("");
+    }
+    const char *err = dlerror();
+    return env->NewStringUTF(err ? err : "dlopen failed");
+}
+
+/**
+ * 用绝对路径把某个 .so 抢先进进程（RTLD_GLOBAL）。
+ *
+ * 用途：QNN 的 libQnnHtp.so 内部是按 **soname**（libQnnHtpV75Stub.so 这种）
+ * 去 dlopen stub 的，而厂商 ROM 经常在 /vendor/lib64 放一份同名库。谁先被
+ * 解析到取决于 linker 的搜索顺序，换个 ROM 就变。先用绝对路径把我们随包的
+ * 那份载入，后续 soname 查找就会复用已加载的这一份，从而和 libQnnHtp.so
+ * 的版本严格对齐。
+ *
+ * 成功返回空串，失败返回 dlerror() 文本（多数是 libcdsprpc.so 找不到）。
+ */
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_ansylab_vision_NativeCamera_preloadLib(JNIEnv *env, jclass /* clazz */,
+                                                jstring path) {
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    void *h = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+    env->ReleaseStringUTFChars(path, p);
+    if (h != nullptr) {
+        return env->NewStringUTF("");
+    }
+    const char *err = dlerror();
+    return env->NewStringUTF(err ? err : "dlopen failed");
+}
+// ===========================================================================
+// NPU 自检：照 facefusion 的方式直接 dlopen QNN 后端，把原生错误暴露出来。
+// ORT 的 QNN EP 会把 deviceCreate/skel 的错误吞掉，只报「节点落到 CPU」。
+// ===========================================================================
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_ansylab_vision_NativeCamera_qnnSelfTest(JNIEnv *env, jclass /* clazz */,
+                                                 jstring dirStr) {
+    const char *dirC = env->GetStringUTFChars(dirStr, nullptr);
+    std::string dir(dirC);
+    env->ReleaseStringUTFChars(dirStr, dirC);
+
+    std::string out;
+    // 注意：ADSP_LIBRARY_PATH 由 Kotlin 侧按「filesDir/qnn → nativeLibraryDir → 厂商目录」
+    // 的顺序设好，这里只在没设时才兜底，不要覆盖——覆盖会把我们随包的 skel 挤到后面去。
+    std::string adsp = dir + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+    const char *cur = getenv("ADSP_LIBRARY_PATH");
+    if (cur == nullptr || cur[0] == '\0') {
+        setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
+    }
+    out += std::string("adsp=") + (getenv("ADSP_LIBRARY_PATH") ? "set" : "fail") + " ";
+
+    // 每个 Stub 都 DT_NEEDED libcdsprpc.so（FastRPC 客户端，在 /vendor/lib64）。
+    // 这个加载不了，后面 htp 一定跟着失败，所以单独报一行，别让它藏在 dlerror 里。
+    {
+        void *cdsp = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+        if (cdsp != nullptr) {
+            out += "cdsp=ok ";
+            dlclose(cdsp);
+        } else {
+            const char *e = dlerror();
+            out += std::string("cdsp=FAIL(") + (e ? e : "?") + ") ";
+        }
+    }
+
+    // QNN 的 HTP 后端在 backendCreate 阶段要靠 /sys/devices/soc0/* 识别芯片。
+    // 个别 ROM 的 SELinux 不给第三方进程读这个节点，此时 QNN 只报一个笼统的
+    // 4000，看起来像硬件坏了——所以单独测一下。
+    out += (access("/sys/devices/soc0/soc_id", R_OK) == 0) ? "soc0=ok " : "soc0=deny ";
+
+    std::string htpPath = dir + "/libQnnHtp.so";
+    void *be = dlopen(htpPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (be == nullptr) {
+        const char *e = dlerror();
+        out += std::string("htp=FAIL(") + (e ? e : "?") + ")";
+        return env->NewStringUTF(out.c_str());
+    }
+    out += "htp=ok ";
+
+    std::string sysPath = dir + "/libQnnSystem.so";
+    void *sy = dlopen(sysPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    out += sy != nullptr ? "sys=ok " : "sys=FAIL ";
+
+    typedef uint64_t (*GetProvidersFn)(const void ***, uint32_t *);
+    auto fn = reinterpret_cast<GetProvidersFn>(dlsym(be, "QnnInterface_getProviders"));
+    if (fn == nullptr) {
+        out += "getProviders=missing";
+        return env->NewStringUTF(out.c_str());
+    }
+    const void **providers = nullptr;
+    uint32_t count = 0;
+    uint64_t rc = fn(reinterpret_cast<const void ***>(&providers), &count);
+    out += "getProviders rc=" + std::to_string((unsigned long long) rc) +
+           " n=" + std::to_string(count);
+
+    long page = sysconf(_SC_PAGESIZE);
+    out += " page=" + std::to_string(page / 1024) + "KB";
+
+    return env->NewStringUTF(out.c_str());
 }

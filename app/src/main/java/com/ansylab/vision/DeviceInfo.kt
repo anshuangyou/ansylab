@@ -3,7 +3,6 @@ package com.ansylab.vision
 import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
-import java.io.File
 
 /**
  * 设备信息采集。
@@ -28,23 +27,19 @@ object DeviceInfo {
         return Build.HARDWARE ?: "未知"
     }
 
-    fun hexagonArch(ctx: Context): String {
-        val dir = File(ctx.applicationInfo.nativeLibraryDir)
-        val arches = dir.listFiles()
-            ?.mapNotNull { f ->
-                Regex("libQnnHtpV(\\d+)Skel\\.so").find(f.name)?.groupValues?.get(1)
-            }
-            ?.distinct()
-            ?.sortedBy { it.toInt() }
-            ?: emptyList()
-        if (arches.isEmpty()) return "未找到"
-        return "v" + arches.joinToString("/v")
+    /** 「本机识别到的架构（随包档位）」一行，给设置页用。 */
+    fun hexagonArch(): String {
+        val bundled = NpuInfo.bundledArchs()
+        val detected = NpuInfo.archLabel()
+        return if (bundled == "无") detected else "$detected（随包 $bundled）"
     }
 
-    /** ORT 的 QNN EP 报告的 SoC 型号（本机 SM8650 是 57）。 */
-    /** SoC 型号（SM8650 之类），直接给 QNN 用的字符串。 */
-    fun socModelNumber(ctx: Context): String =
-        NpuInfo.soc().ifBlank { socName(ctx).uppercase().ifBlank { "未知" } }
+    /** SoC 型号 + QNN 的 soc_model 编号（SM8650 是 57）。 */
+    fun socModelNumber(ctx: Context): String {
+        val soc = NpuInfo.soc().ifBlank { socName(ctx).uppercase().ifBlank { "未知" } }
+        val n = NpuInfo.socModel()
+        return if (n == 0) soc else "$soc（$n）"
+    }
 
     fun vtcm(ctx: Context): String {
         val soc = socName(ctx).uppercase()
@@ -76,9 +71,7 @@ object DeviceInfo {
     fun model(): String = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
     /** 一个粗略的「能不能用 NPU」判断，给设置页的副标题用。 */
-    fun npuAvailable(ctx: Context): Boolean =
-        File(ctx.applicationInfo.nativeLibraryDir, "libQnnHtp.so").exists() &&
-            hexagonArch(ctx) != "未找到"
+    fun npuAvailable(): Boolean = NpuInfo.hasQnn()
 
     /** 分区总量与可用量（字节）。 */
     fun storageSpace(ctx: Context): Pair<Long, Long> {

@@ -104,10 +104,10 @@ class SettingsFragment : Fragment() {
         // ---- 本机 / NPU
         SettingsUi.addValueRow(
             b.groupNpu, getString(R.string.run_mode),
-            if (DeviceInfo.npuAvailable(ctx)) DeviceInfo.npuStatus() else "CPU"
+            if (DeviceInfo.npuAvailable()) DeviceInfo.npuStatus() else "CPU"
         )
         SettingsUi.addValueRow(
-            b.groupNpu, getString(R.string.hexagon_arch), DeviceInfo.hexagonArch(ctx)
+            b.groupNpu, getString(R.string.hexagon_arch), DeviceInfo.hexagonArch()
         )
         SettingsUi.addValueRow(b.groupNpu, "VTCM", DeviceInfo.vtcm(ctx))
         SettingsUi.addValueRow(

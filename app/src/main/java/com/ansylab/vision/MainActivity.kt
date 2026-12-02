@@ -592,6 +592,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun logNativeVersion() {
         try {
+            // 版本号写进日志：远程排障时先确认对方装的是哪个包
+            val ver = try {
+                val pi = packageManager.getPackageInfo(packageName, 0)
+                "${pi.versionName}(${pi.longVersionCode})"
+            } catch (_: Throwable) {
+                "?"
+            }
+            log("[app] AnsyLab v$ver / 设备 ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
+                "/ SoC ${NpuInfo.soc()} / ${NpuInfo.pageSizeKb()}KB 页")
+            // 一行看清「这个包带了哪几档 skel + 本机被判成什么架构」，
+            // 远程排障时先看这行，能挡掉一半「装错包 / 认错芯片」的情况
+            log("[app] Hexagon ${NpuInfo.archLabel()} / 随包 skel ${NpuInfo.bundledArchs()} " +
+                "/ 库 ${if (NpuInfo.hasQnn()) "已打包" else "缺失"}")
             log("[app] JNI " + nativeVersion() + " / Python 就绪")
         } catch (t: Throwable) {
             log("[app] JNI 加载失败: $t")

@@ -54,7 +54,7 @@ __all__ = ["Camera", "Frame", "display", "Display", "slider", "toggle", "button"
 "progress_bar", "ProgressBar", "image", "Image", "checkbox", "CheckBox",
 "radio_group", "RadioGroup", "text_field", "TextField",
 "divider", "Divider", "header", "Header", "plot", "Plot",
-    "data_root", "probe_model"]
+    "data_root", "probe_model", "npu_diag", "npu_quick", "save_text"]
 
 _display_cache = None  # (w, h, ndarray)
 
@@ -1191,7 +1191,7 @@ def text_field(label="", value="", region="panel"):
 def probe_model(path):
     """探测一个 ONNX 能否被 NPU 完整接管（测试用）。
 
-    返回 dict：result = ok / strict_fail（QNN 认领不全，会被分段）/
+    返回 dict：result = ok / strict_fail（会话建不起来：QNN 后端没启动或图被分段）/
     run_fail（会话建好但执行崩，通常是 HTP 固件报错）。
     """
     raw = str(_Bridge.probeModel(str(path)))
@@ -1201,6 +1201,49 @@ def probe_model(path):
             k, v = part.split("=", 1)
             out[k.strip()] = v.strip()
     return out
+
+
+def npu_diag(path):
+    """逐条跑 QNN 配置阶梯，返回多行报告（测试用，换机型排障先跑它）。
+
+    输出包含：本机 SoC / 架构 / 页大小 / 随包 skel、原生自检结果，
+    以及每组配置的建会话耗时与失败原因。最后一条故意用不存在的库路径，
+    用来确认「彻底失败」时的报错形态。
+    """
+    return str(_Bridge.yoloDiag(str(path)))
+
+
+def npu_quick():
+    """NPU 环境快速体检（不建推理会话），返回多行文本。
+
+    只报「这台机器的 NPU 环境长什么样」：SoC / Hexagon 架构 / 页大小 /
+    随包 skel / skel 拷贝目录 / stub 预载 / ADSP 路径 / 原生自检。
+    200 ms 以内，适合一打开程序就显示。
+    """
+    return str(_Bridge.npuQuick())
+
+
+def save_text(name, text):
+    """把文本存成文件，返回路径（失败返回空串）。
+
+    优先写到 `/sdcard/Android/data/<包名>/files/`：不需要任何权限，
+    手机上的文件管理器 / USB 连电脑都能直接拿到，方便把排障报告发出去。
+    没有外部存储时退回数据根目录。
+    """
+    base = ""
+    try:
+        base = str(_Bridge.externalFilesDir())
+    except Exception:
+        base = ""
+    if not base:
+        base = data_root()
+    try:
+        path = os.path.join(base, str(name))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(text))
+        return path
+    except Exception:
+        return ""
 
 
 def data_root():
@@ -1780,6 +1823,17 @@ class YOLO:
         finally:
             if old is not None:
                 self.conf = old
+
+    @property
+    def info(self):
+        """一行会话信息：`ep=QNN/HTP arch=V75 cfg=auto init=2200ms ...`。
+
+        `ep` 是 CPU 就说明这次没用上 NPU（脚本能跑，但慢一个数量级）。
+        """
+        try:
+            return str(_Bridge.yoloInfo())
+        except Exception:
+            return ""
 
     def close(self):
         _Bridge.yoloClose()

@@ -12,6 +12,10 @@ import java.nio.FloatBuffer
  *  1. 用 `disable_cpu_ep_fallback=1` 建 QNN 会话 —— 能建成功说明 QNN 认领了整张图；
  *  2. 用全零输入真正跑一次 —— QNN 的崩溃（SSR / 6033）只会在执行时暴露。
  *
+ * 注意：建会话失败**不等于**模型不行。QNN EP 后端没起来时，ORT 报的是同一句
+ * 「节点落到 CPU EP」。要分清是哪种，跑 [YoloSession.diag]（Python 侧是
+ * `ansylab.npu_diag()`），它会把每组配置的结果都列出来。
+ *
  * 只用于测试，不参与业务逻辑。返回 `key=value;` 形式，方便脚本解析。
  */
 object ModelProbe {
@@ -24,13 +28,14 @@ object ModelProbe {
         try {
             val options = OrtSession.SessionOptions()
             options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            // skel 要靠 ADSP_LIBRARY_PATH 找，且必须在 QNN 库 dlopen 之前就位
+            NpuInfo.applyAdspLibraryPath()
             options.addQnn(
                 mutableMapOf(
                     "backend_path" to "${PyBridge.nativeLibDir()}/libQnnHtp.so",
                     "htp_performance_mode" to PyBridge.npuPerfMode(),
                     "enable_htp_fp16_precision" to "1",
-                    "offload_graph_io_quantization" to "0",
-                    "prepare_library_path" to "${PyBridge.nativeLibDir()}/libQnnHtpPrepare.so"
+                    "offload_graph_io_quantization" to "0"
                 )
             )
             // 关键：禁止回退。能建会话 = QNN 整图接管；否则说明会被分段（分段后大概率崩）

@@ -20,8 +20,8 @@ android {
         applicationId = "com.ansylab.vision"
         minSdk = 30
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 24
+        versionName = "1.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -93,7 +93,8 @@ android {
                 "lib/arm64-v8a/libQnnDsp.so",
                 "lib/arm64-v8a/libQnnDspV66Skel.so",
                 "lib/arm64-v8a/libQnnDspV66Stub.so",
-                "lib/arm64-v8a/libQnnGpu.so"
+                "lib/arm64-v8a/libQnnGpu.so",
+                // prepare 库保留（见注释）：缺了 HTP 会明显变慢
             )
         }
     }
