@@ -1,27 +1,29 @@
 # AnsyLab
 
-Android 上的**相机 + NPU + 传感器 + 串口**实验平台。
+在 Android 手机上用 Python 调用相机、骁龙 NPU、IMU 和 USB 串口。把 `main.py` 和模型放进同一文件夹即可导入运行，修改脚本后无需重新编译 APK。
 
-底层用 Kotlin 实现（CameraX 取帧、零拷贝帧池、Hexagon NPU 推理、USB 串口、IMU、控件系统、
-网页服务），上层用 Python 写业务脚本。**改动业务逻辑不需要重新编译 APK** —— 脚本放在数据目录里，
-导入即可运行。
+[下载正式签名 APK](https://github.com/anshuangyou/ansylab/releases/latest) · [快速开始](#3-快速开始) · [Python API](#7-python-api) · [模型要求](#8-模型要求)
 
-参考设备：nubia NX769J（骁龙 8 Gen 3 / SM8650 / Hexagon V75），Android 16。
+**v1.8 更新**
 
-**NPU 支持范围**
+- 骁龙 888 可用 QNN HTP 运行内置 YOLOv8n。示例在画面上显示实际推理后端。
+- 远程摇杆失联后自动归零。已禁用的控件拒绝操作，网页视频在空闲断开后可重新连接。
+- 串口命令按各自的延时发送。切换设备取消旧指令，接收自动保存会在关闭前写出已入队的数据。
+- 脚本切换会等待设备释放。支持导入同目录 Python 模块，IMU 启动失败时撤销已注册的通道。
+- 模型转换工具会报告试跑失败。数据集转换工具会提示训练集和验证集缺失或重复。
 
-设计目标是覆盖骁龙 888 及以上（Hexagon V68 / V69 / V73 / V75 / V79 / V81，
-对应 888 ~ 8 Elite Gen 5），六档 HTP skel 与 stub 都随包发布。
+**NPU 实测设备**
 
-但手边没有别的测试机，**实际只在这两台机器上跑过**：
-
-| 机型 | SoC | Hexagon | 系统 | 结果 |
+| 机型 | 骁龙平台 | Hexagon | 测试系统或固件 | 验证结果 |
 |---|---|---|---|---|
-| nubia NX769J | SM8650（8 Gen 3） | V75 | Android 16 | 30 fps |
-| vivo V2408A | SM8750（8 Elite） | V79 | Android 16 | 30 fps |
+| realme RMX2202 | 888（SM8350） | V68 | Android 13 | 内置 YOLOv8n 在 QNN HTP 上运行，连续 300 帧预录输入和 96 帧后摄输入通过 |
+| [一加 11](https://www.oneplus.com/cn/11/specs)（PHB110） | 8 Gen 2（SM8550） | V73 | `PHB110_16.0.5.701(CN01B110P02)` | 测试者确认内置 YOLO 使用 NPU，未记录帧率 |
+| nubia NX769J | 8 Gen 3（SM8650） | V75 | Android 16 | 项目此前实测 30 fps |
+| vivo V2408A | 8 Elite（SM8750） | V79 | Android 16 | 项目此前实测 30 fps |
 
-V68 / V69 / V73（888、8 Gen 1、8 Gen 2）尚未实测。装到这些机器上如果 NPU 没起来，
-程序会自动回退 CPU（脚本照常跑，只是慢），并可用 `tools/demo_npu` 一键诊断定位。
+APK 带有 V68、V69、V73、V75、V79、V81 六档 HTP 运行库。表中结果仅对应所列机型和测试条件。V69、V81 仍待实机验证。
+
+在脚本中打印 `model.info`。看到 `ep=QNN/HTP` 表示已启用 NPU，看到 `ep=CPU` 表示当前使用 CPU。骁龙 888 的内置模型适配和自定义模型量化步骤见[第 7.8 节](#78-yolo)。
 
 | 项 | 值 |
 |---|---|
@@ -49,13 +51,17 @@ V68 / V69 / V73（888、8 Gen 1、8 Gen 2）尚未实测。装到这些机器上
 AnsyLab 把这一层固化下来，业务侧只写 Python：
 
 ```python
+import os
 import ansylab
 import cv2
 
+model_path = os.path.join(ansylab.data_root(), "apps", "yolo", "yolov8n.onnx")
+model = ansylab.YOLO(model_path)
+print(model.info)
 cam = ansylab.Camera(640, 480)
-cam.open()
+if not cam.open():
+    raise RuntimeError("请检查相机权限和设备占用")
 view = ansylab.display()
-model = ansylab.YOLO("yolov8n.onnx")
 
 while ansylab.running():
     frame = cam.read()
@@ -74,7 +80,7 @@ while ansylab.running():
 | 能力 | 说明 |
 |---|---|
 | 相机 | CameraX 取帧，零拷贝到 Python，支持多摄像头、固定帧率、对焦模式、闪光灯 |
-| NPU | ONNX Runtime + QNN EP，Hexagon HTP 上运行；设计覆盖骁龙 888 ~ 8 Elite Gen 5，实测 8 Gen 3 / 8 Elite |
+| NPU | ONNX Runtime + QNN EP，Hexagon HTP 上运行；设计覆盖骁龙 888 ~ 8 Elite Gen 5，实测 888 / 8 Gen 2 / 8 Gen 3 / 8 Elite |
 | 显示 | `AHardwareBuffer` 零拷贝上屏，支持等比留边 / 铺满 / 裁切 |
 | 控件 | 18 种控件（滑块、下拉、摇杆、折线图、图片……），分固定区与折叠区 |
 | 传感器 | 加速度、陀螺仪、磁力计、旋转矢量、欧拉角，可调采样率 |
@@ -110,7 +116,9 @@ while ansylab.running():
 4. 返回主页或切页 → 脚本收到停止信号，`while ansylab.running()` 退出
 5. 框架统一释放资源：相机、串口、IMU、YOLO 会话，不会残留到下一个程序
 
-同一时刻只运行一个脚本；启动新程序会先停止旧脚本。
+同一时刻只运行一个脚本，启动新程序会先停止旧脚本。运行期间可用 `import helper` 导入与 `main.py` 同目录的 `helper.py` 或项目内的包。退出时清理本次项目模块，避免同名文件串用。请避开标准库和运行时保留名称。
+
+内置示例先复制到临时目录，完整安装后才登记。升级时只更新指纹匹配的原版入口脚本，保留用户编辑过的脚本、模型、命令和设置。主动删除的示例不会自动重装。
 
 ### 一帧数据怎么走
 
@@ -182,7 +190,7 @@ adb shell am start -n com.ansylab.vision/.MainActivity \
 
 | 组件 | 版本 | 说明 |
 |---|---|---|
-| Kotlin / AGP | 8.13.0 | compileSdk 35 / minSdk 30 / targetSdk 35 |
+| Kotlin / AGP | 2.4.21 / 8.13.0 | compileSdk 35 / minSdk 30 / targetSdk 35 |
 | Gradle | 8.13 | JDK 17 |
 | NDK | 27.2.12479018 | 零拷贝帧池 |
 | Chaquopy | 17.2.0 | CPython 3.10，打包进 APK |
@@ -212,6 +220,9 @@ app/src/main/
     CameraCatalog.kt       相机枚举、手电筒能力
     YoloSession.kt         ONNX Runtime + QNN EP 会话
     ModelProbe.kt          模型可用性自检
+    QnnModel.kt            骁龙 888 内置模型选择
+    AppInstaller.kt        示例和用户项目的暂存安装
+    ScriptQueue.kt         顺序启动脚本和释放设备
     ImuSensor.kt           姿态传感器采集
     SerialPortManager.kt   USB 串口收发
     Storage.kt             数据根目录、设置项
@@ -225,6 +236,7 @@ app/src/main/
     runner.py              脚本执行器
   cpp/native-lib.cpp       零拷贝帧池、AHardwareBuffer 显示缓冲
 app/src/main/assets/demo/  内置示例程序（首次启动释放到 apps/）
+app/src/main/assets/accelerators/  骁龙 888 专用的内置 YOLOv8n 量化图
 tools/                     模型转换、数据集转换、量化
   model_convert/           .pt → .onnx 转换
 .agent/                    临时脚本与示例源码（不参与构建，已 gitignore）
@@ -235,57 +247,39 @@ wheels/                    离线 pip 依赖
 
 ## 3. 快速开始
 
-不需要自行构建时：
-
-1. 从 Releases 下载 `AnsyLab-<版本>.apk`（约 140 MB）
-2. 安装到 Android 11+ 的 arm64 设备，首次启动允许相机权限
-3. 主页已预置 `yolo` / `serial` / `imu` / `widget` 四个程序，点开即运行
-4. 需要网页控制时：设置 → 网页控制 → 打开，用浏览器访问显示的地址（默认密码 `123456`）
-
-自行运行一个程序：主页「+」→ 导入项目文件夹（只拷贝 `icon.png` / `*.py` / `*.onnx`）。
+1. 在 [Releases](https://github.com/anshuangyou/ansylab/releases/latest) 下载 `AnsyLab-<版本>.apk`，安装到 Android 11 或以上的 arm64 手机。已安装同签名旧版时可直接覆盖升级。
+2. 打开 `yolo`，授权相机。画面左上角显示当前后端和帧率。首次运行需等待模型编译。
+3. 主页还有串口助手 `serial`、姿态曲线 `imu` 和控件示例 `widget`。点「+」可导入自己的项目文件夹或 ZIP。
+4. 需要远程控制时，在可信局域网内打开「设置 → 网页控制」，设置访问密码，再用浏览器访问应用显示的地址。
 
 ### 构建
 
+使用 JDK 17、Android SDK Platform 35、Build Tools 35.0.0、NDK 27.2.12479018、CMake 3.22.1 和 Python 3.10。将 `JAVA_HOME` 指向 JDK，通过 `ANDROID_HOME` 或本地 `local.properties` 中的 `sdk.dir` 指定 SDK。
 
-要求 JDK 17（`JAVA_HOME` 指向它）与 Android SDK（`local.properties` 中的 `sdk.dir`）。
-
-```powershell
-.\gradlew.bat :app:assembleDebug
-adb -s <序列号> install -r -d app\build\outputs\apk\debug\app-debug.apk
-```
-
-发布构建：
+在仓库根目录执行以下 PowerShell 命令。
 
 ```powershell
-.\gradlew.bat :app:assembleRelease     # app\build\outputs\apk\release\app-release.apk
+.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+python -m unittest discover -s app/src/test/python -v
+adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
-release 使用 `keystore/ansylab.jks` 签名（凭据在 `keystore/keystore.properties`，两者均不提交仓库）。
-没有签名文件时只构建 debug 即可；debug 与 release 签名不同，互相覆盖安装需先卸载。
+Debug 与正式版签名不同。已有正式版数据时请使用单独的测试设备。构建正式版需要本地配置 `keystore/keystore.properties` 和签名文件，这些文件不得提交仓库。
 
-离线构建：Chaquopy 使用 `--find-links wheels/` 与 `--no-index`，依赖树已预下载。
-新增 pip 包需联网，或手工将 wheel 放入 `wheels/`。
-
-依赖仓库：`settings.gradle.kts` 额外声明 JitPack（usb-serial 仅发布于此）。
-
-```kotlin
-maven { url = uri("https://jitpack.io") }
+```powershell
+.\gradlew.bat :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+# app\build\outputs\apk\release\app-release.apk
 ```
 
-### QNN 运行库（新克隆必看）
+Chaquopy 从 `wheels/` 离线安装 Python 依赖。首次构建仍需让 Gradle 下载 Android 依赖与插件，包括 JitPack 上的 USB 串口库。主机 Python 测试若缺少模型工具依赖会跳过相应用例，完整依赖版本见 `python tools/quantize_v68.py --help`。
 
-`app/src/main/jniLibs/arm64-v8a/` 里的 Qualcomm 库**不在仓库里**（体积大 + 非开源）。
-缺了它们 Gradle 不会报错，但 APK 里没有 `libQnnHtp.so`，YOLO 会静默回退 CPU。
+### QNN 运行库
 
-```bash
-QNN_SDK_ROOT=/path/to/qairt bash tools/stage_qnn_libs.sh
-```
+当前构建通过 `onnxruntime-android-qnn:1.29.0` 引入 `com.qualcomm.qti:qnn-runtime:2.42.0`。正常构建无需手工拷贝 SDK 中的动态库。重复放入 `jniLibs` 可能造成同名库冲突。
 
-需要六档 skel/stub（V68/V69/V73/V75/V79/V81）和 `libQnnHtpPrepare.so`
-（设备端编译图必需，删了会明显变慢）。换库之后必须 `:app:clean`：
-Gradle 的增量构建对 `.so` 替换不可靠。
+用 Android Studio 的 **Analyze APK** 打开安装包，检查 `lib/arm64-v8a/`。应有 `libQnnHtp.so`、`libQnnHtpPrepare.so`、`libQnnSystem.so`，以及六组 `Skel` / `Stub`。
 
-启动日志第一行会打印实际带了哪几档：
+启动日志会列出 APK 内的 HTP 运行库。
 
 ```
 [app] Hexagon V75 / 随包 skel V68,V69,V73,V75,V79,V81 / 库 已打包
@@ -345,8 +339,7 @@ apps/yolo/
 首次启动会请求相机权限；未授权时 `Camera.open()` 拿不到画面，其余功能正常。
 
 预置示例：APK 内置 `yolo` / `serial` / `imu` / `widget` 四个程序（`assets/demo/`）。
-首次启动且 `apps/` 下无子目录时释放到 `apps/`；已存在任何程序则不执行释放。
-删除全部程序后再次启动会重新释放。
+示例按目录逐项安装。已删除的示例不会随升级恢复。原版入口脚本的更新规则见[内置程序](#11-内置程序)。
 
 卸载：长按图标进入选择模式（显示 ×），点击 × 确认删除；点击空白处或图标退出。
 
@@ -476,7 +469,7 @@ while ansylab.running():
 cam.torch            # 是否有闪光灯（bool）
 cam.set_torch(True)  # 开关闪光灯
 cam.torch = True     # 同上，属性写法
-cam.current_id       # 实际生效的相机 id
+cam.current_id       # CameraX 实际绑定的相机 ID，未打开或释放后为空
 cam.release()
 ```
 
@@ -628,8 +621,8 @@ while ansylab.running():
 
 ```python
 p.clear()                  # 清空数据
-p.export_csv()             # 导出到 captures/plot_<时间戳>_<毫秒>.csv
-p.export_csv("/sdcard/my.csv")   # 指定路径
+p.export_csv()             # 在 captures/ 下自动命名，同毫秒重名时追加序号
+p.export_csv("/sdcard/my.csv")   # 显式指定路径会覆盖已有文件
 p.window_points()          # 当前窗口内的点（列表）
 ```
 
@@ -665,6 +658,7 @@ ansylab.imu_available() # 本机可用传感器与最大采样率
 | 传感器名 | `accel` / `gyro` / `game` / `mag` / `linear` / `gravity` / `rotation` |
 | `rate_hz` | 请求采样率，设备可能给最近的可用值 |
 | 读取频率 | 与采样率解耦，循环里按需读即可，越频繁越耗电 |
+| 申请通道 | `enable()` 要求所选通道全部注册成功。失败会撤销本次订阅并返回错误。只需加速度时可用 `imu.enable("accel")` |
 | 采样率上限 | 用 `imu_available()` 查看；通常 100–200 Hz |
 
 注意：`getRotationMatrixFromVector()` 的入参必须是传感器原始 `[x, y, z, w]` 顺序，不可重排。
@@ -679,10 +673,10 @@ ser = ansylab.Serial(baud=115200, index=0, data_bits=8, stop_bits=1,
 ser.open()                     # 返回空串表示成功；首次需要系统 USB 授权
 ser.write("hi\n")              # 接受 str 或 bytes
 ser.read(256)                  # 非阻塞，返回 bytes（可能为空）
-ser.read_line()                # 读到换行或超时
+ser.read_line(timeout_ms=1000, max_bytes=4096)  # 到首个换行、超时或总字节上限为止
 ser.read_until()               # 读到空闲或超时
 ser.available                  # 缓冲区字节数
-ser.stats()                    # {'open','name','rx','tx','pending','error'}
+ser.stats()                    # 包括 rx、tx、pending、drop、error 等
 ser.set_dtr(True) / ser.set_rts(True) / ser.ctrl_lines
 ser.close()
 ```
@@ -696,13 +690,20 @@ ser.close()
 注意：
 
 - `read()` 是非阻塞的，循环里读不到数据时返回 `b""`，不要忙等，配 `ansylab.sleep(0.01)`
+- `read_line()` 返回包含首个换行的文本。预读的其余字节留给下一次读取，计入 `available` 和 `stats()["pending"]`。
+- 串口示例分开处理接收、写盘和预览。`stats()["drop"]` 统计应用环形缓冲区覆盖的字节数，无法反映线缆、芯片或驱动丢失的数据。
+- 需要保留已入队的尾包时，用 `tail = ser.close_and_drain()` 代替 `ser.close()`。返回值是尚未读取的字节。
+- 命令序列中，`200:AT` 表示等待 200 毫秒再发 `AT`。切换端口或关闭串口会取消待发命令。
 - 插拔会触发系统广播，`serial_list()` 重新枚举即可
 - 脚本结束时框架会关闭串口；异常退出也会兜底关闭
 
 ### 7.8 YOLO
 
 ```python
-model = ansylab.YOLO("model.onnx", conf=0.25)
+import os
+import ansylab
+
+model = ansylab.YOLO(os.path.join(os.path.dirname(__file__), "model.onnx"), conf=0.25)
 dets = model.detect(frame, conf=0.3)   # [(x1, y1, x2, y2, cls, score), ...]
 model.names                            # 来自模型 metadata
 model.close()
@@ -722,13 +723,45 @@ model.close()
 - 输出类别数取 `output[1] - 4`，不假定 80 类
 - 优先使用 QNN/HTP；初始化失败自动回退 CPU，脚本不中断
 - 首次建会话会编译图（1.5–6 秒），每次启动都会发生
+- `model.detect(frame, conf=0.3, iou=0.6)` 的两个阈值仅用于本次调用。无目标返回空列表，推理后端未返回结果时抛出 `RuntimeError`。
+- `model.info` 显示实际后端。示例角标同步显示 NPU 或 CPU。
 
-模型可用性自检：
+#### 骁龙 888 / SM8350
+
+realme RMX2202 的 HTP 能加载 V68 库，但会拒绝随包浮点 YOLOv8n 的第一层卷积。应用识别到 `SM8350` 或 `lahaina` 后，核对模型长度和 SHA-256。仅在与原版模型完全一致时，QNN 使用随包的 `accelerators/yolov8n_sm8350.onnx`。原始文件不变。指定 `use_npu=False` 或回退 CPU 时仍使用原模型。
+
+量化保留检测头和全部 233 个原始算子，使用 16 位无符号激活和逐通道 8 位有符号卷积权重。输入输出仍为 FLOAT32，形状分别为 `[1,3,640,640]` 和 `[1,84,8400]`。实机建会话时禁用 CPU 算子回退，并先执行一次试推理。日志中应能看到 `ep=QNN/HTP arch=V68 cfg=auto model=A16W8`。
+
+自定义模型按原路径加载。用有代表性的图片进行校准，另留独立图片验证精度。转换依赖版本见 `python tools/quantize_v68.py --help`。
+
+```bash
+python tools/quantize_v68.py --model best.onnx --calib calibration_images --out best_a16w8.onnx
+```
+
+内置变体使用 [COCO128](https://docs.ultralytics.com/datasets/detect/coco128/) 压缩包按相对路径排序的前 96 张图片校准，后 32 张用于本次回归。原图与量化图均沿用随包 YOLOv8n 的许可证。转换后请用自己的检测场景复核，再部署到目标设备。
+
+在 realme RMX2202 上，v1.8 用上述 32 张图片分别测试 CPU 和 NPU，置信度阈值为 0.25，NMS 的 IoU 阈值为 0.45。下表统计预热后的单张处理时间，包含预处理、推理和后处理，不含模型初始化、取帧和绘图。
+
+| 执行后端 | 模型 | 处理时间中位数 | 检测框总数 |
+|---|---|---:|---:|
+| CPU | 原始浮点模型 | 158.41 ms | 144 |
+| QNN HTP V68 | A16W8 | 23.93 ms | 145 |
+
+同类别按 IoU ≥ 0.5 一对一匹配时，有 141 对匹配框。量化可能改变部分预测。该样本只用于回归检查，完整精度需要在独立验证集上评估。
+
+#### 在手机上自检
+
+将下列脚本保存为 `main.py`，放入独立目录导入。脚本直接读取内置示例中的原始文件。
 
 ```python
-info = ansylab.probe_model("/path/model.onnx")
-# {'result': 'ok', 'init_ms': '2247', 'run_ms': '7.3',
-#  'input': '1,3,640,640', 'outputs': '1,84,8400'}
+import os
+import ansylab
+
+path = os.path.join(ansylab.data_root(), "apps", "yolo", "yolov8n.onnx")
+info = ansylab.probe_model(path)
+print(info)
+# 骁龙 888 适配成功时可见 model=A16W8、result=ok
+# 输入 1,3,640,640，输出 1,84,8400
 ```
 
 | `result` | 含义 |
@@ -737,7 +770,7 @@ info = ansylab.probe_model("/path/model.onnx")
 | `strict_fail` | 会话建不起来：可能是 QNN 后端没启动，也可能是图被分段 |
 | `run_fail` | 会话建立成功但执行失败 |
 
-`strict_fail` 有两种完全不同的原因，用 `npu_diag` 区分：
+返回的 `model` 字段说明实际测试了哪张图，`original` 为传入文件，`A16W8` 为内置适配版。若 ORT 报错包含未接管的节点名，结果会带 `node`。遇到 `strict_fail`，可用 `npu_diag` 进一步区分后端初始化和算子支持问题。
 
 ```python
 print(ansylab.npu_diag("/path/model.onnx"))
@@ -771,10 +804,15 @@ print(ansylab.npu_diag("/path/model.onnx"))
 脚本也可显式启动，此时不受设置开关影响，生命周期由脚本决定：
 
 ```python
-web = ansylab.web(port=8080)
+web = ansylab.web(port=8080, fps=15, quality=70)
 print(web.url)          # http://<局域网IP>:8080/
 web.stop()
 ```
+
+- 自动服务跟随设置开关。脚本显式调用 `web()` 后可用 `stop()` 停服，在同一脚本中再次启动。
+- 页面只在视频控件可见时订阅。视频以设定帧率和画质为上限，空闲连接被回收后页面会检查并恢复自己的订阅。
+- 网页长按摇杆时每 200 毫秒保活一次。失联 1 秒后，对应摇杆归零。脚本设置的坐标独立保留。
+- 网页和手机均忽略禁用或隐藏控件的操作。重新启用后，摇杆需要重新按下。
 
 接口：
 
@@ -796,7 +834,7 @@ web.stop()
 
 - 标准库 `http.server`，无额外依赖
 - 无客户端时不执行 JPEG 编码
-- 每个客户端独立调整帧率与质量（15fps/q70 → 10fps/q60 → 7fps/q50），JPEG 编码复用
+- 每位观众独立降帧，所有观众共享最低档的 JPEG 画质。默认三档为 15 fps / 70、10 fps / 60、7 fps / 50。
 - 最多 3 个客户端，超出返回 503
 - 控件推送依赖控件层 revision，无变化时不重建 JSON
 - 固定区与折叠区在网页上分为两栏
@@ -818,8 +856,7 @@ NPU 通过 ONNX Runtime 的 QNN EP 执行，模型图必须满足以下条件：
 | 输入 | 单输入、NCHW、float32 | 需在脚本内转换 |
 | 输出 | float32 | 非 float 类型无法传回 Python |
 
-**判定方法**：建会话时设置 `session.disable_cpu_ep_fallback=1`。
-会话建立成功即可整图接管。
+建会话时设置 `session.disable_cpu_ep_fallback=1`，让未被 QNN 接管的节点触发错误。建好会话后还需要执行试推理。
 
 注意：报 `graph nodes assigned to the default CPU EP` 有两种可能——
 QNN EP 根本没起来（后端/设备初始化失败），或图只被认领了一部分。
@@ -827,18 +864,18 @@ QNN EP 根本没起来（后端/设备初始化失败），或图只被认领了
 所以**不能拿这一句当模型不兼容的证据**，先跑 `ansylab.npu_diag()` 看
 `htp=` / `skel=` 和每组配置的成败。
 
-**跨机型**（骁龙 888 及以上）：
+**骁龙 888 及以上机型的配置**
 
 | 项 | 说明 |
 |---|---|
 | `htp_arch` | 只认数字（`68`/`69`/`73`/`75`/`79`/`81`），写 `v75` 会被判 `Invalid HTP architecture` |
-| `soc_model` | 只认数字编号（SM8650 = 57），不是 `SM8650` 字符串 |
+| `soc_model` | 使用数字编号，SM8350 对应 30，SM8650 对应 57 |
 | 默认策略 | 不写 `htp_arch`/`soc_model`，让 QNN 自己按 DSP 判断，跨机型最稳 |
 | 兜底 | 显式架构 → soc_model → 关 fp16 → 默认性能模式 → VTCM 压到 4 MB → `htp_arch=68`（低档图向前兼容） |
 | 建会话后自检 | NPU 会话建好先拿零输入跑一次，6033/1007 这类只在执行时暴露的错误当场就能发现并换下一组 |
 | skel 从哪读 | Hexagon skel 是 **DSP 侧 fastrpc 打开**的，不是 App dlopen。所以拷一份到 `<filesDir>/ansylab/qnn`、放开读权限、排在 `ADSP_LIBRARY_PATH` 最前——绕开「DSP 读不到 nativeLibraryDir」和「厂商同名 skel 顶掉」 |
 | stub 由谁加载 | `libQnnHtpV*Stub.so` 是 `libQnnHtp.so` 按 soname 找的，厂商 `/vendor/lib64` 有同名库就会抢先命中。启动时用绝对路径先把自己那份推进进程（日志 `stub 预载：ok`） |
-| 实机结果 | 只验过 V75（SM8650）与 V79（SM8750），均 30 fps；V68/V69/V73 无机器可测 |
+| 实机结果 | SM8350（V68）已验证内置 A16W8 模型。一加 11（SM8550、V73）已确认内置 YOLO 使用 NPU。V75 和 V79 的历史实测见页首 |
 
 **兼容性**
 
@@ -926,17 +963,18 @@ python tools/model_convert/convert.py best.pt --no-verify
       执行成功 45.2 ms，输出 [(1, 84, 8400)]
 ```
 
-退出码：`0` 通过；`2` 存在风险项，需上设备自检。
+静态校验或 CPU 试跑失败返回 `2`。缺少试跑依赖也返回 `2`。指定 `--no-verify` 时只检查静态结构，通过后返回 `0` 并提示未验证 CPU。NPU 仍需真机自检。
 
 **校验项**
 
 | 检查 | 不通过的含义 |
 |---|---|
-| 输入为 `[1,3,H,W]` | 不是检测模型的常见布局 |
+| 单个 FLOAT32 输入 `[1,3,S,S]` | 批次、通道或边长与手机端预处理不一致 |
+| 单个 FLOAT32 输出 `[1,4+类别数,候选框数]` | 手机端无法按 YOLO 检测头解析 |
 | 无动态维度 | QNN 无法编译，App 加载失败 |
 | `BatchNorm = 0` | 图会被 QNN 分段，HTP 执行崩溃 |
 | opset ≤ 20 | 太新 QNN EP 不支持 |
-| CPU 试跑成功 | 图本身有问题（算子 / 形状） |
+| CPU 试跑得到非空、有限且形状一致的输出 | 运行环境或模型需要检查 |
 
 **部署与自检**
 
@@ -952,7 +990,7 @@ info = ansylab.probe_model("/data/user/0/com.ansylab.vision/files/ansylab/apps/m
 # {'result': 'ok', 'init_ms': '2247', 'run_ms': '7.3', ...}
 ```
 
-`result`：`ok` 可用；`strict_fail` 图被分段；`run_fail` 执行崩。
+`ok` 表示严格会话已通过试跑。`strict_fail` 表示严格会话创建失败，需结合设备和节点日志分析。`run_fail` 表示会话创建成功但试跑失败。
 
 **常见问题**
 
@@ -991,6 +1029,7 @@ yolo export model=yolov8n.pt format=onnx opset=17 simplify=True dynamic=False im
 |---|---|
 | `tools/ndjson_to_yolo.py` | Ultralytics Platform NDJSON → YOLO 数据集（下载图片、写标签、生成 data.yaml） |
 | `tools/quantize_yolo.py` | INT8 量化（QDQ、per-channel、uint8 激活） |
+| `tools/quantize_v68.py` | 骁龙 888 整图 A16W8 量化，保留检测头与原始 I/O |
 | `tools/validate_quant.py` | fp32 / int8 精度对比 |
 | `tools/diag_quant.py` | 量化异常定位（输出分布、可疑节点） |
 
@@ -1007,6 +1046,9 @@ yolo export model=yolov8n.pt format=onnx opset=17 simplify=True dynamic=False im
 ```bash
 # 1. 数据集
 python tools/ndjson_to_yolo.py dataset.ndjson -o ~/dataset/demo
+# 缺少训练集或独立验证集时，data.yaml 对应项为 null，返回 2。
+# 训练集和验证集有同源或字节相同的图片时，val 为 null。下载失败返回 1。
+# --check-only 只检查清单和来源，不下载或比对图片内容。
 
 # 2. 训练
 yolo detect train model=yolov8n.pt data=~/dataset/demo/data.yaml \
@@ -1052,16 +1094,15 @@ python tools/model_convert/convert.py runs/detect/train/weights/best.pt \
 | `apps/widget` | 全部控件演示（固定区与折叠区各一份） |
 | `apps/imu` | 姿态曲线：加速度 / 角速度 / 欧拉角，固定量程 + 10 秒窗口，可调采样率、暂停清零、导出 CSV |
 
-其中 `serial` / `yolo` / `imu` / `widget` 预置在 APK 内（`assets/demo/`），
-按单个程序增量释放到 `apps/`：老用户升级后只会补上新增的那几个，已存在的绝不覆盖，
-删掉的也不会再冒出来；
-`mouse` 仅为示例源码，需自行导入。自定义程序用主页「+」导入，或通过 adb 拷贝到 `files/ansylab/apps/<名字>/`。
+四个内置程序来自 `assets/demo/`。`mouse` 需要自行导入。升级时会检查 `serial`、`yolo` 和 `imu` 的入口文件指纹。只有仍与已知原版一致的 `main.py` 才会自动更新，现有模型、命令和设置保持原样。
+
+旧版首次复制曾中断的 `yolo` 示例可能缺少模型。升级时会检查安装记录、入口及其余文件。符合原版特征且缺少 `yolov8n.onnx` 时会补齐一次。旧版没有单独记录模型删除操作，因此手动只删过原版模型的目录也可能触发此次补齐。删除整个示例或其入口后不会自动恢复。
 
 ---
 
 ## 12. 调试
 
-通过 adb 直接下发脚本（无需重新打包）：
+Debug 版可通过 adb 下发脚本。以下命令依赖 `run-as`。
 
 ```bash
 adb push script.py /data/local/tmp/x.py
@@ -1080,13 +1121,7 @@ adb shell cat /sdcard/Android/data/com.ansylab.vision/files/ansylab.log
 adb shell run-as com.ansylab.vision cat files/ansylab/logs/last_run.log
 ```
 
-外部镜像存在的原因是远程排障：测试者装的是 release 包、设备没 root，
-以前只能靠截图设置页，现在让他把 `ansylab.log` 发过来就行。
-
-设备 logcat 输出有限（部分机型主缓冲直接是空的），问题定位以这两个文件为主。
-批量探测、性能测量、串口联调等临时脚本放在 `.agent/tools/`（不随仓库构建）。
-
-NPU 起不来时，有两种排障方式：
+提交问题时请提供机型、系统版本、应用版本、`model.info` 和错误前后的相关日志。先移除私有路径、网络地址及敏感内容。
 
 `tools/demo_npu/` 是一个**不预装**的诊断程序（界面版）。压成 zip 后在主页「+」导入，
 点「一键完整诊断」就能看到本机 SoC / 架构 / 随包 skel / 自检结果 / 每档 QNN 配置的成败，
@@ -1100,11 +1135,11 @@ adb shell am start -n com.ansylab.vision/.MainActivity \
     -e script /sdcard/Android/data/com.ansylab.vision/files/npu_diag.py -e autorun true
 ```
 
-串口电脑端联调：
+串口回归可用以下命令运行。测试使用模拟输入，真实吞吐还取决于 OTG、串口芯片、线缆和设备端调度。
 
 ```powershell
-powershell -File .agent/tools/serial_pc_test.ps1 -Port COM10 -Send "PING"
-powershell -File .agent/tools/serial_listen.ps1 -Port COM10 -Seconds 20
+python -m unittest discover -s app/src/test/python -p "test_serial_demo.py" -v
+.\gradlew.bat :app:testDebugUnitTest --tests "com.ansylab.vision.SerialBufferTest"
 ```
 
 ---
@@ -1120,8 +1155,8 @@ powershell -File .agent/tools/serial_listen.ps1 -Port COM10 -Seconds 20
 | NPU 性能模式固定 burst | 不提供降频选项 |
 | 模型须整图可接管 | 见第 8 节；分段会导致 HTP 执行失败 |
 | 无 context 缓存 | 每次启动重新编译图，1.5–6 秒 |
-| APK 体积 | 约 140 MB（HTP skel 66 MB + Python 运行时与库 45 MB + 内置示例 12 MB） |
-| NPU 机型覆盖 | 设计支持骁龙 888 以上；实测只有 8 Gen 3（V75）与 8 Elite（V79），V68/V69/V73 未验证 |
+| APK 体积 | v1.8 正式版约 142 MiB，包含 Python 环境、QNN 运行库及内置模型 |
+| NPU 机型覆盖 | SM8350（V68）、SM8550（V73）、SM8650（V75）和 SM8750（V79）的实测记录见页首。其他机型和自定义模型需单独验证 |
 
 ---
 
@@ -1136,7 +1171,8 @@ powershell -File .agent/tools/serial_listen.ps1 -Port COM10 -Seconds 20
 |---|---|
 | 本项目源码（Kotlin / Python / 脚本） | **AGPL-3.0** |
 | `assets/demo/yolo/yolov8n.onnx` | AGPL-3.0（Ultralytics 预训练权重导出） |
-| Qualcomm QNN 运行库（`app/src/main/jniLibs/`，来自 QNN/QAIRT SDK，不随仓库分发） | Qualcomm AI Engine Direct SDK 许可，非开源 |
+| `assets/accelerators/yolov8n_sm8350.onnx` | 基于上面的 YOLOv8n 量化，沿用 AGPL-3.0 |
+| Qualcomm QNN 运行库（Gradle 引入的 `qnn-runtime`） | Qualcomm AI Engine Direct SDK 许可，非开源 |
 | 第三方依赖 | MIT / Apache-2.0 / BSD / PSF，见第 1 节 |
 
 AGPL-3.0 的主要义务：

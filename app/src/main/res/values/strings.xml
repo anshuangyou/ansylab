@@ -19,6 +19,10 @@
     <string name="unzip_failed">解压失败: %1$s</string>
     <string name="no_app_in_zip">压缩包里没有可用的程序文件</string>
     <string name="import_failed">导入失败：%1$s</string>
+    <string name="import_conflict_title">已存在「%1$s」</string>
+    <string name="import_conflict_body">更新会替换脚本和包内同名文件，保留本地设置与串口指令。另存副本会保留原程序。</string>
+    <string name="import_update">更新程序</string>
+    <string name="import_copy">另存副本</string>
     <string name="imported">已导入 %1$s</string>
     <string name="remove_title">卸载「%1$s」？</string>
     <string name="remove_message">会删除这个程序文件夹及其中的脚本和模型。</string>
@@ -113,4 +117,5 @@
     <string name="crash_empty">（没有详细信息）</string>
     <string name="log_loading">读取中…</string>
     <string name="joystick_value">x=%1$+.2f  y=%2$+.2f</string>
+    <string name="script_stopping">正在等待上一个程序退出，完成后自动启动。</string>
 </resources>

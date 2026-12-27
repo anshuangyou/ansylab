@@ -4,7 +4,7 @@
     yolo_demo/
         icon.png
         main.py             入口脚本
-        yolov8n_int8.onnx   模型
+        yolov8n.onnx        内置模型（可用自备 yolov8n_int8.onnx 覆盖）
 
 固定区：画面 + 状态行 + 摄像头下拉框 + 闪光灯开关
 折叠区：置信度滑块、显示类别名、重置统计
@@ -35,7 +35,7 @@ def cam_label(c):
     return "#%s %s %.1fmm%s" % (c.get("id"), facing, float(c.get("focal", 0.0)), flash)
 
 
-def draw(frame, dets, names, fps, show_names):
+def draw(frame, dets, names, fps, show_names, backend):
     for x1, y1, x2, y2, cls, score in dets:
         color = COLORS[int(cls) % len(COLORS)]
         cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
@@ -47,9 +47,9 @@ def draw(frame, dets, names, fps, show_names):
             cv2.putText(frame, label, (int(x1) + 2, int(y1) - 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
-    cv2.putText(frame, "NPU %.0f fps" % fps, (10, 26),
+    cv2.putText(frame, "%s %.0f fps" % (backend, fps), (10, 26),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 5)
-    cv2.putText(frame, "NPU %.0f fps" % fps, (10, 26),
+    cv2.putText(frame, "%s %.0f fps" % (backend, fps), (10, 26),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 40, 40), 2)
     return frame
 
@@ -59,6 +59,8 @@ def main():
     labels = [cam_label(c) for c in cams] or ["（没有找到相机）"]
 
     model = ansylab.YOLO(MODEL, conf=0.25)
+    session = getattr(model, "info", "")
+    backend = "NPU" if "ep=QNN/HTP" in session else ("CPU" if "ep=CPU" in session else "YOLO")
     view = ansylab.display()
 
     # ---- 固定区 -----------------------------------------------------------
@@ -195,7 +197,7 @@ def main():
                   % (fps, frames, total, cam.current_id))
             last_report = now
 
-        draw(frame, dets, model.names, fps, show_names.value)
+        draw(frame, dets, model.names, fps, show_names.value, backend)
         view.show(frame)
         cv2.waitKey(1)
 

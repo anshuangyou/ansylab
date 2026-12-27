@@ -38,6 +38,7 @@ import json
 import collections
 import math
 import os
+import threading
 import time
 
 import cv2
@@ -70,7 +71,8 @@ def _view(addr, width, height, row_stride=None):
     if row_stride is None or row_stride < width * 4:
         row_stride = width * 4
 
-    total = row_stride * height
+    # 最后一行可能没有行尾填充，视图只覆盖实际像素。
+    total = row_stride * (height - 1) + width * 4
     buffer = (ctypes.c_uint8 * total).from_address(int(addr))
     if row_stride == width * 4:
         return np.frombuffer(buffer, dtype=np.uint8).reshape((height, width, 4))
@@ -86,12 +88,21 @@ def _view(addr, width, height, row_stride=None):
 # 当前脚本的会话代号：PyBridge 每开一次新脚本就 +1。
 # 旧脚本线程发现代号变了会自己退出，避免「返回后立刻重进」时两个脚本同时跑。
 _session_gen = 0
+_thread_session = threading.local()
 
 
-def _bind_session():
+def _bound_generation():
+    # 子线程首次使用时记录所属会话，后续切页不跟随全局代号变化。
+    if not hasattr(_thread_session, "generation"):
+        _thread_session.generation = _session_gen
+    return _thread_session.generation
+
+
+def _bind_session(generation=None):
     """由 runner 在脚本开始执行前调用。"""
     global _session_gen, _display_widget
-    _session_gen = int(_Bridge.sessionGen())
+    _session_gen = int(_Bridge.sessionGen() if generation is None else generation)
+    _thread_session.generation = _session_gen
     _display_widget = None
     # 新会话：旧控件已经随页面清空了，注册表也要重置，
     # 否则网页会列出上一轮已经不存在的控件
@@ -99,17 +110,18 @@ def _bind_session():
         del _widget_registry[:]
         _image_store.clear()
         _image_seq.clear()
-        del _RESOURCES[:]
+        _RESOURCES.clear()
     except Exception:
         pass
 
 # 网页推流服务（ansylab.web() 创建，全局一个）
 _web = None
+_web_lock = threading.RLock()
 
 
 
 def _check_stop():
-    if _Bridge.shouldStop() or int(_Bridge.sessionGen()) != _session_gen:
+    if _Bridge.shouldStop() or int(_Bridge.sessionGen()) != _bound_generation():
         raise KeyboardInterrupt("stop requested")
 
 
@@ -120,7 +132,7 @@ def running():
     否则旧线程会一直占着相机、串口等资源，导致下一个程序打不开同一设备。
     """
     try:
-        return not _Bridge.shouldStop() and int(_Bridge.sessionGen()) == _session_gen
+        return not _Bridge.shouldStop() and int(_Bridge.sessionGen()) == _bound_generation()
     except Exception:
         return False
 
@@ -172,37 +184,48 @@ class Frame:
     `bgr()` 会自动按 CameraX 给的 rotationDegrees 旋转。
     """
 
-    __slots__ = ("_slot", "_rgba", "width", "height", "rotation")
+    __slots__ = ("_slot", "_rgba", "_generation", "_lock", "width", "height", "rotation")
 
-    def __init__(self, slot, width, height, rotation=0, row_stride=None):
+    def __init__(self, slot, width, height, rotation=0, row_stride=None, *, address=None):
         self._slot = slot
+        self._generation = _bound_generation()
+        self._lock = threading.Lock()
         self.rotation = int(rotation) % 360
-        self._rgba = _view(_Native.framePtr(slot), width, height, row_stride)
+        if address is None:
+            address = _Native.framePtr(slot)
+        self._rgba = _view(address, width, height, row_stride)
         if self.rotation in (90, 270):
             self.width = height
             self.height = width
         else:
             self.width = width
             self.height = height
+        _FRAMES.add(self)
 
     @property
     def rgba(self):
+        if self._slot < 0:
+            raise RuntimeError("此帧已归还")
         return self._rgba
 
     def bgr(self, dst=None):
         """转成 OpenCV 习惯的 BGR；传 dst 则零分配写入（dst 尺寸按转正后算）。"""
-        src = self._rgba
-        if self.rotation:
-            src = _rotate(self._rgba, self.rotation)
-        if dst is None:
-            return cv2.cvtColor(src, cv2.COLOR_RGBA2BGR)
-        cv2.cvtColor(src, cv2.COLOR_RGBA2BGR, dst=dst)
-        return dst
+        with self._lock:
+            src = self.rgba
+            if self.rotation:
+                src = _rotate(src, self.rotation)
+            if dst is None:
+                return cv2.cvtColor(src, cv2.COLOR_RGBA2BGR)
+            cv2.cvtColor(src, cv2.COLOR_RGBA2BGR, dst=dst)
+            return dst
 
     def close(self):
-        if self._slot >= 0:
-            _Native.releaseFrame(self._slot)
-            self._slot = -1
+        with self._lock:
+            if self._slot >= 0:
+                _Native.releaseFrame(self._slot)
+                self._slot = -1
+                self._rgba = None
+                _FRAMES.discard(self)
 
     def __enter__(self):
         return self
@@ -223,7 +246,6 @@ class Camera:
 
     def __init__(self, width=640, height=480, fps=30, camera_id=None,
                  focus="continuous"):
-        _track(self)
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
@@ -263,6 +285,7 @@ class Camera:
     # ---------------------------------------------------------------- 打开
     def open(self, camera_id=None, timeout_ms=None):
         """打开相机；camera_id 给空则用当前/默认相机。返回是否拿到首帧。"""
+        _check_stop()
         if camera_id is not None:
             self.camera_id = str(camera_id)
         try:
@@ -273,11 +296,15 @@ class Camera:
             _Bridge.startCameraById(self.width, self.height, self.fps, self.camera_id)
         else:
             _Bridge.startCamera(self.width, self.height, self.fps)
+        _track(self)
         self._last_seq = -1
         ok = self._wait_first_frame(timeout_ms)
         # 只有真的拿到首帧才算打开成功；否则保持未打开，
         # 下一次 frame() 会自动重试 open()，而不是一直读超时
         self._opened = bool(ok)
+        if not ok:
+            self.release()
+            return False
         # 实际生效的 id（有可能指定的相机被系统隐藏，退回了主摄）
         actual = str(_Bridge.cameraCurrentId())
         log("[ansylab] rotation=%d° frame=%dx%d rowStride=%d camera=%s"
@@ -294,12 +321,14 @@ class Camera:
         新脚本已经起来，两个脚本同时抢帧。
         """
         total = self.open_timeout_ms if timeout_ms is None else int(timeout_ms)
-        base = int(_Native.frameSeq())
+        # start 可能在进入轮询前已有首帧。CameraX 要等它归还才会继续投递。
         deadline = time.monotonic() + total / 1000.0
-        while time.monotonic() < deadline:
+        while True:
             _check_stop()
-            if int(_Native.frameSeq()) > base or (base == 0 and int(_Native.frameSeq()) > 0):
+            if int(_Native.frameSeq()) > 0:
                 return True
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.01)
         log("[ansylab] 等待首帧超时（%d ms），可能没有相机权限" % total)
         return False
@@ -323,46 +352,47 @@ class Camera:
     # ---------------------------------------------------------------- id
     @property
     def current_id(self):
-        """当前实际在用的 camera id。"""
+        """当前实际在用的 camera id，尚未打开或已释放时为空。"""
+        if not self._opened or _RESOURCES.get(type(self)) is not self:
+            return ""
+        _check_owner(self)
         return str(_Bridge.cameraCurrentId())
 
     def _wait(self, timeout_ms):
-        """等到一帧比上次新的，返回 slot；超时返回 -1。"""
+        """等到一帧比上次新的，返回包含 slot 和几何信息的快照。超时返回 None。"""
         deadline = time.monotonic() + timeout_ms / 1000.0
         while True:
             _check_stop()
-            seq = _Native.frameSeq()
-            if seq != self._last_seq:
-                slot = _Native.acquireFrame()
-                if slot >= 0:
-                    self._last_seq = seq
-                    return slot
+            info = _Native.takeFrame(self._last_seq)
+            if info is not None:
+                return info
             if time.monotonic() >= deadline:
                 log("[ansylab] 读帧超时 seq=%d last=%d pinned=0x%x dropped=%d"
-                    % (seq, self._last_seq, int(_Native.pinnedMask()),
+                    % (_Native.frameSeq(), self._last_seq, int(_Native.pinnedMask()),
                        int(_Native.droppedFrames())))
-                return -1
+                return None
             time.sleep(0.002)
 
     def frame(self, timeout_ms=2000):
         """返回 Frame（上下文管理器），超时返回 None。"""
-        if not self._opened:
-            self.open()
-        _check_stop()
-
-        slot = self._wait(timeout_ms)
-        if slot < 0:
+        if not self._opened and not self.open():
             return None
-
-        width = int(_Native.frameWidth())
-        height = int(_Native.frameHeight())
-        # 退出程序页时 native 会释放相机帧；若这里拿到的是空指针，说明那一帧
-        # 已经被回收，绝对不能拿去建 numpy 视图（会读到垃圾内存）。
-        if width <= 0 or height <= 0 or not _Native.framePtr(slot):
+        _check_owner(self)
+        info = self._wait(timeout_ms)
+        if info is None:
+            return None
+        slot = int(info[0])
+        try:
+            _, addr, width, height, rotation, stride, self._last_seq = map(int, info)
+            # 退出程序页时 native 会释放相机帧；若这里拿到的是空指针，说明那一帧
+            # 已经被回收，绝对不能拿去建 numpy 视图（会读到垃圾内存）。
+            if width <= 0 or height <= 0 or stride < width * 4 or not addr:
+                raise RuntimeError("相机帧地址或尺寸无效")
+            _check_stop()
+            return Frame(slot, width, height, rotation, stride, address=addr)
+        except BaseException:
             _Native.releaseFrame(slot)
-            return None
-        return Frame(slot, width, height, _Native.rotationDegrees(),
-                     _Native.frameRowStride())
+            raise
 
     def read(self, timeout_ms=2000):
         """返回一帧 BGR ndarray；每次都会分配新数组（兼容老脚本）。"""
@@ -388,7 +418,8 @@ class Camera:
             frame.close()
 
     def release(self):
-        _Bridge.stopCamera()
+        if _untrack(self):
+            _Bridge.stopCamera()
         self._opened = False
 
     def __enter__(self):
@@ -437,8 +468,12 @@ def _present_frame(img):
     if _Bridge.prepareDisplay(width, height):
         addr = _Native.beginDraw()
         if addr:
-            _convert_into(arr, _view(addr, width, height))
-            _Bridge.present()      # 解锁 + 交换前后台 + 通知 UI
+            try:
+                _convert_into(arr, _view(addr, width, height))
+                _Bridge.present()      # 解锁 + 交换前后台 + 通知 UI
+            except BaseException:
+                _Native.cancelDraw()
+                raise
             _publish_web(arr)
             return
 
@@ -496,44 +531,52 @@ def stats():
 #
 # 脚本被强制结束时（切页、停止、崩溃），Python 侧持有的 YOLO/串口/相机/IMU
 # 必须逐个 close，否则下一轮会拿到泄漏的 ORT/QNN 会话或打不开同一串口。
-# 用弱引用登记，对象自己 close 不会影响注册表。
-
-import weakref as _weakref
-
-_RESOURCES = []
+# 函数局部变量可能在 finally 前回收。每种设备由一个后端单例提供，保留最近的所有者。
+_RESOURCES = {}
+_FRAMES = set()
 
 
 def _track(obj):
-    """登记一个需要 close 的对象（在各自 __init__ 里调用）。"""
-    try:
-        _RESOURCES.append(_weakref.ref(obj))
-    except Exception:
-        pass
+    """登记已打开的设备，同一类型只允许当前所有者关闭后端。"""
+    obj._generation = _bound_generation()
+    _RESOURCES[type(obj)] = obj
+
+
+def _check_owner(obj):
+    """已打开的旧对象不能读写被下一个会话接手的设备或推理缓冲。"""
+    generation = getattr(obj, "_generation", None)
+    if generation is None:
+        return
+    if generation != int(_Bridge.sessionGen()) or _RESOURCES.get(type(obj)) is not obj:
+        raise RuntimeError("设备已关闭或已切换到其他会话")
+
+
+def _untrack(obj):
+    if _RESOURCES.get(type(obj)) is not obj:
+        return False
+    if obj._generation != int(_Bridge.sessionGen()):
+        return False
+    del _RESOURCES[type(obj)]
+    return True
 
 
 def _close_all():
-    """关闭所有仍存活的资源。由 runner 在脚本结束时调用。"""
-    alive = []
-    for ref in list(_RESOURCES):
-        obj = ref()
-        if obj is None:
-            continue
-        closed = False
-        for name in ("close", "release"):
-            fn = getattr(obj, name, None)
-            if callable(fn):
-                try:
-                    fn()
-                    closed = True
-                except BaseException:
-                    pass
-                break
-        if not closed:
-            alive.append(ref)
-    _RESOURCES[:] = alive
+    """先归还借用中的帧，再按逆序释放设备，包括函数中未显式关闭的资源。"""
+    generation = _bound_generation()
+    if generation != int(_Bridge.sessionGen()):
+        return
+    for frame in list(_FRAMES):
+        if frame._generation == generation:
+            frame.close()
+    for obj in reversed(list(_RESOURCES.values())):
+        try:
+            (getattr(obj, "close", None) or obj.release)()
+        except BaseException as exc:
+            log("[ansylab] 清理 %s 失败: %s" % (type(obj).__name__, exc))
 
 
 _widget_registry = []
+_widget_lock = threading.RLock()
 
 # image 控件的原始字节：网页 /api/image 直接从这里取
 _image_store = {}
@@ -547,7 +590,8 @@ class _Widget:
 
     def __init__(self, widget_id):
         self.id = widget_id
-        _widget_registry.append(self)
+        with _widget_lock:
+            _widget_registry.append(self)
 
     # ---- 通用能力（所有控件都有）----
     @property
@@ -565,6 +609,9 @@ class _Widget:
     @visible.setter
     def visible(self, v):
         _Bridge.widgetSetVisible(self.id, bool(v))
+        web = _web
+        if not v and web is not None:
+            web.forget_widget(self.id, suspended=True)
 
     def show(self):
         self.visible = True
@@ -581,6 +628,9 @@ class _Widget:
     @enabled.setter
     def enabled(self, v):
         _Bridge.widgetSetEnabled(self.id, bool(v))
+        web = _web
+        if not v and web is not None:
+            web.forget_widget(self.id, suspended=True)
 
     def enable(self):
         self.enabled = True
@@ -592,7 +642,19 @@ class _Widget:
 
     def remove(self):
         """从界面移除该控件。"""
-        _Bridge.widgetRemove(self.id)
+        global _display_widget
+        with _widget_lock:
+            if self not in _widget_registry:
+                return
+            _Bridge.widgetRemove(self.id)
+            _widget_registry[:] = [w for w in _widget_registry if w.id != self.id]
+            _image_store.pop(self.id, None)
+            _image_seq.pop(self.id, None)
+            if self is _display_widget:
+                _display_widget = None
+            web = _web
+            if web is not None:
+                web.forget_widget(self.id, display=isinstance(self, Display))
 
     def __repr__(self):
         return "<%s %s>" % (self.__class__.__name__, self.id)
@@ -660,7 +722,8 @@ class Display(_Widget):
     """
 
     def show(self, img):
-        _present_frame(img)
+        if self is _display_widget:
+            _present_frame(img)
 
 
 class TextInput(_Widget):
@@ -721,8 +784,8 @@ class Joystick(_Widget):
         return (self.x, self.y)
 
     def set(self, x, y):
-        """脚本（或网页）也能设置摇杆位置。"""
-        _Bridge.widgetSetJoystick(self.id, float(x), float(y), False)
+        """脚本设置的坐标保留到下次更新，远程输入另有失联保护。"""
+        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), False)
 
     def __repr__(self):
         return "<Joystick %.2f,%.2f>" % (self.x, self.y)
@@ -742,10 +805,10 @@ class DoubleJoystick(_Widget):
                 float(_Bridge.joystickY(self.id, True)))
 
     def set_left(self, x, y):
-        _Bridge.widgetSetJoystick(self.id, float(x), float(y), False)
+        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), False)
 
     def set_right(self, x, y):
-        _Bridge.widgetSetJoystick(self.id, float(x), float(y), True)
+        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), True)
 
     def __repr__(self):
         return "<DoubleJoystick %s %s>" % (self.left, self.right)
@@ -841,9 +904,12 @@ class Image(_Widget):
             if not ok:
                 raise RuntimeError("图片编码失败")
             data = buf.tobytes()
-        _image_store[self.id] = data
-        _image_seq[self.id] = _image_seq.get(self.id, 0) + 1
-        _Bridge.imageSet(self.id, data)
+        with _widget_lock:
+            if self not in _widget_registry:
+                return self
+            _image_store[self.id] = data
+            _image_seq[self.id] = _image_seq.get(self.id, 0) + 1
+            _Bridge.imageSet(self.id, data)
         return self
 
 
@@ -883,21 +949,25 @@ class Plot(_Widget):
         """把当前曲线导出成 CSV（第一列是序号，后面每列一条线）。"""
         if not self._plot:
             raise RuntimeError("还没有数据")
-        if not path:
-            try:
-                root = data_root()
-            except Exception:
-                root = ""
-            d = os.path.join(root, "captures")
-            try:
-                os.makedirs(d, exist_ok=True)
-            except Exception:
-                pass
-            stamp = time.strftime("%Y%m%d_%H%M%S") + "_%03d" % int(time.time() * 1000 % 1000)
-            path = os.path.join(d, "plot_%s.csv" % stamp)
         rows = list(self._plot)
         ch = max(len(r) for r in rows)
-        with open(path, "w", encoding="utf-8") as fp:
+        if path:
+            # 显式指定目标时沿用覆盖写入，自动命名绝不覆盖已有文件。
+            output = open(path, "w", encoding="utf-8")
+        else:
+            d = os.path.join(data_root(), "captures")
+            os.makedirs(d, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S") + "_%03d" % int(time.time() * 1000 % 1000)
+            suffix = 0
+            while True:
+                tail = "_%d" % suffix if suffix else ""
+                path = os.path.join(d, "plot_%s%s.csv" % (stamp, tail))
+                try:
+                    output = open(path, "x", encoding="utf-8")
+                    break
+                except FileExistsError:
+                    suffix += 1
+        with output as fp:
             fp.write(",".join(["index"] + ["ch%d" % (i + 1) for i in range(ch)]) + "\n")
             for i, r in enumerate(rows):
                 vals = ["%.6f" % v for v in r]
@@ -1022,10 +1092,10 @@ def display(region="main"):
     显示画面一律走 `view.show(img)`，不再提供 imshow。
     """
     global _display_widget
-    wid = _Bridge.addDisplay(str(region))
-    if _display_widget is None:
-        _display_widget = str(wid)
-    return Display(_display_widget)
+    with _widget_lock:
+        if _display_widget is None:
+            _display_widget = Display(str(_Bridge.addDisplay(str(region))))
+        return _display_widget
 
 
 def _web_password():
@@ -1053,7 +1123,7 @@ def _autostart_web():
             return None
     except Exception:
         return None
-    return web()
+    return _start_web(8080, 15.0, 70, explicit=False)
 
 
 def web(port=8080, token="", fps=15.0, quality=70):
@@ -1067,24 +1137,32 @@ def web(port=8080, token="", fps=15.0, quality=70):
 
     视频流地址是 `<url>stream`，`view.show()` 每帧会自动送过去。
     """
+    return _start_web(port, fps, quality, explicit=True)
+
+
+def _start_web(port, fps, quality, explicit):
     global _web
-    if _web is None:
+    with _web_lock:
+        if _web is not None and _web.reuse(explicit, port, fps, quality):
+            return _web
         import ansylab_web
-        _web = ansylab_web.WebServer(
+        server = ansylab_web.WebServer(
             registry=_widget_registry, bridge=_Bridge,
             port=int(port), password=_web_password(),
             fps=float(fps), quality=int(quality))
-        _web.start()
-    # 脚本显式启动：不让设置里的开关把它停掉
-    _web._explicit = True
-    return _web
+        # 先声明启动方式，避免监听线程刚启动时误停显式服务。
+        server._explicit = explicit
+        server.start()
+        _web = server
+        return server
 
 
 def _shutdown_web():
     """脚本结束时关掉网页服务（由 runner 调用）。"""
     global _web
-    w = _web
-    _web = None
+    with _web_lock:
+        w = _web
+        _web = None
     if w is not None:
         try:
             w.stop()
@@ -1095,8 +1173,16 @@ def _shutdown_web():
 def clear_widgets():
     """清空控件区（程序页每次进入时会自动清一次）。"""
     global _display_widget
-    _display_widget = None
-    _Bridge.clearWidgets()
+    with _widget_lock:
+        _Bridge.clearWidgets()
+        _display_widget = None
+        # WebServer 持有同一个列表，必须原地清空。
+        _widget_registry.clear()
+        _image_store.clear()
+        _image_seq.clear()
+        web = _web
+        if web is not None:
+            web.forget_widget(None, display=True)
 
 
 def slider(label, min=0.0, max=1.0, step=0.01, value=None, region="panel"):
@@ -1309,17 +1395,18 @@ class Imu:
     """
 
     def __init__(self):
-        _track(self)
         self._kinds = []
         self._rate = 0
 
     def enable(self, *kinds, **kwargs):
-        """开启指定传感器；rate_hz 默认 50。返回空串表示成功，否则是错误信息。"""
+        """所选通道均为必需项。全部开启返回空串，任一失败则撤销本次订阅并返回错误。"""
         if len(kinds) == 1 and isinstance(kinds[0], (list, tuple)):
             kinds = tuple(kinds[0])
         rate = int(kwargs.get("rate_hz", 50))
         self._kinds = [str(k) for k in kinds] or ["accel"]
         self._rate = rate
+        _check_stop()
+        _track(self)
         err = _Bridge.imuStart(",".join(self._kinds), rate)
         return "" if err is None else str(err)
 
@@ -1432,11 +1519,12 @@ class Imu:
                 (float(raw[6]), float(raw[7]), float(raw[8])))
 
     def close(self):
-        _Bridge.imuStop()
+        if _untrack(self):
+            _Bridge.imuStop()
 
     def disable(self):
         """停掉传感器（和 close 等价，和 enable 对称）。"""
-        _Bridge.imuStop()
+        self.close()
 
     def __enter__(self):
         return self
@@ -1490,7 +1578,6 @@ class Serial:
 
     def __init__(self, baud=115200, index=0, data_bits=8, stop_bits=1,
                  parity=PARITY_NONE, flow=FLOW_NONE):
-        _track(self)
         self.baud = int(baud)
         self.index = int(index)
         self.data_bits = int(data_bits)
@@ -1498,6 +1585,8 @@ class Serial:
         self.parity = int(parity)
         self.flow = int(flow)
         self._opened = False
+        # read_line 预读的下一行也必须能由 read / read_until 取回。
+        self._pending = bytearray()
 
     # ---------------------------------------------------------------- 枚举
     @staticmethod
@@ -1524,11 +1613,14 @@ class Serial:
         """打开串口，返回空串表示成功，否则是错误信息。"""
         if index is not None:
             self.index = int(index)
+        _check_stop()
+        self._pending.clear()
         err = _Bridge.serialOpen(self.index, self.baud, self.data_bits,
                                  self.stop_bits, self.parity, self.flow)
         err = "" if err is None else str(err)
         self._opened = err == ""
         if self._opened:
+            _track(self)
             log("[ansylab] 串口已打开 #%d @%d" % (self.index, self.baud))
         else:
             log("[ansylab] 串口打开失败: " + err)
@@ -1546,11 +1638,12 @@ class Serial:
     @property
     def available(self):
         """还没读走的字节数。"""
-        return int(_Bridge.serialAvailable())
+        return len(self._pending) + int(_Bridge.serialAvailable())
 
     # ---------------------------------------------------------------- 读写
     def write(self, data):
         """写字节串或 str（str 按 UTF-8 编码）。返回写入字节数，失败 -1。"""
+        _check_owner(self)
         if isinstance(data, str):
             data = data.encode("utf-8")
         return int(_Bridge.serialWrite(bytes(data), 1000))
@@ -1561,26 +1654,48 @@ class Serial:
 
     def read(self, max_bytes=256):
         """非阻塞读，返回 bytes（可能为空）。"""
-        return bytes(_Bridge.serialRead(int(max_bytes)))
+        _check_owner(self)
+        size = max(0, int(max_bytes))
+        if not size:
+            return b""
+        if not self._pending:
+            return bytes(_Bridge.serialRead(size))
+        count = min(size, len(self._pending))
+        rest = bytes(_Bridge.serialRead(size - count)) if count < size else b""
+        prefix = bytes(self._pending[:count])
+        del self._pending[:count]
+        return prefix + rest
 
     def read_text(self, max_bytes=256, encoding="utf-8"):
         """非阻塞读并解码；非法字节用 replace 兜住。"""
         return self.read(max_bytes).decode(encoding, errors="replace")
 
     def read_line(self, timeout_ms=1000, max_bytes=4096):
-        """读到换行为止，返回 str（超时返回已收到的部分）。"""
-        buf = bytearray()
+        """返回到首个换行为止的文本，含换行。超时或达到总字节上限时返回已读部分。"""
+        _check_owner(self)
+        limit = max(0, int(max_bytes))
+        if not limit:
+            return ""
         deadline = time.monotonic() + timeout_ms / 1000.0
-        while time.monotonic() < deadline:
+        offset = 0
+        while True:
             _check_stop()
-            chunk = self.read(max_bytes)
-            if chunk:
-                buf.extend(chunk)
-                if b"\n" in chunk:
-                    break
+            newline = self._pending.find(b"\n", offset, limit)
+            if newline != -1:
+                size = newline + 1
+                break
+            offset = len(self._pending)
+            if offset >= limit or time.monotonic() >= deadline:
+                size = min(offset, limit)
+                break
+            chunk = _Bridge.serialRead(min(limit - offset, 4096))
+            if len(chunk):
+                self._pending.extend(bytes(chunk))
             else:
                 time.sleep(0.005)
-        return bytes(buf).decode("utf-8", errors="replace")
+        line = bytes(self._pending[:size])
+        del self._pending[:size]
+        return line.decode("utf-8", errors="replace")
 
     def read_until(self, timeout_ms=1000, max_bytes=4096):
         """一直读到暂时没有新数据（适合收一整包）。"""
@@ -1604,14 +1719,22 @@ class Serial:
     def stats(self):
         """返回 dict：open/name/rx/tx/pending/error。"""
         try:
-            return json.loads(str(_Bridge.serialStats()))
+            stats = json.loads(str(_Bridge.serialStats()))
+            stats["pending"] = int(stats.get("pending", 0)) + len(self._pending)
+            return stats
         except Exception:
             return {}
 
     def flush_input(self):
-        """丢掉接收缓存里还没读的字节。"""
-        while self.read(4096):
-            pass
+        """丢掉调用时已缓存的字节。持续来数也不会一直等待队列为空。"""
+        _check_owner(self)
+        remaining = self.available
+        while remaining > 0:
+            _check_stop()
+            chunk = self.read(min(4096, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
 
     # ------------------------------------------------------- 控制线 / 流控
     def set_dtr(self, on):
@@ -1631,9 +1754,23 @@ class Serial:
         parts = raw.split(",")
         return tuple(p == "1" for p in parts)
 
+    def _close(self, drain):
+        try:
+            if _untrack(self):
+                if drain:
+                    return bytes(self._pending) + bytes(_Bridge.serialCloseAndDrain())
+                _Bridge.serialClose()
+            return b""
+        finally:
+            self._pending.clear()
+            self._opened = False
+
+    def close_and_drain(self):
+        """关闭并返回已入队、尚未读走的数据，包含 read_line 预读的字节。"""
+        return self._close(True)
+
     def close(self):
-        _Bridge.serialClose()
-        self._opened = False
+        self._close(False)
 
     def __enter__(self):
         self.open()
@@ -1666,15 +1803,16 @@ class YOLO:
 
     def __init__(self, model_path, conf=0.25, iou=0.45, imgsz=None, names=None,
                  use_npu=True):
-        _track(self)
         self.model_path = str(model_path)
         self.conf = float(conf)
         self.iou = float(iou)
         self.use_npu = bool(use_npu)
 
+        _check_stop()
         err = _Bridge.yoloInit(self.model_path, self.use_npu)
         if err:
             raise RuntimeError("YOLO 初始化失败: %s" % err)
+        _track(self)
         print("[yolo] %s" % _Bridge.yoloInfo())
 
         # 类名、类别数、输入尺寸都以模型 metadata 为准，代码里不内置类别表
@@ -1757,7 +1895,9 @@ class YOLO:
                   out=self._in_view[0], dtype=np.float32)
         return scale, dx, dy
 
-    def _postprocess(self, raw, scale, dx, dy, orig_w, orig_h):
+    def _postprocess(self, raw, scale, dx, dy, orig_w, orig_h, conf=None, iou=None):
+        threshold = self.conf if conf is None else float(conf)
+        overlap = self.iou if iou is None else float(iou)
         out = np.frombuffer(raw, dtype=np.float32)
         nc = self._nc
         if nc <= 0 or out.size % (4 + nc) != 0:
@@ -1769,7 +1909,7 @@ class YOLO:
         scores_all = out[:, 4:]
         cls = np.argmax(scores_all, axis=1)
         scores = scores_all[np.arange(scores_all.shape[0]), cls]
-        keep = scores >= self.conf
+        keep = scores >= threshold
         if not np.any(keep):
             return []
 
@@ -1792,37 +1932,32 @@ class YOLO:
 
         # 统一约定：(x1, y1, x2, y2, cls, score)；NMS 与调用方都用这个顺序
         dets = np.stack([x1, y1, x2, y2, cls.astype(np.float32), scores], axis=1)
-        return _nms(dets, self.iou)
+        return _nms(dets, overlap)
 
     def detect(self, img, conf=None, iou=None):
         if img is None:
             return []
-        if conf is not None:
-            old, self.conf = self.conf, float(conf)
+        _check_stop()
+        _check_owner(self)
+        # 单次阈值只用于本次后处理，默认配置不随调用改变。
+        orig_h, orig_w = img.shape[:2]
+        t0 = time.monotonic()
+        if self._in_view is not None:
+            # 快路径：预处理直接写进 native 缓冲，只传一次指针
+            scale, dx, dy = self._preprocess_native(img)
+            t1 = time.monotonic()
+            raw = _Bridge.yoloRunNative()
         else:
-            old = None
-        try:
-            orig_h, orig_w = img.shape[:2]
-            t0 = time.monotonic()
-            if self._in_view is not None:
-                # 快路径：预处理直接写进 native 缓冲，只传一次指针
-                scale, dx, dy = self._preprocess_native(img)
-                t1 = time.monotonic()
-                raw = _Bridge.yoloRunNative()
-            else:
-                tensor, scale, dx, dy = self._preprocess(img)
-                t1 = time.monotonic()
-                raw = _Bridge.yoloRun(tensor.tobytes())
-            t2 = time.monotonic()
-            if raw is None:
-                return []
-            dets = self._postprocess(raw, scale, dx, dy, orig_w, orig_h)
-            t3 = time.monotonic()
-            self.last_timing = ((t1 - t0) * 1000.0, (t2 - t1) * 1000.0, (t3 - t2) * 1000.0)
-            return dets
-        finally:
-            if old is not None:
-                self.conf = old
+            tensor, scale, dx, dy = self._preprocess(img)
+            t1 = time.monotonic()
+            raw = _Bridge.yoloRun(tensor.tobytes())
+        t2 = time.monotonic()
+        if raw is None:
+            raise RuntimeError("YOLO 推理失败：后端未返回结果，请检查模型输入与运行日志")
+        dets = self._postprocess(raw, scale, dx, dy, orig_w, orig_h, conf=conf, iou=iou)
+        t3 = time.monotonic()
+        self.last_timing = ((t1 - t0) * 1000.0, (t2 - t1) * 1000.0, (t3 - t2) * 1000.0)
+        return dets
 
     @property
     def info(self):
@@ -1836,7 +1971,8 @@ class YOLO:
             return ""
 
     def close(self):
-        _Bridge.yoloClose()
+        if _untrack(self):
+            _Bridge.yoloClose()
 
 
 def _nms(dets, iou_thres):

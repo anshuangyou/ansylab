@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -34,10 +35,21 @@ struct BorrowedSlot {
     int width = 0;
     int height = 0;
     int rowStride = 0;
+    int rotation = 0;
 };
 
 BorrowedSlot gSlots[kSlots];
-std::atomic<int> gPinned[kSlots];
+// 非零为对应读者的租约号。计数跨 reset 保留，迟到的 release 不得关闭复用后的槽。
+std::atomic<int> gPinned[kSlots]{};
+int gNextLease = 0;  // 由 gSlotLock 保护
+
+int leasedSlot(int lease) {
+    if (lease <= 0) return -1;
+    for (int i = 0; i < kSlots; ++i) {
+        if (gPinned[i].load() == lease) return i;
+    }
+    return -1;
+}
 std::atomic<long long> gSeq{0};
 std::atomic<int> gLatest{-1};
 std::atomic<int> gNext{0};
@@ -48,8 +60,6 @@ std::atomic<long long> gBorrowed{0};   // 累计借出的帧数
 std::atomic<int> gRotationDegrees{0};  // CameraX 给出的旋转角（0/90/180/270）
 std::atomic<int> gRowStride{0};        // 相机每行的字节数（可能 > width*4）
 
-jmethodID gProxyCloseMethod = nullptr;
-jmethodID gBufferPositionMethod = nullptr;
 
 // ---------------------------------------------------------------------------
 // 模型输入缓冲（float32 NCHW）
@@ -142,15 +152,16 @@ int pickSlot() {
     return -1;
 }
 
-jmethodID proxyCloseMethod(JNIEnv *env, jobject proxy) {
-    if (gProxyCloseMethod == nullptr && env != nullptr && proxy != nullptr) {
-        jclass cls = env->GetObjectClass(proxy);
-        if (cls != nullptr) {
-            gProxyCloseMethod = env->GetMethodID(cls, "close", "()V");
-            env->DeleteLocalRef(cls);
-        }
-    }
-    return gProxyCloseMethod;
+jmethodID proxyCloseMethod(JNIEnv *env) {
+    // 不同机型或相机可交付不同的实现类，缓存接口方法而非首个实例的方法。
+    static const jmethodID method = [env] {
+        jclass cls = env->FindClass("androidx/camera/core/ImageProxy");
+        if (!cls) return static_cast<jmethodID>(nullptr);
+        auto close = env->GetMethodID(cls, "close", "()V");
+        env->DeleteLocalRef(cls);
+        return close;
+    }();
+    return method;
 }
 
 /** 归还一帧给相机：close 之后 CameraX 才会交出下一帧。 */
@@ -158,7 +169,7 @@ void closeProxy(JNIEnv *env, jobject proxy) {
     if (proxy == nullptr || env == nullptr) {
         return;
     }
-    jmethodID method = proxyCloseMethod(env, proxy);
+    jmethodID method = proxyCloseMethod(env);
     if (method != nullptr) {
         env->CallVoidMethod(proxy, method);
         if (env->ExceptionCheck()) {
@@ -170,6 +181,7 @@ void closeProxy(JNIEnv *env, jobject proxy) {
 /** 关闭槽位并释放 GlobalRef；之后该槽位可以被下一帧复用。调用方需持有 gSlotLock。 */
 void closeSlot(JNIEnv *env, int idx) {
     BorrowedSlot &slot = gSlots[idx];
+    if (gLatest.load() == idx) gLatest.store(-1);
     if (slot.proxy != nullptr) {
         if (env != nullptr) {
             closeProxy(env, slot.proxy);
@@ -207,6 +219,12 @@ void pushBorrowed(JNIEnv *env, jobject proxy, uint8_t *data, int rowStride, int 
         closeSlot(env, idx);  // 理论上不会发生
     }
     slot.proxy = env->NewGlobalRef(proxy);
+    if (slot.proxy == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        closeProxy(env, proxy);
+        return;
+    }
+    slot.rotation = rotationDegrees;
     slot.data = data;
     slot.width = w;
     slot.height = h;
@@ -261,20 +279,22 @@ extern "C" {
 ANSYLAB_API int ansylab_acquire() {
     std::lock_guard<std::recursive_mutex> lock(gSlotLock);
     const int idx = gLatest.load(std::memory_order_acquire);
-    if (idx < 0) {
-        return -1;
-    }
-    int expected = 0;
-    if (!gPinned[idx].compare_exchange_strong(expected, 1)) {
+    if (idx < 0 || gSlots[idx].data == nullptr) return -1;
+    if (gPinned[idx].load() != 0) {
         return -1;  // 已经有一个读者占着这一帧
     }
-    return idx;
+    do {
+        gNextLease = gNextLease == INT_MAX ? 1 : gNextLease + 1;
+    } while (leasedSlot(gNextLease) >= 0);
+    gPinned[idx].store(gNextLease, std::memory_order_release);
+    return gNextLease;
 }
 
-ANSYLAB_API void ansylab_release(int slot) {
+ANSYLAB_API void ansylab_release(int lease) {
     std::lock_guard<std::recursive_mutex> lock(gSlotLock);
-    if (slot >= 0 && slot < kSlots) {
-        gPinned[slot].store(0, std::memory_order_release);
+    const int idx = leasedSlot(lease);
+    if (idx >= 0) {
+        gPinned[idx].store(0, std::memory_order_release);
     }
 }
 
@@ -289,9 +309,10 @@ ANSYLAB_API int ansylab_pinned_mask() {
     return mask;
 }
 
-ANSYLAB_API uint8_t *ansylab_slot_ptr(int slot) {
+ANSYLAB_API uint8_t *ansylab_slot_ptr(int lease) {
     std::lock_guard<std::recursive_mutex> lock(gSlotLock);
-    if (slot < 0 || slot >= kSlots || gSlots[slot].data == nullptr) {
+    const int slot = leasedSlot(lease);
+    if (slot < 0 || gSlots[slot].data == nullptr) {
         return nullptr;
     }
     return gSlots[slot].data;
@@ -323,18 +344,10 @@ ANSYLAB_API long long ansylab_display_seq() {
 }
 
 ANSYLAB_API void ansylab_reset() {
-    for (auto &slot : gSlots) {
-        // 不能在这里 close ImageProxy：没有 JNIEnv。JNI 的 reset 会先调
-        // closeSlot 把每一帧还回去，再走这里清计数。
-        slot.proxy = nullptr;
-        slot.data = nullptr;
-        slot.width = 0;
-        slot.height = 0;
-        slot.rowStride = 0;
-    }
-    for (auto &pin : gPinned) {
-        pin.store(0);
-    }
+    std::lock_guard<std::recursive_mutex> lock(gSlotLock);
+    // 不能在这里 close ImageProxy：没有 JNIEnv。JNI 的 reset 会先调
+    // closeSlot 归还未被占用的帧，再走这里清计数。
+    // 仍在借用的帧保留全部字段，等对应的 releaseFrame 归还。
     gLatest.store(-1);
     gNext.store(0);
     gSeq.store(0);
@@ -342,6 +355,8 @@ ANSYLAB_API void ansylab_reset() {
     gBorrowed.store(0);
     gWidth.store(0);
     gHeight.store(0);
+    gRowStride.store(0);
+    gRotationDegrees.store(0);
 }
 
 }  // extern "C"
@@ -367,22 +382,27 @@ Java_com_ansylab_vision_NativeCamera_pushFrame(JNIEnv *env, jclass /* clazz */,
     }
 
     // ByteBuffer 的 position 可能不是 0，指针要加上偏移。
-    if (gBufferPositionMethod == nullptr) {
-        jclass bufferClass = env->FindClass("java/nio/Buffer");
-        if (bufferClass != nullptr) {
-            gBufferPositionMethod = env->GetMethodID(bufferClass, "position", "()I");
-            env->DeleteLocalRef(bufferClass);
-        }
+    static const jmethodID positionMethod = [env] {
+        jclass cls = env->FindClass("java/nio/Buffer");
+        if (!cls) return static_cast<jmethodID>(nullptr);
+        auto position = env->GetMethodID(cls, "position", "()I");
+        env->DeleteLocalRef(cls);
+        return position;
+    }();
+    const jint position = positionMethod ? env->CallIntMethod(buffer, positionMethod) : -1;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        closeProxy(env, image);
+        return;
     }
-    jint position = 0;
-    if (gBufferPositionMethod != nullptr) {
-        position = env->CallIntMethod(buffer, gBufferPositionMethod);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            position = 0;
-        }
+    // 末行可以不包含填充。只需保证实际要读取的像素均在该缓冲内。
+    const jlong rowBytes = static_cast<jlong>(width) * 4;
+    if (position < 0 || width <= 0 || height <= 0 || rowStride < rowBytes ||
+        position + static_cast<jlong>(height - 1) * rowStride + rowBytes >
+            env->GetDirectBufferCapacity(buffer)) {
+        closeProxy(env, image);
+        return;
     }
-
     pushBorrowed(env, image, base + position, rowStride, width, height, rotationDegrees);
 }
 
@@ -432,12 +452,31 @@ Java_com_ansylab_vision_NativeCamera_acquireFrame(JNIEnv *, jclass) {
     return ansylab_acquire();
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_ansylab_vision_NativeCamera_releaseFrame(JNIEnv *env, jclass, jint slot) {
-    if (slot < 0 || slot >= kSlots) {
-        return;
-    }
+// 一次读出地址和全部元数据，避免跨帧读取不同尺寸或读到 reset 后的全局计数。
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_ansylab_vision_NativeCamera_takeFrame(JNIEnv *env, jclass, jlong lastSeq) {
     std::lock_guard<std::recursive_mutex> lock(gSlotLock);
+    const auto seq = gSeq.load();
+    if (seq == lastSeq) return nullptr;
+    const int lease = ansylab_acquire();
+    if (lease < 0) return nullptr;
+    const auto &slot = gSlots[leasedSlot(lease)];
+    const jlong fields[] = {lease, reinterpret_cast<jlong>(slot.data), slot.width,
+                            slot.height, slot.rotation, slot.rowStride, seq};
+    jlongArray info = env->NewLongArray(7);
+    if (info) env->SetLongArrayRegion(info, 0, 7, fields);
+    if (!info || env->ExceptionCheck()) {
+        ansylab_release(lease);
+        return nullptr;
+    }
+    return info;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ansylab_vision_NativeCamera_releaseFrame(JNIEnv *env, jclass, jint lease) {
+    std::lock_guard<std::recursive_mutex> lock(gSlotLock);
+    const int slot = leasedSlot(lease);
+    if (slot < 0) return;
     // 先解引用计数把帧还给相机，再放开槽位让下一帧可以进来。
     closeSlot(env, slot);
     gPinned[slot].store(0, std::memory_order_release);
@@ -509,19 +548,22 @@ Java_com_ansylab_vision_NativeCamera_pinnedMask(JNIEnv *, jclass) {
     return ansylab_pinned_mask();
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_ansylab_vision_NativeCamera_reset(JNIEnv *env, jclass) {
-    // 停相机时必须把借出去的帧全部还回去，否则 CameraX 会一直等 close，
-    // 下次启动相机拿不到新帧。
+    // 已借出的帧只能由读者归还。返回 false 时调用方需延迟解绑。
     // 加锁：分析线程可能正在 pushFrame，Python 线程可能在 beginDraw/endDraw。
     {
         std::lock_guard<std::recursive_mutex> lock(gSlotLock);
         for (int i = 0; i < kSlots; ++i) {
-            closeSlot(env, i);
+            if (gPinned[i].load() == 0) closeSlot(env, i);
         }
         ansylab_reset();
+        if (ansylab_pinned_mask() != 0) return JNI_FALSE;
     }
+    std::lock_guard<std::recursive_mutex> lock(gHwLock);
+    if (gHwDrawing) return JNI_FALSE;
     releaseHwBuffers(env);
+    return JNI_TRUE;
 }
 
 // --- 硬件显示：Kotlin 侧创建 AHardwareBuffer，这里只负责锁定/解锁 ---------
@@ -530,6 +572,7 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_ansylab_vision_NativeCamera_setDisplayBuffers(
         JNIEnv *env, jclass, jobject buffer0, jobject buffer1, jint width, jint height) {
     std::lock_guard<std::recursive_mutex> lock(gHwLock);
+    if (gHwDrawing) return JNI_FALSE;
     releaseHwBuffers(env);
     if (buffer0 == nullptr || buffer1 == nullptr || width <= 0 || height <= 0) {
         return JNI_FALSE;
@@ -589,6 +632,12 @@ Java_com_ansylab_vision_NativeCamera_beginDraw(JNIEnv *, jclass) {
         gStaging.assign(static_cast<size_t>(gHwW) * gHwH * 4, 0);
     }
     return reinterpret_cast<jlong>(gStaging.data());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ansylab_vision_NativeCamera_cancelDraw(JNIEnv *, jclass) {
+    std::lock_guard<std::recursive_mutex> lock(gHwLock);
+    releaseHwLocked();
 }
 
 extern "C" JNIEXPORT void JNICALL

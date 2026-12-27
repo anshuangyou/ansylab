@@ -19,6 +19,10 @@
     <string name="unzip_failed">Unzip failed: %1$s</string>
     <string name="no_app_in_zip">No usable program file in the archive</string>
     <string name="import_failed">Import failed: %1$s</string>
+    <string name="import_conflict_title">%1$s already exists</string>
+    <string name="import_conflict_body">Updating replaces scripts and matching files while keeping your settings and serial commands. Save a copy to keep the original app.</string>
+    <string name="import_update">Update</string>
+    <string name="import_copy">Save a copy</string>
     <string name="imported">Imported %1$s</string>
     <string name="remove_title">Remove "%1$s"?</string>
     <string name="remove_message">This deletes the program folder along with its scripts and models.</string>
@@ -113,4 +117,5 @@
     <string name="crash_empty">(no details)</string>
     <string name="log_loading">Loading…</string>
     <string name="joystick_value">x=%1$+.2f  y=%2$+.2f</string>
+    <string name="script_stopping">Waiting for the previous program to exit. This program will start automatically.</string>
 </resources>

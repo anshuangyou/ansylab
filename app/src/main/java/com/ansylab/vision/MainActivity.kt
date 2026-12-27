@@ -35,17 +35,15 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 当前可见的程序页；没有时为 null，帧直接丢弃。 */
-    private var sink: DisplaySink? = null
+    @Volatile private var sink: DisplaySink? = null
 
     private var displayBitmap: Bitmap? = null
-    private var worker: Thread? = null
 
     /** 崩溃记录文件名。 */
     private val CRASH_FILE = "crash_last.txt"
 
     /** 当前正在跑的脚本绝对路径 / 最近一次启动来源（防重复启动用）。 */
     private var runningPath: String? = null
-    private var lastStartFrom: String = ""
 
     @Volatile
     private var presentScheduled = false
@@ -95,7 +93,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         camera = CameraController(applicationContext, this)
-        PyBridge.attach(this, camera)
+        PyBridge.attach(this)
 
         installCrashHandler()
         checkLastCrash()
@@ -108,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         logPythonVersion()
         logNativeVersion()
         ensureCameraPermission()
-        handleLaunchIntent(intent)
+        if (savedInstanceState == null) handleLaunchIntent(intent)
     }
 
     // ------------------------------------------------------------------ 导航
@@ -119,7 +117,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun showHome() {
-        stopWorkerAsync(pageToken)
         supportFragmentManager.beginTransaction()
             .replace(R.id.navHost, HomeFragment())
             .commitNow()
@@ -202,7 +199,10 @@ class MainActivity : AppCompatActivity() {
 
     /** 脚本异常：显示在当前程序页上。 */
     fun postScriptError(text: String) {
+        val token = pageToken
+        if (PyBridge.shouldStop()) return
         runOnUiThread {
+            if (!scripts.isCurrent(token)) return@runOnUiThread
             log("[py] 脚本异常: " + text.lineSequence().lastOrNull { it.isNotBlank() })
             val f = supportFragmentManager.findFragmentById(R.id.navHost) as? AppFragment
             f?.showScriptError(text)
@@ -251,6 +251,8 @@ class MainActivity : AppCompatActivity() {
 
     /** 兼容 ADB 通道：直接给一个 .py 路径（不在 apps/ 里）。 */
     fun openScript(path: String) {
+        val shown = supportFragmentManager.findFragmentById(R.id.navHost) as? AppFragment
+        if (shown?.currentScriptPath == path) return
         val fragment = AppFragment.newInstance(null, path)
         supportFragmentManager.beginTransaction()
             .replace(R.id.navHost, fragment)
@@ -273,24 +275,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 程序页会话令牌：每次进页面 +1，用来丢弃「旧页面迟到的 stop」。 */
-    private var pageToken = 0
+    @Volatile private var pageToken = 0
 
     fun startApp(app: AppEntry?, scriptPath: String?): Int {
-        stopWorker(500)
-
-        val token = ++pageToken
-        log("[page] start token=$token")
-
-        val script = when {
-            app?.script != null -> app.script
-            scriptPath != null -> resolveScript(scriptPath)
-            else -> null
+        val path = app?.dir?.absolutePath ?: scriptPath
+        // 防重复启动：同一个脚本已经在跑就别再起一个线程。
+        // am start 可能触发两次 openApp（onCreate + onNewIntent），
+        // 不拦的话同一脚本会跑两份，串口/相机互相抢占。
+        if (path != null && path == runningPath && scripts.isCurrent(pageToken)) return pageToken
+        runningPath = path
+        val token = scripts.start { id, generation ->
+            // 旧任务已经退出，回到主线程确认目标页仍在前台。
+            val ready = onMainThread {
+                if (!scripts.isCurrent(id) || isDestroyed) return@onMainThread false
+                val page = supportFragmentManager.findFragmentById(R.id.navHost) as? AppFragment
+                    ?: return@onMainThread false
+                page.onScriptReady()
+                true
+            }
+            if (!ready) return@start
+            PyBridge.enterScript(this, camera)
+            try {
+                // 等排在前面的导入完成后再解析入口。
+                val script = when {
+                    app != null -> AppRepository.find(this, app.name)?.script
+                    scriptPath != null -> resolveScript(scriptPath)
+                    else -> null
+                }
+                if (script == null) {
+                    log("[app] 这个程序里没有 .py 文件")
+                } else if (scripts.isCurrent(id)) {
+                    runScript(script, generation)
+                }
+            } catch (t: Throwable) {
+                log("[app] 运行异常: ${t.message}")
+                if (scripts.isCurrent(id)) postScriptError(t.toString())
+            } finally {
+                cleanupAfterStop()
+            }
         }
-        if (script == null) {
-            log("[app] 这个程序里没有 .py 文件")
-            return token
-        }
-        runScript(script)
+        pageToken = token
+        log("[page] start token=$token from=${callerTrace()}")
+        mainHandler.postDelayed({
+            if (scripts.waiting(token) && !isDestroyed) {
+                val page = supportFragmentManager.findFragmentById(R.id.navHost) as? AppFragment
+                page?.showScriptError(getString(R.string.script_stopping))
+            }
+        }, 1500)
         return token
     }
 
@@ -322,41 +353,22 @@ class MainActivity : AppCompatActivity() {
             return
         }
         log("[page] stop token=$token 生效")
-        stopWorkerAsync(token)
-    }
-
-    /**
-     * 停脚本但不阻塞主线程。
-     *
-     * 脚本正常会在几十毫秒内退出，但万一卡在推理里，主线程 join 会直接冻住界面。
-     * 这里把等待放到后台线程，等它真正退出后再关相机/串口。
-     * 用 pageToken 兜底：等的不耐烦时用户已经开了新程序，就不能再关新会话的相机。
-     */
-    private fun stopWorkerAsync(token: Int) {
-        val t = worker
-        worker = null
+        scripts.stop(token)
         runningPath = null
-        PyBridge.requestStop()
-        if (t == null || !t.isAlive) {
-            cleanupAfterStop(token)
-            return
-        }
-        Thread {
-            t.join(1500)
-            mainHandler.post { cleanupAfterStop(token) }
-        }.start()
     }
 
-    private fun cleanupAfterStop(token: Int) {
-        if (token != pageToken) {
-            log("[page] 停止清理已过期（当前=$pageToken），跳过关相机")
-            return
-        }
-        camera.stop()
+    /** 始终在脚本队列中完成清理，返回后才允许启动下一个任务。 */
+    private fun cleanupAfterStop() {
         // 脚本被强制结束时可能来不及关串口；这里兜底，
         // 否则下一个程序打开同一个串口会冲突。
-        SerialPortManager.close()
-        resetDisplay()
+        try {
+            runCatching { SerialPortManager.close() }.onFailure { log("[serial] $it") }
+            runCatching { ImuSensor.stop() }.onFailure { log("[imu] $it") }
+            runCatching { YoloSession.close() }.onFailure { log("[yolo] $it") }
+            camera.stopAndWait()
+        } finally {
+            PyBridge.leaveScript()
+        }
     }
 
     /**
@@ -377,35 +389,10 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- 跑脚本
 
-    private fun runScript(script: File) {
-        // 上一次的脚本可能还在退出（它在下一次 read()/imshow() 才看到停止标记）。
-        // 等它一下，并且换一个会话代号：即使它没及时退出，也会发现代号变了而停下。
-        worker?.let { old ->
-            if (old.isAlive) {
-                // 防重复启动：同一个脚本已经在跑就别再起一个线程。
-                // am start 可能触发两次 openApp（onCreate + onNewIntent），
-                // 不拦的话同一脚本会跑两份，串口/相机互相抢占。
-                if (runningPath == script.absolutePath) {
-                    log("[app] 已在运行 ${script.name}，忽略重复启动（$lastStartFrom）")
-                    return
-                }
-                PyBridge.requestStop()
-                old.join(500)
-            }
-        }
-
-        PyBridge.newSession()
-        runningPath = script.absolutePath
-        lastStartFrom = callerTrace()
+    private fun runScript(script: File, generation: Int) {
         log("[app] 开始运行 ${script.name}")
-        worker = Thread({
-            try {
-                Python.getInstance().getModule("runner").callAttr("run_file", script.absolutePath)
-                log("[app] 脚本结束")
-            } catch (t: Throwable) {
-                log("[app] 运行异常: ${t.message}")
-            }
-        }, "ansylab-python").also { it.start() }
+        Python.getInstance().getModule("runner").callAttr("run_file", script.absolutePath, generation)
+        log("[app] 脚本结束")
     }
 
     /** 记录启动来源，重复启动时打出来方便定位。 */
@@ -414,17 +401,13 @@ class MainActivity : AppCompatActivity() {
         .take(4)
         .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}" }
 
-    private fun stopWorker(timeoutMs: Long = 1500) {
-        val t = worker
-        worker = null
-        runningPath = null
-        PyBridge.requestStop()
-        if (t != null && t.isAlive) {
-            // 必须等脚本线程真正退出，再让调用方去关相机/释放 native 缓冲。
-            // 否则脚本可能还停在 model.detect(frame) 里，读的却是已经被 reset
-            // 释放掉的相机内存 —— 画面上会出现满屏噪声、几百个 0.00 的框。
-            // 脚本里的等待循环都会检查停止标志，正常情况下几十毫秒就能退出。
-            t.join(timeoutMs)
+    /** 导入和卸载按序执行，避开正在写入设置的脚本，也不占用 UI 线程。 */
+    fun <T> changeApps(work: () -> T, done: (Result<T>) -> Unit) {
+        scripts.afterScripts {
+            val result = runCatching(work)
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) done(result)
+            }
         }
     }
 
@@ -442,7 +425,7 @@ class MainActivity : AppCompatActivity() {
      *   -e app <文件夹名>         打开 apps/<文件夹名>
      *   -e script <绝对路径>      直接跑某个 .py
      *   -e importZip <绝对路径>   导入一个 project zip（等同主页「导入项目压缩包」）
-         *   -e autorun true           打开后立即运行
+     *   -e autorun true           打开后立即运行
      */
     private fun handleLaunchIntent(intent: Intent?) {
         val zipPath = intent?.getStringExtra("importZip")
@@ -450,9 +433,12 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 val f = java.io.File(zipPath)
                 log("[app] 导入源 ${f.absolutePath} exists=${f.exists()} size=${if (f.exists()) f.length() else -1}")
-                val entry = AppRepository.importZipFile(this, f)
-                log("[app] 导入 ${entry?.name ?: "失败"}")
                 showHome()
+                changeApps({ AppRepository.importZipFile(applicationContext, f) }) { result ->
+                    log("[app] 导入 ${result.getOrNull()?.name ?: result.exceptionOrNull() ?: "失败"}")
+                    val page = supportFragmentManager.findFragmentById(R.id.navHost) as? HomeFragment
+                    page?.reload()
+                }
             }
             return
         }
@@ -461,20 +447,17 @@ class MainActivity : AppCompatActivity() {
         val scriptPath = intent?.getStringExtra("script")
         if (appName == null && scriptPath == null) return
 
-        val autorun = intent?.getBooleanExtra("autorun", false) == true ||
-            intent?.getStringExtra("autorun")?.toBoolean() == true
+        // 兼容 autorun 参数，AppFragment.onStart 是唯一的脚本启动入口。
         mainHandler.post {
             if (appName != null) {
                 val app = AppRepository.find(this, appName)
                 if (app != null) {
                     openApp(app)
-                    if (autorun) startApp(app, null)
                 } else {
                     log("[app] 找不到程序 $appName")
                 }
             } else if (scriptPath != null) {
                 openScript(scriptPath)
-                if (autorun) startApp(null, scriptPath)
             }
         }
     }
@@ -622,12 +605,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        scripts.stop(pageToken)
+        PyBridge.detach(this)
+        camera.dispose()
         super.onDestroy()
-        PyBridge.requestStop()
-        camera.stop()
     }
 
     companion object {
+        private val scripts = ScriptQueue(PyBridge::newSession, PyBridge::requestStop)
 
         init {
             System.loadLibrary("ansylab")

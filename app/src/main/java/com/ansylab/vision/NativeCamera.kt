@@ -9,7 +9,7 @@ import java.nio.ByteBuffer
  * 设计要点：
  *  - 相机帧**借用** ImageProxy：Python 读的就是相机自己的 buffer，
  *    读完（releaseFrame）才 close，全程不拷贝像素。
- *  - Python 通过 [acquireFrame] / [framePtr] 拿到地址，用 ctypes 在该地址上
+ *  - Python 通过 [takeFrame] 拿到地址和几何信息，用 ctypes 在该地址上
  *    建 numpy 视图（必须走 JNI 取指针：AGP 默认 extractNativeLibs=false，
  *    库没有解压到磁盘，Python 侧无法 dlopen 打开 .so）。
  *  - 显示走 AHardwareBuffer 双缓冲，Python 用 cv2 的 dst 参数直接画进去。
@@ -57,9 +57,13 @@ object NativeCamera {
     @JvmStatic
     external fun rotationDegrees(): Int
 
-    /** 占住最新一帧，返回 slot 号；没有可用帧时返回 -1。用完必须 [releaseFrame]。 */
+    /** 占住最新一帧，返回本次借用的唯一编号；没有可用帧时返回 -1。用完必须 [releaseFrame]。 */
     @JvmStatic
     external fun acquireFrame(): Int
+
+    /** slot 使用不透明租约号。返回租约、地址、宽高、旋转角、行跨度、帧序号的一致快照。 */
+    @JvmStatic
+    external fun takeFrame(lastSeq: Long): LongArray?
 
     /** 归还 slot：关闭 ImageProxy 把 buffer 还给相机。 */
     @JvmStatic
@@ -123,6 +127,10 @@ object NativeCamera {
     @JvmStatic
     external fun endDraw()
 
+    /** 转换失败时解锁，但不提交未完成的画面。 */
+    @JvmStatic
+    external fun cancelDraw()
+
     /** 当前该显示的缓冲下标（0/1）。 */
     @JvmStatic
     external fun frontIndex(): Int
@@ -155,5 +163,5 @@ object NativeCamera {
     external fun pinnedMask(): Int
 
     @JvmStatic
-    external fun reset()
+    external fun reset(): Boolean // false 表示仍有读者/绘制者，暂时不能解绑
 }

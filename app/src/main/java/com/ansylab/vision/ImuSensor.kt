@@ -58,21 +58,20 @@ object ImuSensor {
 
     private val lock = Any()
 
+    /** 本次申请的通道须全部可用。单通道用户只需申请实际需要的通道。 */
     @Synchronized
     fun start(ctx: Context, kinds: List<String>, hz: Int): String {
         stop()
         val sm = ctx.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-            ?: return "没有 SensorManager"
-        manager = sm
+            ?: return fail("没有 SensorManager")
         rateHz = hz.coerceIn(1, 400)
-
-        val missing = ArrayList<String>()
-        val registered = ArrayList<Sensor>()
 
         val l = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 val key = keyOf(event.sensor.type) ?: return
                 synchronized(lock) {
+                    // 上一次订阅排队中的回调，不能写入本次采集的样本。
+                    if (listener !== this) return
                     values[key] = event.values.copyOf()
                     accuracy[key] = event.accuracy
                 }
@@ -80,41 +79,64 @@ object ImuSensor {
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
                 val key = keyOf(sensor?.type ?: return) ?: return
-                synchronized(lock) { this@ImuSensor.accuracy[key] = accuracy }
+                synchronized(lock) {
+                    if (listener !== this) return
+                    this@ImuSensor.accuracy[key] = accuracy
+                }
             }
         }
-        listener = l
 
-        for (k in kinds) {
-            val type = TYPES[k] ?: run { missing.add("$k(未知)"); null } ?: continue
-            val sensor = sm.getDefaultSensor(type)
-            if (sensor == null) {
-                missing.add(k)
-                continue
+        val missing = ArrayList<String>()
+        val sensors = linkedMapOf<String, Sensor>()
+        for (kind in kinds.distinct()) {
+            val type = TYPES[kind]
+            val sensor = try {
+                if (type == null) null else sm.getDefaultSensor(type)
+            } catch (e: RuntimeException) {
+                return fail("$kind 查询失败: ${e.message ?: e.javaClass.simpleName}")
             }
-            val periodUs = (1_000_000 / rateHz).coerceAtLeast(1000)
-            val ok = sm.registerListener(l, sensor, periodUs)
-            if (ok) registered.add(sensor) else missing.add("$k(注册失败)")
+            if (sensor == null) missing.add(kind) else sensors[kind] = sensor
+        }
+        if (missing.isNotEmpty()) return fail("不可用: " + missing.joinToString(","))
+        if (sensors.isEmpty()) return fail("未指定传感器")
+
+        manager = sm
+        synchronized(lock) { listener = l }
+        val periodUs = (1_000_000 / rateHz).coerceAtLeast(1000)
+        for ((kind, sensor) in sensors) {
+            val registered = try {
+                sm.registerListener(l, sensor, periodUs)
+            } catch (e: RuntimeException) {
+                return fail("$kind 注册失败: ${e.message ?: e.javaClass.simpleName}")
+            }
+            if (!registered) return fail("$kind 注册失败")
         }
 
-        running = registered.isNotEmpty()
-        lastError = if (missing.isEmpty()) "" else "不可用: " + missing.joinToString(",")
-        if (!running) return "没有可用的传感器: " + missing.joinToString(",")
+        lastError = ""
+        running = true
         return ""
+    }
+
+    private fun fail(message: String): String {
+        stop()
+        lastError = message
+        return message
     }
 
     @Synchronized
     fun stop() {
         val sm = manager
-        val l = listener
-        if (sm != null && l != null) {
-            runCatching { sm.unregisterListener(l) }
-        }
-        listener = null
+        manager = null
         running = false
-        synchronized(lock) {
+        val previous = synchronized(lock) {
+            val l = listener
+            listener = null
             values.clear()
             accuracy.clear()
+            l
+        }
+        if (sm != null && previous != null) {
+            runCatching { sm.unregisterListener(previous) }
         }
     }
 

@@ -19,6 +19,13 @@ def main():
         ansylab.label("本机没有可用的运动传感器", region="main")
         return
 
+    try:
+        _collect(imu)
+    finally:
+        imu.close()
+
+
+def _collect(imu):
     err = imu.enable("accel", "gyro", "game", rate_hz=50)
     if err:
         ansylab.label("传感器打开失败：%s" % err, region="main")
@@ -72,20 +79,18 @@ def main():
         info.set(text)
 
     # 等第一帧数据（传感器注册是异步的，刚 enable 时读不到值）
-    waited = 0.0
-    while ansylab.running() and waited < 3.0:
-        if imu.sample() is not None:
-            break
-        ansylab.sleep(0.05)
-        waited += 0.05
-
+    last_sample = time.monotonic()
     prev_rate = rate_box.value
 
     while ansylab.running():
         if rate_box.value != prev_rate:
             prev_rate = rate_box.value
             imu.disable()
-            imu.enable("accel", "gyro", "game", rate_hz=int(prev_rate))
+            err = imu.enable("accel", "gyro", "game", rate_hz=int(prev_rate))
+            if err:
+                set_status("传感器重新打开失败：%s" % err)
+                return
+            last_sample = time.monotonic()
 
         if export_btn.clicked:
             export_csv()
@@ -99,6 +104,7 @@ def main():
             running = bool(run_sw.value)
             set_status("采样中 ..." if running else "已暂停")
             if running:
+                last_sample = time.monotonic()
                 t0 = time.time()
                 count = 0
 
@@ -108,8 +114,12 @@ def main():
 
         snap = imu.sample()
         if snap is None:
+            if time.monotonic() - last_sample >= 3.0:
+                set_status("3 秒内未收到完整的加速度、角速度和姿态数据，已停止采集")
+                return
             ansylab.sleep(0.02)
             continue
+        last_sample = time.monotonic()
         (ax, ay, az), (gx, gy, gz), (yaw, pitch, roll) = snap
 
         plot_acc.push(ax, ay, az)

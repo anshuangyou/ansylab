@@ -1,4 +1,4 @@
-﻿package com.ansylab.vision
+package com.ansylab.vision
 
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -39,6 +39,7 @@ class AppFragment : Fragment(), DisplaySink {
     /** 当前页面显示的程序名（MainActivity 防重复打开用）。 */
     val currentAppName: String? get() = appName
     private var scriptPath: String? = null
+    val currentScriptPath: String? get() = scriptPath
 
     /** 控件区默认折叠，进页面先看画面。 */
     private var expanded = false
@@ -179,17 +180,22 @@ class AppFragment : Fragment(), DisplaySink {
             }
         }.also { activity.onBackPressedDispatcher.addCallback(this, it) }
 
-        WidgetStore.onChanged = onWidgetsChanged
-        WidgetStore.onTextChanged = onWidgetTextChanged
-        WidgetStore.onLiveChanged = onLiveChanged
-        WidgetStore.clear()
-        renderWidgets()
-
-        activity.registerSink(this)
         val app = appName?.let { AppRepository.find(requireContext(), it) }
         // 进入程序页一律自动运行
         // 记住本次会话令牌，onStop 时带回去：旧页面迟到的 stop 会被忽略
         myToken = activity.startApp(app, scriptPath)
+    }
+
+    /** 旧脚本及其缓冲全部退出后才把回调交给新页面。 */
+    fun onScriptReady() {
+        val b = _binding ?: return
+        b.errorBanner.visibility = View.GONE
+        WidgetStore.clear()
+        WidgetStore.onChanged = onWidgetsChanged
+        WidgetStore.onTextChanged = onWidgetTextChanged
+        WidgetStore.onLiveChanged = onLiveChanged
+        renderWidgets()
+        (activity as? MainActivity)?.registerSink(this)
     }
 
     override fun onStop() {
@@ -558,9 +564,17 @@ class AppFragment : Fragment(), DisplaySink {
 
             // 统一的 enabled 处理（visible 在过滤时已处理）
             container.getChildAt(container.childCount - 1)?.let { v ->
-                v.isEnabled = m.enabled
+                if (!m.enabled) disableControls(v)
                 v.alpha = if (m.enabled) 1f else 0.4f
             }
+        }
+    }
+
+    /** 禁用布局容器不会自动禁用其中的按钮、输入框和手势控件。 */
+    private fun disableControls(view: View) {
+        view.isEnabled = false
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) disableControls(view.getChildAt(i))
         }
     }
 

@@ -4,6 +4,9 @@
 折叠区：串口参数、HEX 发送、时间戳、自动发送、DTR/RTS、导出日志
 """
 
+import codecs
+from collections import deque
+from contextlib import ExitStack
 import json
 import os
 import time
@@ -21,8 +24,27 @@ ENDINGS = ["无", "\\n", "\\r", "\\r\\n"]
 MAX_CMDS = 8          # 固定区里最多放几条自定义指令
 
 
+# 在 921600、8N1 下，100 ms 可到达 9216 字节。读取与写盘不等界面刷新。
+READ_CHUNK = 16 * 1024
+MAX_READS = 4
+PREVIEW_INTERVAL = 0.1
+PREVIEW_CHARS = 8192
+
+
 def hexdump(data):
-    return " ".join("%02X" % b for b in data)
+    return data.hex(" ").upper()
+
+
+def preview(lines):
+    """只向手机和网页发送近期内容，完整原始字节走接收自动保存。"""
+    remaining = PREVIEW_CHARS
+    tail = []
+    for line in reversed(lines):
+        tail.append(line[-remaining:])
+        remaining -= len(line) + 1
+        if remaining <= 0:
+            break
+    return "\n".join(reversed(tail))
 
 
 def app_dir():
@@ -81,6 +103,13 @@ def save_commands(cmds):
 
 
 def main():
+    with ExitStack() as cleanup:
+        run(cleanup)
+
+
+def run(cleanup):
+    # 后登记的串口关闭回调先执行，让停止时的缓冲尾包也能写入日志。
+    log_files = cleanup.enter_context(ExitStack())
     # ---------------- 固定区 ----------------
     status = ansylab.label("正在扫描串口 ...", region="main")
 
@@ -165,8 +194,13 @@ def main():
     dtr_last = False
     rts_last = False
     last_status = None
-    rx_lines = []
-    rx_hex_lines = []
+    rx_lines = deque(maxlen=300)
+    rx_hex_lines = deque(maxlen=300)
+    preview_dirty = False
+    next_preview = 0.0
+    displayed_rx = 0
+    dropped = 0
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     last_saved = None               # 上次写盘的设置快照
     last_save_time = 0.0
 
@@ -190,26 +224,26 @@ def main():
     def ts():
         return ("[%s] " % time.strftime("%H:%M:%S")) if stamp.value else ""
 
-    def append(buf, line, limit=300):
-        buf.append(line)
-        if len(buf) > limit:
-            del buf[:len(buf) - limit]
-        return "\n".join(buf)
-
     def append_rx_text(line):
-        rx_text.set(append(rx_lines, ts() + line))
+        nonlocal preview_dirty
+        rx_lines.append(ts() + line)
+        preview_dirty = True
 
     def append_rx_hex(line):
-        rx_hex.set(append(rx_hex_lines, ts() + line))
+        nonlocal preview_dirty
+        rx_hex_lines.append(ts() + line)
+        preview_dirty = True
 
     def refresh_status(note=""):
         state = "已连接" if (serial is not None and serial.is_open) else "未连接"
-        set_status("%s %s@%s  收 %d / 发 %d 字节%s" % (
+        set_status("%s %s@%s  收 %d / 发 %d 字节%s%s" % (
             state, port_box.value, baud_box.value, rx_total, tx_total,
+            ("  缓冲丢失 %d 字节" % dropped) if dropped else "",
             ("  " + note) if note else ""))
 
     def cfg():
-        return (port_box.value, baud_box.value, data_box.value, stop_box.value,
+        # 同型号设备名称可能相同，实际打开串口用的是下标。
+        return (port_box.index, baud_box.value, data_box.value, stop_box.value,
                 parity_box.value, flow_box.value)
 
     def render_cmds():
@@ -259,13 +293,13 @@ def main():
         nonlocal line_buf
         if not plot_on:
             return
-        line_buf += chunk.replace("\r", "")
-        while True:
-            idx = line_buf.find("\n")
-            if idx < 0:
-                break
-            line = line_buf[:idx].strip()
-            line_buf = line_buf[idx + 1:]
+        lines = (line_buf + chunk.replace("\r", "")).split("\n")
+        # 二进制流可能长期无换行。给超长片段加无效标记，直到下一行再解析。
+        line_buf = lines.pop()
+        if len(line_buf) > 4096:
+            line_buf = "!"
+        for row in lines:
+            line = row.strip()
             if not line or "," not in line:
                 continue
             parts = [p.strip() for p in line.split(",")]
@@ -292,11 +326,22 @@ def main():
                 os.makedirs(d, exist_ok=True)
                 autosave_path = os.path.join(
                     d, "serial_rx_%s.log" % time.strftime("%Y%m%d_%H%M%S"))
-                autosave_fp = open(autosave_path, "a", encoding="utf-8")
+                autosave_fp = log_files.enter_context(open(autosave_path, "a", encoding="utf-8"))
             autosave_fp.write(text + "\n")
             autosave_fp.flush()
         except Exception as e:
+            autosave_sw.value = False
+            append_rx_text("[系统] 自动保存失败：%s" % e)
             ansylab.log("自动保存失败: %r" % e)
+            close_log()
+
+    def close_log():
+        nonlocal autosave_fp
+        autosave_fp = None
+        try:
+            log_files.close()
+        except OSError as e:
+            append_rx_text("[系统] 关闭日志失败：%s" % e)
 
     def parse_sequence(text):
         """每行一条；支持 `200:AT` 这种指定等待毫秒的写法。"""
@@ -305,7 +350,7 @@ def main():
             line = raw.strip()
             if not line:
                 continue
-            delay = int(seq_gap.value)
+            delay = int(seq_gap.value) if out else 0
             cmd = line
             if ":" in line:
                 head, _, tail = line.partition(":")
@@ -315,33 +360,65 @@ def main():
             out.append((delay, cmd))
         return out
 
-    def open_serial():
-        nonlocal serial, last_cfg, rx_total, tx_total
-        if serial is not None:
-            try:
-                serial.close()
-            except Exception:
-                pass
-        try:
-            idx = port_box.index
-            baud = int(baud_box.value or "115200")
-            dbits = int(data_box.value or "8")
-            sbits = {"1": 1, "1.5": 3, "2": 2}.get(stop_box.value, 1)
-            par = PARITIES.index(parity_box.value) if parity_box.value in PARITIES else 0
-            flow = [0, 1, 2, 4][FLOWS.index(flow_box.value)] if flow_box.value in FLOWS else 0
-        except ValueError:
-            append_rx_text("[系统] 参数非法")
-            return False
+    def report_drops(active):
+        nonlocal dropped
+        # 旧版接口可能没有统计项。只报告当前端口的缓冲覆盖量。
+        stats = getattr(active, "stats", None)
+        lost = stats().get("drop", dropped) if stats else dropped
+        if lost > dropped:
+            dropped = lost
+            warning = "[系统] 接收缓冲累计丢失 %d 字节" % dropped
+            append_rx_text(warning)
+            if autosave_fp is not None:
+                autosave_write(warning)
+            refresh_status()
 
-        s = ansylab.Serial(baud=baud, index=idx, data_bits=dbits,
-                           stop_bits=sbits, parity=par, flow=flow)
-        err = s.open()
+    def close_serial():
+        nonlocal serial, last_cfg, line_buf, rx_total
+        old, serial, last_cfg = serial, None, None
+        decoder.reset()
+        seq_queue.clear()  # 未发指令不能继承到下一个端口或下一次打开。
+        line_buf = ""
+        if old is not None:
+            try:
+                if autosave_fp is not None and hasattr(old, "close_and_drain"):
+                    tail = old.close_and_drain()
+                    if tail:
+                        rx_total += len(tail)
+                        autosave_write("[%s] %s" % (time.strftime("%H:%M:%S"), hexdump(tail)))
+                else:
+                    old.close()
+                report_drops(old)
+            except Exception as e:
+                ansylab.log("关闭串口失败: %r" % e)
+
+    def open_serial():
+        nonlocal serial, last_cfg, rx_total, tx_total, dropped
+        close_serial()
+        requested = cfg()
+        try:
+            idx, baud_name, bits_name, stop_name, parity_name, flow_name = requested
+            baud = int(baud_name or "115200")
+            dbits = int(bits_name or "8")
+            sbits = {"1": 1, "1.5": 3, "2": 2}.get(stop_name, 1)
+            par = PARITIES.index(parity_name) if parity_name in PARITIES else 0
+            flow = [0, 1, 2, 4][FLOWS.index(flow_name)] if flow_name in FLOWS else 0
+            s = ansylab.Serial(baud=baud, index=idx, data_bits=dbits,
+                               stop_bits=sbits, parity=par, flow=flow)
+            err = s.open()
+        except Exception as e:
+            err = str(e) or repr(e)
         if err:
+            port_sw.value = False
             append_rx_text("[系统] 打开失败：%s" % err)
             refresh_status("打开失败")
-            return False
+            return
 
         serial = s
+        if not port_sw.value or cfg() != requested:  # 打开期间开关或参数可能再次变化。
+            close_serial()
+            refresh_status("已关闭")
+            return
         try:
             s.set_dtr(True)
             s.set_rts(True)
@@ -349,89 +426,100 @@ def main():
             rts_sw.value = True
         except Exception:
             pass
-        last_cfg = cfg()
+        last_cfg = requested
+        dropped = 0
         rx_total = 0
         tx_total = 0
-        port_sw.value = True
         append_rx_text("[系统] 打开 %s @%d %d%s%d 流控=%s" % (
             port_box.value, baud, dbits, ["N", "O", "E", "M", "S"][par],
             sbits, flow_box.value))
         refresh_status()
-        return True
 
     def do_send(text):
         nonlocal tx_total
-        if serial is None or not text:
-            return
+        if not port_sw.value or serial is None or not serial.is_open or not text:
+            return False
         if hex_send.value:
             try:
                 payload = bytes(int(x, 16) for x in text.replace(",", " ").split())
             except ValueError:
                 append_rx_text("[系统] HEX 格式错误：%s" % text)
-                return
+                return False
         else:
             payload = text.encode("utf-8") + \
                 {"无": b"", "\\n": b"\n", "\\r": b"\r", "\\r\\n": b"\r\n"}[ending_box.value]
 
+        if cfg() != last_cfg or not port_sw.value:
+            return False
         n = serial.write(payload)
-        if n < 0:
+        if n != len(payload):
             append_rx_text("[系统] 发送失败")
-            return
+            return False
         tx_total += n
         append_rx_hex("→ " + hexdump(payload))
         if not hex_send.value:
             append_rx_text("→ " + text)
         refresh_status()
+        return True
 
+    def finish_capture():
+        # 普通串口由运行时统一释放。自动保存必须在日志关闭前先取走尾包。
+        if autosave_fp is not None:
+            close_serial()
+
+    cleanup.callback(finish_capture)
     render_cmds()
 
     if not ports:
         append_rx_text("[系统] 没有找到 USB 串口：检查 OTG 连线")
         refresh_status("没有设备")
     else:
+        port_sw.value = True
         open_serial()
 
     while ansylab.running():
-        if last_cfg is not None and serial is not None and cfg() != last_cfg:
+        # 关闭优先于参数变化。失败或断开后等待用户再次明确开启。
+        if not port_sw.value:
+            if serial is not None:
+                close_serial()
+                append_rx_text("[系统] 串口已关闭")
+                refresh_status("已关闭")
+        elif serial is None:
+            open_serial()
+        elif not serial.is_open:
+            close_serial()
+            port_sw.value = False
+            refresh_status("连接断开")
+        elif cfg() != last_cfg:
             append_rx_text("[系统] 参数变化，重新打开")
             open_serial()
 
-        want_open = bool(port_sw.value)
-        if want_open != (serial is not None and serial.is_open):
-            if want_open:
-                if not open_serial():
-                    port_sw.value = False
-            else:
-                if serial is not None:
-                    serial.close()
-                    serial = None
-                append_rx_text("[系统] 串口已关闭")
-                refresh_status("已关闭")
-
-        # 命令序列：按顺序、按间隔发送
+        # 指定的延时属于当前指令，默认间隔只在两条指令之间生效。
         if seq_btn.clicked:
-            seq_queue = parse_sequence(seq_input.value)
-            if seq_queue:
-                seq_at = time.monotonic()
-                append_rx_text("[系统] 开始发送序列，共 %d 条" % len(seq_queue))
+            if serial is None:
+                append_rx_text("[系统] 串口未打开")
             else:
-                append_rx_text("[系统] 序列为空")
+                seq_queue = parse_sequence(seq_input.value)
+                if seq_queue:
+                    seq_at = time.monotonic() + seq_queue[0][0] / 1000.0
+                    append_rx_text("[系统] 开始发送序列，共 %d 条" % len(seq_queue))
+                else:
+                    append_rx_text("[系统] 序列为空")
 
         if seq_queue and time.monotonic() >= seq_at:
-            delay, cmd = seq_queue.pop(0)
-            do_send(cmd)
-            seq_at = time.monotonic() + delay / 1000.0
+            _, cmd = seq_queue.pop(0)
+            if not do_send(cmd):
+                seq_queue.clear()
+            elif seq_queue:
+                seq_at = time.monotonic() + seq_queue[0][0] / 1000.0
 
         # 接收自动保存：开关切换时开/关文件
         if bool(autosave_sw.value) and autosave_fp is None:
             autosave_write("[系统] 开始自动保存")
-            append_rx_text("[系统] 自动保存到 %s" % autosave_path)
+            if autosave_fp is not None:
+                append_rx_text("[系统] 自动保存到 %s" % autosave_path)
         elif not bool(autosave_sw.value) and autosave_fp is not None:
-            try:
-                autosave_fp.close()
-            except Exception:
-                pass
-            autosave_fp = None
+            close_log()
             append_rx_text("[系统] 已停止自动保存")
 
         # 显示接收开关（只影响「接收到的数据」，系统和发送内容照常显示）
@@ -477,6 +565,8 @@ def main():
         if clear_btn.clicked:
             rx_lines.clear()
             rx_hex_lines.clear()
+            decoder.reset()
+            line_buf = ""
             rx_text.set("")
             rx_hex.set("")
             rx_total = 0
@@ -535,20 +625,38 @@ def main():
                 append_rx_text("[系统] RTS %s" % ("开" if rts_last else "关"))
 
         if serial is not None:
-            data = serial.read(512)
-            if data:
+            # 每次尽量取完积压，同时限制单轮工作量，保证开关和命令仍能响应。
+            for _ in range(MAX_READS):
+                data = serial.read(READ_CHUNK)
+                if not data:
+                    break
                 rx_total += len(data)
-                text = data.decode("utf-8", errors="replace")
-                if autosave_fp is not None:
-                    autosave_write("[%s] %s" % (time.strftime("%H:%M:%S"),
-                                                hexdump(data)))
+                if autosave_fp is not None or show_rx:
+                    hex_data = hexdump(data)
+                    if autosave_fp is not None:
+                        autosave_write("[%s] %s" % (time.strftime("%H:%M:%S"), hex_data))
+                    if show_rx:
+                        append_rx_hex("← " + hex_data)
+                text = decoder.decode(data)
                 if show_rx:
-                    append_rx_hex("← " + hexdump(data))
-                    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-                        if line:
-                            append_rx_text("← " + line)
+                    prefix = ts()
+                    rx_lines.extend(prefix + line for line in text.splitlines() if line)
                 feed_plot(text)
+                if len(data) < READ_CHUNK:
+                    break
+
+        now = time.monotonic()
+        if now >= next_preview:
+            next_preview = now + PREVIEW_INTERVAL
+            if serial is not None:
+                report_drops(serial)
+            if displayed_rx != rx_total:
+                displayed_rx = rx_total
                 refresh_status()
+            if preview_dirty:
+                rx_text.set(preview(rx_lines))
+                rx_hex.set(preview(rx_hex_lines))
+                preview_dirty = False
 
         ansylab.sleep(0.02)
 

@@ -70,13 +70,20 @@ object CameraCatalog {
         else -> "external"
     }
 
-    /** 当前正在使用的 camera id（闪光灯要用）。 */
+    /** 未预览时仍可用最后一次成功绑定的相机控制手电筒。 */
+    @Volatile private var lastTorchId: String? = null
+
+    /** 只在实际绑定的生命周期内对外报告相机 ID。 */
     @Volatile
     var currentId: String? = null
+        set(value) {
+            field = value
+            if (value != null) lastTorchId = value
+        }
 
     /** 直接开/关闪光灯（手电筒模式），不依赖相机是否在预览。 */
     fun setTorch(ctx: Context, on: Boolean): String {
-        val id = currentId ?: return "还没有打开相机，无法控制闪光灯"
+        val id = lastTorchId ?: return "还没有打开相机，无法控制闪光灯"
         return try {
             val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val c = manager.getCameraCharacteristics(id)
@@ -90,7 +97,7 @@ object CameraCatalog {
     }
 
     fun torchAvailable(ctx: Context): Boolean {
-        val id = currentId ?: return false
+        val id = lastTorchId ?: return false
         return try {
             val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             manager.getCameraCharacteristics(id)

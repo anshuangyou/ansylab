@@ -59,6 +59,7 @@ object NpuInfo {
      * 拿不准的干脆不写，不要猜。
      */
     private val SOC_MODEL_BY_SOC: Map<String, Int> = mapOf(
+        "SM8350" to 30,
         "SM8450" to 36,
         "SM8475" to 42,
         "SM8550" to 43,
@@ -72,7 +73,7 @@ object NpuInfo {
     fun soc(): String = socKey()
 
     /**
-     * 逐个来源取 SoC 标识，返回第一个非空的。
+     * 优先采用能识别的 SoC 标识，跳过厂商填入的 unknown 或无关主板名称。
      *
      * 顺序按可靠性排：SOC_MODEL（Android 12+ 的系统属性）> BOARD（ro.product.board）
      * > HARDWARE > ro.board.platform（反射读系统属性）。
@@ -87,7 +88,10 @@ object NpuInfo {
         candidates += Build.HARDWARE
         candidates += systemProp("ro.soc.model")
         candidates += systemProp("ro.board.platform")
-        return candidates.firstOrNull { it.isNotBlank() }?.uppercase() ?: ""
+        val keys = candidates.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != "UNKNOWN" }
+        return keys.firstOrNull { key -> ARCH_BY_SOC.keys.any { key.startsWith(it) } }
+            ?: keys.firstOrNull { key -> ARCH_BY_CODENAME.keys.any { key.startsWith(it) } }
+            ?: keys.firstOrNull().orEmpty()
     }
 
     /** 读系统属性；反射失败返回空串（Android 9+ 对非公开 API 有告警，捕获掉即可）。 */

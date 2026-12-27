@@ -92,18 +92,21 @@ object YoloSession {
     @Volatile
     var npuDiag: String = ""
 
+    private var modelVariant = "original"
+
     @Synchronized
     fun create(modelPath: String, useNpu: Boolean = true): Boolean {
         close()
         lastError = ""
         lastAttempt = ""
+        npuDiag = ""
 
         if (useNpu) {
             if (tryCreate(modelPath, npu = true)) {
                 usingNpu = true
                 npuState = NPU_ON
                 PyBridge.log(
-                    "[yolo] ep=QNN/HTP 架构=${NpuInfo.archLabel()} 配置=$lastAttempt " +
+                    "[yolo] ep=QNN/HTP 架构=${NpuInfo.archLabel()} 配置=$lastAttempt 模型=$modelVariant " +
                         "建会话 ${"%.0f".format(lastInitMs)} ms"
                 )
                 return true
@@ -141,8 +144,7 @@ object YoloSession {
         environment: OrtEnvironment,
         modelPath: String
     ): OrtSession {
-        val options = baseOptions("cpu")
-        return environment.createSession(modelPath, options)
+        return baseOptions("cpu").use { environment.createSession(modelPath, it) }
     }
 
     private fun baseOptions(tag: String): OrtSession.SessionOptions {
@@ -276,6 +278,8 @@ object YoloSession {
             throw IllegalStateException("QNN 运行库缺失：${nativeLibDir()}/libQnnHtp.so 不存在")
         }
 
+        val model = QnnModel.select(modelPath)
+        modelVariant = model.variant
         val errors = StringBuilder()
         runCatching { java.io.File(profilePath()).delete() }
         for ((name, cfg) in attempts) {
@@ -288,12 +292,11 @@ object YoloSession {
                 // 禁止静默回退 CPU：否则失败时 ORT 会悄悄整图跑 CPU，看着「能跑」却没用 NPU
                 options.addConfigEntry("session.disable_cpu_ep_fallback", "1")
                 val t0 = System.nanoTime()
-                s = environment.createSession(modelPath, options)
+                s = model.open(environment, options)
                 // 建得起来不代表跑得起来：6033/1007 只在第一次执行时暴露
                 if (VALIDATE_NPU) {
                     val bad = validate(s, environment)
                     if (bad != null) {
-                        runCatching { s.close() }
                         throw IllegalStateException("试跑失败：$bad")
                     }
                 }
@@ -393,7 +396,9 @@ object YoloSession {
     fun diag(modelPath: String): String {
         val environment = OrtEnvironment.getEnvironment()
         NpuInfo.applyAdspLibraryPath()
+        val model = QnnModel.select(modelPath)
         val lines = ArrayList<String>()
+        lines += "model=${model.variant}"
         lines += "soc=${NpuInfo.soc()} arch=${NpuInfo.archLabel()} socModel=${NpuInfo.socModel()} " +
             "page=${NpuInfo.pageSizeKb()}KB 随包=${NpuInfo.bundledArchs()}"
         lines += "adsp=${NpuInfo.adspPath()}"
@@ -423,7 +428,7 @@ object YoloSession {
                 options.addQnn(cfg)
                 options.addConfigEntry("session.disable_cpu_ep_fallback", "1")
                 val t0 = System.nanoTime()
-                s = environment.createSession(modelPath, options)
+                s = model.open(environment, options)
                 val ms = (System.nanoTime() - t0) / 1_000_000.0
                 val bad = validate(s, environment)
                 lines += if (bad == null) {
@@ -562,7 +567,7 @@ object YoloSession {
         val shape = inputShape.joinToString(",")
         val oshape = outputShape.joinToString(",")
         val ep = if (npuState == NPU_ON) "QNN/HTP" else "CPU"
-        val arch = if (usingNpu) " arch=${NpuInfo.archLabel()} cfg=$lastAttempt" else ""
+        val arch = if (usingNpu) " arch=${NpuInfo.archLabel()} cfg=$lastAttempt model=$modelVariant" else ""
         return "ep=$ep$arch init=%.0fms input=$inputName[$shape] output=[$oshape]"
             .format(lastInitMs)
     }
@@ -621,6 +626,8 @@ object YoloSession {
         } catch (_: Throwable) {
         }
         session = null
+        usingNpu = false
+        modelVariant = "original"
         // 会话已关，状态回到「未运行」；否则设置页会一直显示「已启用」
         npuState = NPU_IDLE
         // 清掉形状，避免会话创建失败后 runFromNative() 还按旧尺寸算

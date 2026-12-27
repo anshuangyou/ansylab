@@ -12,14 +12,31 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object PyBridge {
 
-    private var activityRef: WeakReference<MainActivity>? = null
-    private var cameraRef: CameraController? = null
+    @Volatile private var host: WeakReference<MainActivity>? = null
+    @Volatile private var owner: WeakReference<MainActivity>? = null
+    private val activityRef get() = owner ?: host
+    @Volatile private var cameraRef: CameraController? = null
 
     private val stopRequested = AtomicBoolean(false)
 
-    fun attach(activity: MainActivity, camera: CameraController) {
-        activityRef = WeakReference(activity)
+    fun attach(activity: MainActivity) {
+        host = WeakReference(activity)
+    }
+
+    fun detach(activity: MainActivity) {
+        if (host?.get() === activity) host = null
+    }
+
+    /** 新 Activity 可能已创建，旧任务仍须在原宿主上完成清理。 */
+    fun enterScript(activity: MainActivity, camera: CameraController) {
+        owner = WeakReference(activity)
         cameraRef = camera
+    }
+
+    fun leaveScript() {
+        stopRequested.set(true)
+        cameraRef = null
+        owner = null
     }
 
     /** 当前 Activity（可能为空）；给需要 Context 的模块用。 */
@@ -273,12 +290,12 @@ object PyBridge {
     /** 控件当前是否可见（网页要按它过滤）。 */
     @JvmStatic
     fun widgetIsVisible(id: String): Boolean =
-        WidgetStore.find(id)?.visible ?: true
+        WidgetStore.find(id)?.visible ?: false
 
     /** 控件当前是否可用。 */
     @JvmStatic
     fun widgetIsEnabled(id: String): Boolean =
-        WidgetStore.find(id)?.enabled ?: true
+        WidgetStore.find(id)?.enabled ?: false
 
     @JvmStatic
     fun widgetSetEnabled(id: String, enabled: Boolean) = WidgetStore.setEnabled(id, enabled)
@@ -334,6 +351,9 @@ object PyBridge {
 
     @JvmStatic
     fun serialClose() = SerialPortManager.close()
+
+    @JvmStatic
+    fun serialCloseAndDrain(): ByteArray = SerialPortManager.closeAndDrain()
 
     @JvmStatic
     fun serialIsOpen(): Boolean = SerialPortManager.isOpen
@@ -518,10 +538,21 @@ object PyBridge {
         WidgetStore.markSubmitted(id)
     }
 
-    /** 网页远程控制用：移动摇杆。second=true 表示双摇杆的右边那个。 */
+    private val axisTimer = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** 网页远程控制用。独立定时刷新 UI，脚本取值时也会核对时间。 */
     @JvmStatic
-    fun widgetSetJoystick(id: String, x: Double, y: Double, second: Boolean) =
+    fun widgetSetJoystick(id: String, x: Double, y: Double, second: Boolean) {
         WidgetStore.setJoystickLive(id, x.toFloat(), y.toFloat(), second)
+        if (x != 0.0 || y != 0.0) {
+            axisTimer.postDelayed({ WidgetStore.expireJoystick(id) }, WidgetStore.REMOTE_HOLD_MS)
+        }
+    }
+
+    /** 脚本写入不依赖浏览器保活。 */
+    @JvmStatic
+    fun widgetSetJoystickLocal(id: String, x: Double, y: Double, second: Boolean) =
+        WidgetStore.setJoystickLive(id, x.toFloat(), y.toFloat(), second, remote = false)
 
     /** 进度条是否是「不确定进度」（转圈/来回跑的那种）。 */
     @JvmStatic
@@ -725,15 +756,16 @@ object PyBridge {
 
     @JvmStatic
     fun requestStop() {
+        // 停止请求不会转移所有权，原任务仍需清理自己的资源。
         stopRequested.set(true)
-        generation.incrementAndGet()
     }
 
     /** 开新会话：清掉停止标志并换一个代号，返回给脚本记住。 */
     @JvmStatic
     fun newSession(): Int {
+        val id = generation.incrementAndGet()
         stopRequested.set(false)
-        return generation.incrementAndGet()
+        return id
     }
 
     @JvmStatic

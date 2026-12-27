@@ -25,8 +25,10 @@ object ModelProbe {
         val sb = StringBuilder()
         val env = OrtEnvironment.getEnvironment()
         var session: OrtSession? = null
+        val options = OrtSession.SessionOptions()
         try {
-            val options = OrtSession.SessionOptions()
+            val model = QnnModel.select(path)
+            sb.append("model=${model.variant};")
             options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             // skel 要靠 ADSP_LIBRARY_PATH 找，且必须在 QNN 库 dlopen 之前就位
             NpuInfo.applyAdspLibraryPath()
@@ -42,14 +44,18 @@ object ModelProbe {
             options.addConfigEntry("session.disable_cpu_ep_fallback", "1")
 
             val t0 = System.nanoTime()
-            val s = env.createSession(path, options)
+            val s = model.open(env, options)
             session = s
             val initMs = (System.nanoTime() - t0) / 1e6
 
             val inputName = s.inputInfo.keys.first()
             val info = s.inputInfo[inputName]?.info as? ai.onnxruntime.TensorInfo
             val shape = info?.shape ?: longArrayOf()
-            val count = shape.fold(1L) { acc, v -> acc * v }.toInt()
+            require(shape.isNotEmpty() && shape.all { it > 0 }) { "需要静态输入形状" }
+            val count = shape.fold(1L) { acc, v ->
+                require(v <= 64L * 1024 * 1024 / acc) { "输入尺寸异常" }
+                acc * v
+            }.toInt()
 
             val t1 = System.nanoTime()
             val zeros = FloatArray(count.coerceAtLeast(1))
@@ -71,12 +77,19 @@ object ModelProbe {
             val msg = (t.message ?: t.toString()).replace(";", ",").replace("\n", " ")
             val kind = if (session == null) "strict_fail" else "run_fail"
             sb.append("result=$kind;")
+            // ORT 的布局转换异常通常包含第一个未被接管的节点名。
+            val node = Regex("Node '([^']+)'").find(msg)?.groupValues?.get(1)
+            if (node != null) sb.append("node=${node.take(200)};")
+            if (session == null && QnnModel.is888(NpuInfo.soc())) {
+                sb.append("hint=骁龙 888 请检查整图 QDQ 量化（A16W8），包括检测头;")
+            }
             sb.append("error=${msg.take(300)};")
         } finally {
             try {
                 session?.close()
             } catch (_: Throwable) {
             }
+            runCatching { options.close() }
         }
         val out = sb.toString()
         PyBridge.log("[probe] ${path.substringAfterLast('/')} $out")

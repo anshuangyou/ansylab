@@ -23,6 +23,8 @@
 """
 
 import json
+import math
+import select
 import socket
 import threading
 import time
@@ -85,15 +87,24 @@ class FrameBus:
         self._lock = threading.Lock()
         self._jpeg = None
         self._seq = 0
-        self._quality = int(quality)
+        self._epoch = 0
+        self.set_quality(quality)
         self.clients = 0          # 当前有几个流客户端（0 时跳过编码，零开销）
 
     def set_quality(self, q):
-        self._quality = max(20, min(95, int(q)))
+        self._quality = max(1, min(95, int(q)))
+
+    def clear(self):
+        with self._lock:
+            self._jpeg = None
+            self._epoch += 1
+            self._seq += 1
 
     def publish(self, arr):
-        if self.clients <= 0 or arr is None:
-            return
+        with self._lock:
+            if self.clients <= 0 or arr is None:
+                return
+            epoch = self._epoch
         try:
             ok, buf = cv2.imencode(
                 ".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), self._quality])
@@ -102,6 +113,9 @@ class FrameBus:
         if not ok:
             return
         with self._lock:
+            # 编码期间若已移除画面或最后一位观众离开，不再重新发布旧帧。
+            if self._epoch != epoch or self.clients <= 0:
+                return
             self._jpeg = buf.tobytes()
             self._seq += 1
 
@@ -204,11 +218,19 @@ class WebServer:
         self.bridge = bridge
         self.port = int(port)
         self._password = password or "123456"
-        self.min_interval = 1.0 / max(1.0, float(fps))
+        fps = max(1.0, float(fps))
+        if not math.isfinite(fps):
+            raise ValueError("fps 必须是有限值")
+        self.min_interval = 1.0 / fps
+        quality = max(1, min(95, int(quality)))
         self.bus = FrameBus(quality)
 
-        # 自适应档位：网络慢就降帧率/质量，恢复后再升回去
-        self._levels = [(15, 70), (10, 60), (7, 50)]
+        # 自适应档位以脚本指定的上限为基准；默认仍是 15/70、10/60、7/50。
+        floor = min(20, quality)
+        self._levels = [(fps, quality), (max(1, fps * 2 / 3), max(floor, quality - 10)),
+                        (max(1, fps * 7 / 15), max(floor, quality - 20))]
+        self._lifecycle = threading.RLock()
+        self._conn_lock = threading.Lock()
         self._conns = {}            # conn_id -> {"level":0, "ewma":0.0, "last":ts}
         self._conn_seq = 0
         self.max_clients = 3
@@ -218,11 +240,28 @@ class WebServer:
         # 脚本自己调 ansylab.web() 时置 True：生命周期由脚本管，
         # 不被「设置里关掉了网页控制」这个条件停掉
         self._explicit = False
+        # 两个摇杆各自记录当前操作者与序列号，防止迟到的请求覆盖松手。
+        self._axis_lock = threading.Lock()
+        self._axes = {}
+        # 每侧只保留最近 64 个页面的序号，切换操作者后仍能识别乱序输入。
+        self._axis_seqs = {}
 
     # ---------------------------------------------------------------- 生命周期
     def start(self):
-        if self._httpd is not None:
-            return self
+        with self._lifecycle:
+            if self._httpd is not None:
+                return self
+            if self._stop.is_set():
+                # 已停止的请求始终保留旧停止信号和帧槽，不能复用它们。
+                self._stop = threading.Event()
+                self.bus = FrameBus(self._levels[0][1])
+            try:
+                return self._start_locked()
+            except BaseException:
+                self._stop.set()
+                raise
+
+    def _start_locked(self):
         handler = _make_handler(self)
         # 端口偶尔还没释放干净，重试几次
         last = None
@@ -236,31 +275,68 @@ class WebServer:
         if self._httpd is None:
             raise last or OSError("bind failed")
         self._httpd.daemon_threads = True
+        self.port = self._httpd.server_port
         self._thread = threading.Thread(
-            target=self._httpd.serve_forever, name="ansylab-web", daemon=True)
+            target=self._httpd.serve_forever, args=(0.1,), name="ansylab-web", daemon=True)
         self._thread.start()
-        threading.Thread(target=self._watch, name="ansylab-web-watch",
+        threading.Thread(target=self._watch, args=(self._stop,), name="ansylab-web-watch",
                          daemon=True).start()
         return self
 
-    def _watch(self):
+    def _watch(self, stopped=None):
         """设置里把开关关掉后，1 秒内自己停掉（端口不留着）。"""
-        while not self._stop.is_set():
-            time.sleep(1.0)
-            if not self._explicit and not self.enabled():
-                self.stop()
-                return
+        if stopped is None:
+            stopped = self._stop
+        while not stopped.wait(0.5):
+            with self._lifecycle:
+                if stopped.is_set() or self._explicit:
+                    return
+                if not self.enabled():
+                    self.stop()
+                    return
+
+    def reuse(self, explicit, port, fps, quality):
+        with self._lifecycle:
+            if self._stop.is_set():
+                return False
+            if explicit and not self._explicit:
+                # 自动服务先于脚本启动，不能吞掉脚本首次指定的端口或视频参数。
+                if (self.port != int(port) or
+                        self._levels[0] != (float(fps), int(quality))):
+                    self.stop()
+                    return False
+                self._explicit = True
+            return True
 
     def stop(self):
-        self._stop.set()
-        if self._httpd is not None:
-            try:
-                self._httpd.shutdown()
-                self._httpd.server_close()
-            except Exception:
-                pass
-            self._httpd = None
-        self._thread = None
+        with self._lifecycle:
+            self._stop.set()
+            server = self._httpd
+            self._httpd = self._thread = None
+            if server is not None:
+                try:
+                    server.shutdown()
+                finally:
+                    server.server_close()
+            with self._conn_lock:
+                self._conns.clear()
+                self._sync_quality()
+            self.forget_widget(None, display=True)
+
+    def forget_widget(self, widget_id, display=False, *, suspended=False):
+        """删除控件时同时释放本服务记录的控制者和旧画面。"""
+        with self._axis_lock:
+            if widget_id is None:
+                self._axes.clear()
+                self._axis_seqs.clear()
+            else:
+                for second in (False, True):
+                    key = (widget_id, second)
+                    self._axes.pop(key, None)
+                    if not suspended:
+                        self._axis_seqs.pop(key, None)
+        if display:
+            self.bus.clear()
 
     @property
     def running(self):
@@ -271,55 +347,65 @@ class WebServer:
         self.bus.publish(frame)
 
     # ---------------------------------------------------------------- 自适应
-    def new_conn(self):
-        """登记一个流客户端，返回它的连接 id。"""
-        self._conn_seq += 1
-        cid = self._conn_seq
-        self._conns[cid] = {"level": 0, "ewma": 0.0, "last": time.time()}
-        self._sync_quality()
-        return cid
+    def new_conn(self, stopped=None, viewer=""):
+        """限额检查和占用名额在同一把锁内完成。"""
+        with self._conn_lock:
+            if stopped is not None and stopped is not self._stop:
+                return None
+            if self._stop.is_set() or len(self._conns) >= self.max_clients:
+                return None
+            self._conn_seq += 1
+            cid = self._conn_seq
+            self._conns[cid] = {"level": 0, "ewma": 0.0, "last": time.monotonic(),
+                                "viewer": viewer[:96]}
+            self._sync_quality()
+            return cid
+
+    def has_viewer(self, viewer):
+        with self._conn_lock:
+            return bool(viewer) and any(st["viewer"] == viewer for st in self._conns.values())
 
     def drop_conn(self, cid):
-        self._conns.pop(cid, None)
-        self._sync_quality()
+        with self._conn_lock:
+            if self._conns.pop(cid, None) is None:
+                return
+            self._sync_quality()
+            if not self._conns:
+                self.bus.clear()
 
     def conn_interval(self, cid):
-        st = self._conns.get(cid)
-        if not st:
-            return self.min_interval
-        fps, _ = self._levels[st["level"]]
-        return 1.0 / float(fps)
+        with self._conn_lock:
+            st = self._conns.get(cid)
+            return 1.0 / self._levels[st["level"]][0] if st else self.min_interval
 
     def adapt(self, cid, cost):
         """按每个连接自己的发送耗时调档；慢的降自己的帧率，不拖累别人。"""
-        st = self._conns.get(cid)
-        if st is None:
-            return
-        st["ewma"] = st["ewma"] * 0.7 + cost * 0.3 if st["ewma"] else cost
-        now = time.time()
-        if now - st["last"] < 1.5:
-            return
-        st["last"] = now
-        if st["ewma"] > 0.12 and st["level"] < len(self._levels) - 1:
-            st["level"] += 1
-            self._sync_quality()
-        elif st["ewma"] < 0.03 and st["level"] > 0:
-            st["level"] -= 1
-            self._sync_quality()
+        with self._conn_lock:
+            st = self._conns.get(cid)
+            if st is None:
+                return
+            st["ewma"] = st["ewma"] * 0.7 + cost * 0.3 if st["ewma"] else cost
+            now = time.monotonic()
+            if now - st["last"] < 1.5:
+                return
+            st["last"] = now
+            if st["ewma"] > 0.12 and st["level"] < len(self._levels) - 1:
+                st["level"] += 1
+                self._sync_quality()
+            elif st["ewma"] < 0.03 and st["level"] > 0:
+                st["level"] -= 1
+                self._sync_quality()
 
     def _sync_quality(self):
-        """编码只做一次：质量取所有在线客户端里最保守的那个。"""
-        if not self._conns:
-            self.bus.set_quality(self._levels[0][1])
-            return
-        q = min(self._levels[st["level"]][1] for st in self._conns.values())
-        self.bus.set_quality(q)
+        """调用方持有 _conn_lock。只编码一次，选择在线客户端中最低的质量。"""
+        self.bus.clients = len(self._conns)
+        level = max((st["level"] for st in self._conns.values()), default=0)
+        self.bus.set_quality(self._levels[level][1])
 
     @property
     def level(self):
-        if not self._conns:
-            return 0
-        return max(st["level"] for st in self._conns.values())
+        with self._conn_lock:
+            return max((st["level"] for st in self._conns.values()), default=0)
 
     # ------------------------------------------------------------------ 密码
     def password(self):
@@ -388,12 +474,73 @@ class WebServer:
             out.append(_describe(w, self.bridge))
         return out
 
-    def apply(self, widget_id, action, value):
+    def _move_axis(self, w, value, control):
+        if not isinstance(value, list) or len(value) not in (2, 3):
+            return False, "摇杆需要两个坐标"
+        x, y = map(float, value[:2])
+        second = value[2] if len(value) == 3 else False
+        if not isinstance(second, bool) or (second and type(w).__name__ != "DoubleJoystick"):
+            return False, "摇杆编号无效"
+        if not all(math.isfinite(v) and -1 <= v <= 1 for v in (x, y)):
+            return False, "摇杆坐标越界"
+        with self._axis_lock:
+            if self._stop.is_set() or self.find(w.id) is not w:
+                return False, "控件不可用"
+            key = (w.id, second)
+            owner, seen = self._axes.get(key, (None, None))
+            available = w.enabled and w.visible
+            now = time.monotonic()
+            held = seen is not None and now - seen < 1.0
+            if control is None:
+                # 兼容使用原有三字段协议的客户端，手机端同样对无刷新坐标归零。
+                if not available:
+                    return False, "控件不可用"
+                if held:
+                    return False, "摇杆已由其他页面控制"
+            else:
+                client, seq, phase = control["client"], control["seq"], control["phase"]
+                if not isinstance(client, str) or not 0 < len(client) <= 128 or type(seq) is not int or not 1 <= seq < 2 ** 53:
+                    return False, "无效的摇杆请求"
+                if phase not in ("begin", "hold", "end"):
+                    return False, "无效的摇杆状态"
+                # 禁用期间收到的松手也应使该页面更早发送的按下失效。
+                if not available and key not in self._axis_seqs and phase != "end":
+                    return False, "控件不可用"
+                recent = self._axis_seqs.setdefault(key, {})
+                if seq <= recent.get(client, 0):
+                    return False, "已过期的摇杆请求"
+                recent.pop(client, None)
+                recent[client] = seq
+                if len(recent) > 64:
+                    # 当前控制者的序号不能因其他页面的尝试而被逐出。
+                    oldest = next(c for c in recent if not held or c != owner)
+                    del recent[oldest]
+                if not available:
+                    return False, "控件不可用"
+                if held and owner != client:
+                    return False, "摇杆已由其他页面控制"
+                if phase == "hold" and (not held or owner != client):
+                    return False, "请松开后重新操作摇杆"
+                if phase == "end":
+                    if owner != client or not held:
+                        return True, ""
+                    x = y = 0.0
+                self._axes[key] = (client, None if phase == "end" else now)
+            self.bridge.widgetSetJoystick(w.id, x, y, second)
+            return True, ""
+
+    def apply(self, widget_id, action, value, control=None):
+        if self._stop.is_set():
+            return False, "服务已停止"
         w = self.find(widget_id)
         if w is None:
             return False, "控件不存在"
         t = type(w).__name__
         try:
+            if action == "set_joystick" and t in ("Joystick", "DoubleJoystick"):
+                return self._move_axis(w, value, control)
+            if not w.enabled or not w.visible:
+                return False, "控件不可用"
             if action == "set_value" and t == "Slider":
                 w.value = float(value)
             elif action == "set_flag" and t in ("Toggle", "CheckBox"):
@@ -405,10 +552,6 @@ class WebServer:
                 self.bridge.widgetSubmitText(w.id, str(value))
             elif action == "click" and t == "Button":
                 self.bridge.widgetClick(w.id)
-            elif action == "set_joystick" and t in ("Joystick", "DoubleJoystick"):
-                x, y = value[0], value[1]
-                second = bool(value[2]) if len(value) > 2 else False
-                self.bridge.widgetSetJoystick(w.id, float(x), float(y), second)
             else:
                 return False, "不支持的操作 %s/%s" % (t, action)
         except Exception as e:
@@ -420,6 +563,8 @@ class WebServer:
 # HTTP 处理
 # --------------------------------------------------------------------------- #
 def _make_handler(srv):
+    stopped, bus = srv._stop, srv.bus
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -465,6 +610,10 @@ def _make_handler(srv):
 
         # -------------------------------------------------------------- GET
         def do_GET(self):
+            if stopped.is_set():
+                self.close_connection = True
+                self._send(503, "服务已停止")
+                return
             path = urlparse(self.path).path
             if path == "/" and not self._authed():
                 self._send(200, LOGIN.replace("{{ERR}}", ""),
@@ -482,9 +631,10 @@ def _make_handler(srv):
             elif path == "/ws":
                 self._ws()
             elif path == "/api/webstat":
-                jpg, seq = srv.bus.latest()
+                jpg, seq = bus.latest()
                 self._send(200, json.dumps({
-                    "clients": srv.bus.clients,
+                    "clients": bus.clients,
+                    "subscribed": srv.has_viewer(self._viewer()),
                     "seq": seq,
                     "hasFrame": jpg is not None,
                     "level": srv.level,
@@ -499,6 +649,10 @@ def _make_handler(srv):
 
         # ------------------------------------------------------------- POST
         def do_POST(self):
+            if stopped.is_set():
+                self.close_connection = True
+                self._send(503, "服务已停止")
+                return
             path = urlparse(self.path).path
             if path == "/login":
                 self._login()
@@ -515,8 +669,15 @@ def _make_handler(srv):
             except Exception as e:
                 self._send(400, "bad json: %s" % e)
                 return
-            ok, msg = srv.apply(payload.get("id"), payload.get("action"),
-                                payload.get("value"))
+            if not isinstance(payload, dict):
+                self._send(400, "expected object")
+                return
+            with srv._lifecycle:
+                if stopped.is_set():
+                    ok, msg = False, "服务已停止"
+                else:
+                    ok, msg = srv.apply(payload.get("id"), payload.get("action"),
+                                        payload.get("value"), payload.get("control"))
             self._send(200 if ok else 400,
                        json.dumps({"ok": ok, "msg": msg}),
                        "application/json; charset=utf-8")
@@ -571,7 +732,7 @@ def _make_handler(srv):
             last = ""
             last_rev = -1
             try:
-                while not srv._stop.is_set():
+                while not stopped.is_set():
                     try:
                         data = conn.recv(4096)
                         if not data:
@@ -587,6 +748,8 @@ def _make_handler(srv):
                     except OSError:
                         break
 
+                    if stopped.is_set():
+                        break
                     # 控件层维护 revision：没变化就不重建 JSON（否则每 150ms 重算一次全量）
                     rev = -1
                     try:
@@ -594,8 +757,11 @@ def _make_handler(srv):
                     except Exception:
                         rev = -1
                     payload = None
-                    if rev != last_rev or last is None or rev < 0:
-                        last_rev = rev
+                    # 控件可能刚在 Kotlin 建好，Python 包装对象稍后才登记。
+                    # 同时核对当前编号，防止错过只发生一次的增删。
+                    signature = (rev, tuple(w.id for w in list(srv.registry)))
+                    if signature != last_rev or rev < 0:
+                        last_rev = signature
                         payload = json.dumps(srv.widgets_json())
                     if payload is not None and payload != last:
                         last = payload
@@ -618,23 +784,42 @@ def _make_handler(srv):
                     pass
 
         # ------------------------------------------------------------ MJPEG
+        def _viewer(self):
+            return parse_qs(urlparse(getattr(self, "path", "")).query).get("viewer", [""])[0]
+
         def _stream(self):
-            if srv.bus.clients >= srv.max_clients:
+            self.close_connection = True
+            cid = srv.new_conn(stopped, self._viewer())
+            if cid is None:
                 self._send(503, "同时观看人数已达上限（%d）" % srv.max_clients)
                 return
-            self.send_response(200)
-            self.send_header(
-                "Content-Type", "multipart/x-mixed-replace; boundary=frame")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            srv.bus.clients += 1
-            cid = srv.new_conn()
-            last_seq = -1
             try:
-                while not srv._stop.is_set():
-                    jpg, seq = srv.bus.latest()
+                conn = getattr(self, "connection", None)
+                if conn is not None:
+                    conn.settimeout(4.0)
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.send_header(
+                    "Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                last_seq = -1
+                last_sent = time.monotonic()
+                while not stopped.is_set():
+                    if self.wfile.closed:
+                        break
+                    jpg, seq = bus.latest()
                     if jpg is None or seq == last_seq:
-                        time.sleep(0.01)
+                        # 无新帧时没有写操作。检测 TCP 断开，并回收静默掉线的连接。
+                        if time.monotonic() - last_sent >= 30.0:
+                            break
+                        if conn is not None:
+                            ready, _, bad = select.select([conn], [], [conn], 0.025)
+                            # 只写连接变为可读，表示对端已关闭或送来下一条请求。
+                            if ready or bad:
+                                break
+                        else:
+                            time.sleep(0.025)
                         continue
                     last_seq = seq
                     t0 = time.monotonic()
@@ -643,15 +828,15 @@ def _make_handler(srv):
                     self.wfile.write(b"Content-Length: %d\r\n\r\n" % len(jpg))
                     self.wfile.write(jpg)
                     self.wfile.write(b"\r\n")
-                    srv.adapt(cid, time.monotonic() - t0)
-                    time.sleep(srv.conn_interval(cid))
+                    last_sent = time.monotonic()
+                    srv.adapt(cid, last_sent - t0)
+                    stopped.wait(srv.conn_interval(cid))
             except (ConnectionResetError, BrokenPipeError, OSError):
                 pass          # 客户端正常断开
             except Exception:
                 import traceback
                 traceback.print_exc()
             finally:
-                srv.bus.clients -= 1
                 srv.drop_conn(cid)
 
     return Handler
@@ -779,6 +964,7 @@ button{background:#fff;color:#111;border:1px solid #e6e6e6;border-radius:10px;
  user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
 button:active{background:#f2f2f2}
 button.wide{width:100%;padding:11px}
+#widgets [aria-disabled="true"]{opacity:.5;pointer-events:none}
 
 /* 开关 */
 .switch{width:46px;height:26px;border-radius:13px;background:#cfcfcf;position:relative;
@@ -833,7 +1019,7 @@ body.dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
 </style></head><body>
 <header><h1>AnsyLab</h1><span id="stat">连接中…</span></header>
 <main>
-  <img id="view" alt="camera">
+  <img id="view" alt="camera" style="display:none">
   <div id="vtools">
     <button id="vshot" type="button">截图</button>
     <button id="vrec" type="button">录制</button>
@@ -848,7 +1034,50 @@ body.dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
 const TOKEN = new URLSearchParams(location.search).get('t') || '';
 const api = p => p + (TOKEN ? (p.includes('?') ? '&' : '?') + 't=' + TOKEN : '');
 const view = document.getElementById('view');
-view.src = api('/stream');
+let wantsStream = false;
+let streamRetry = 0;
+let streamViewer = '', streamSequence = 0;
+function updateStream() {
+  if (!wantsStream || document.hidden) {
+    clearTimeout(streamRetry);
+    streamRetry = 0;
+    streamViewer = '';
+    if (view.hasAttribute('src')) view.removeAttribute('src');
+  } else if (!streamRetry && !view.hasAttribute('src')) {
+    streamViewer = controllerId + '-' + (++streamSequence);
+    view.src = api('/stream?viewer=' + encodeURIComponent(streamViewer));
+  }
+}
+view.addEventListener('error', () => {
+  if (!wantsStream || document.hidden || streamRetry) return;
+  streamViewer = '';
+  view.removeAttribute('src');
+  streamRetry = setTimeout(() => { streamRetry = 0; updateStream(); }, 1500);
+});
+document.addEventListener('visibilitychange', updateStream);
+
+// Chrome 收过有效 JPEG 后，MJPEG 超时断开可能保留最后一帧且不触发 error。
+// 只核对本页面的订阅，不能因另一个观众仍在线就错过重连。
+setInterval(async () => {
+  const id = streamViewer;
+  if (!id || document.hidden) return;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 3500);
+  try {
+    const r = await fetch(api('/api/webstat?viewer=' + encodeURIComponent(id)),
+                          {signal: abort.signal, cache: 'no-store'});
+    if (!r.ok) return;
+    const info = await r.json();
+    if (id === streamViewer && info.subscribed === false) {
+      view.removeAttribute('src');
+      updateStream();
+    }
+  } catch (_) {
+    // 等连接恢复再核对。
+  } finally {
+    clearTimeout(timer);
+  }
+}, 4000);
 
 const nodes = new Map();     // id -> {root, type, update, sig}
 let layoutKey = '';
@@ -871,12 +1100,14 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
-async function send(id, action, value) {
+async function send(id, action, value, control) {
+  if (nodes.get(id)?.disabled && control?.phase !== 'end') return false;
   try {
     const r = await fetch(api('/api/widget'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({id, action, value})
+      body: JSON.stringify({id, action, value, control}),
+      keepalive: control?.phase === 'end'
     });
     let j = null;
     try { j = await r.json(); } catch (e) {}
@@ -884,10 +1115,13 @@ async function send(id, action, value) {
       toast('操作失败：' + ((j && j.msg) || ('HTTP ' + r.status)));
     } else if (!j) {
       toast('操作已发送，但服务端没有返回结果');
+    } else {
+      return true;
     }
   } catch (e) {
     toast('网络错误：' + (e && e.message ? e.message : '连接失败'));
   }
+  return false;
 }
 
 // ---------------------------------------------------------------- 控件构建
@@ -920,7 +1154,7 @@ function buildCheckbox(w) {
 function buildButton(w) {
   const b = el('button', 'wide', w.label || '点击');
   b.addEventListener('click', () => send(w.id, 'click', 0));
-  return {root: b, update() {}};
+  return {root: b, update(n) { b.textContent = n.label || '点击'; }};
 }
 
 function buildSlider(w) {
@@ -1173,6 +1407,11 @@ function buildImage(w) {
   return {root: c, update: load};
 }
 
+// 序号跨布局重建递增，左右两侧由各自的按压指针控制。
+const controllerId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+let axisSeq = 0;
+const activePads = new Set();
+
 function buildJoystick(w) {
   const c = card();
   if (w.label) c.appendChild(el('div', 'title', w.label));
@@ -1185,7 +1424,8 @@ function buildJoystick(w) {
     const knob = el('div', 'knob');
     pad.appendChild(knob);
     const val = el('span', 'val', fmt(x0, y0));
-    let dragging = false, timer = 0, pending = null;
+    let pointer = null, timer = 0, heartbeat = 0, pending = false, generation = 0;
+    let busy = false;
     let holdUntil = 0;          // 松手后的一小段时间内不信服务端回传的值
     let cx = x0, cy = y0;
 
@@ -1209,52 +1449,72 @@ function buildJoystick(w) {
       return [Math.max(-1, Math.min(1, dx / maxR)),
               Math.max(-1, Math.min(1, -dy / maxR))];
     }
-    function push(x, y) {
-      pending = [x, y];
-      if (timer) return;
-      timer = setTimeout(() => {
-        timer = 0;
-        if (pending) send(w.id, 'set_joystick', [pending[0], pending[1], second]);
-      }, 50);
+    async function transmit(phase) {
+      if (phase === 'hold' && (busy || pointer === null)) return;
+      const ticket = generation;
+      pending = false;
+      busy = true;
+      const ok = await send(w.id, 'set_joystick', [cx, cy, second],
+                            {client: controllerId, seq: ++axisSeq, phase});
+      if (ticket !== generation) return;
+      busy = false;
+      if (!ok && pointer !== null) stop();
     }
-    pad.addEventListener('pointerdown', ev => {
-      ev.preventDefault();
-      dragging = true;
-      document.body.classList.add('dragging');
-      try { pad.setPointerCapture(ev.pointerId); } catch (e) {}
-      const [x, y] = pos(ev);
-      paint(x, y); push(x, y);
-    });
-    pad.addEventListener('pointermove', ev => {
-      if (!dragging) return;
-      ev.preventDefault();
-      const [x, y] = pos(ev);
-      paint(x, y); push(x, y);
-    });
-    const stop = ev => {
-      if (!dragging) return;
-      dragging = false;
-      document.body.classList.remove('dragging');
-      // 关键：把还在排队的节流请求取消掉。
-      // 否则松手后 50ms 内那个 timer 还会把「拖动时的旧坐标」发上去，
-      // 服务端就停在旧值，轮询回传后摇杆头又跳回去 —— 看起来就是卡住。
-      if (timer) { clearTimeout(timer); timer = 0; }
-      pending = null;
+    function stop(ev) {
+      if (pointer === null || (ev?.pointerId != null && ev.pointerId !== pointer)) return;
+      pointer = null;
+      generation++;
+      activePads.delete(pad);
+      document.body.classList.toggle('dragging', activePads.size > 0);
+      clearTimeout(timer);
+      clearInterval(heartbeat);
+      timer = heartbeat = 0;
+      pending = busy = false;
+      document.removeEventListener('pointerup', stop, true);
+      document.removeEventListener('pointercancel', stop, true);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('blur', stop);
+      window.removeEventListener('pagehide', stop);
       paint(0, 0);
       holdUntil = Date.now() + 400;
-      send(w.id, 'set_joystick', [0, 0, second]);
-    };
-    pad.addEventListener('pointerup', stop);
-    pad.addEventListener('pointercancel', stop);
-    // 兜底：在页面外松手、或被浏览器吞掉 pointercapture 时也能复位
-    document.addEventListener('pointerup', stop, true);
-    document.addEventListener('pointercancel', stop, true);
-    window.addEventListener('blur', stop);
+      transmit('end');
+    }
+    function onVisibility() { if (document.hidden) stop(); }
+    pad.addEventListener('pointerdown', ev => {
+      if (pointer !== null || document.hidden || nodes.get(w.id)?.disabled) return;
+      ev.preventDefault();
+      generation++;
+      pointer = ev.pointerId;
+      activePads.add(pad);
+      document.body.classList.add('dragging');
+      try { pad.setPointerCapture(pointer); } catch (e) {}
+      document.addEventListener('pointerup', stop, true);
+      document.addEventListener('pointercancel', stop, true);
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener('blur', stop);
+      window.addEventListener('pagehide', stop);
+      paint(...pos(ev));
+      transmit('begin');
+      // 静止按住时仍要刷新，不让失联保护误判为松手。
+      heartbeat = setInterval(() => transmit('hold'), 200);
+    });
+    pad.addEventListener('pointermove', ev => {
+      if (ev.pointerId !== pointer) return;
+      ev.preventDefault();
+      paint(...pos(ev));
+      pending = true;
+      if (!timer) timer = setTimeout(() => {
+        timer = 0;
+        if (pending) transmit('hold');
+      }, 50);
+    });
+    pad.addEventListener('lostpointercapture', stop);
 
     paint(x0, y0);
     updaters.push({
       paint,
-      isDragging: () => dragging,
+      stop,
+      isDragging: () => pointer !== null,
       isHolding: () => Date.now() < holdUntil,
       second
     });
@@ -1276,6 +1536,7 @@ function buildJoystick(w) {
 
   return {
     root: c,
+    dispose() { for (const u of updaters) u.stop(); },
     update(n) {
       for (const u of updaters) {
         // 拖拽中不抢；刚松手的 400ms 内也不抢（等 [0,0] 生效）
@@ -1327,7 +1588,20 @@ function widgetList(list) {
 
 const REGIONS = [['main', '固定区'], ['panel', '折叠区']];
 
+function updateNode(n, w) {
+  const disabled = w.enabled === false;
+  if (disabled !== n.disabled) {
+    if (disabled && n.dispose) n.dispose();
+    n.disabled = disabled;
+    n.root.inert = disabled;
+    n.root.setAttribute('aria-disabled', String(disabled));
+    if ('disabled' in n.root) n.root.disabled = disabled;
+    n.root.querySelectorAll('button,input,select,textarea').forEach(e => e.disabled = disabled);
+  }
+  if (n.update) n.update(w);
+}
 function rebuild(list) {
+  for (const node of nodes.values()) if (node.dispose) node.dispose();
   const box = document.getElementById('widgets');
   box.innerHTML = '';
   nodes.clear();
@@ -1341,7 +1615,7 @@ function rebuild(list) {
     for (const w of group) {
       const n = BUILDERS[w.type](w);
       n.type = w.type;
-      if (n.update) n.update(w);
+      updateNode(n, w);
       box.appendChild(n.root);
       nodes.set(w.id, n);
     }
@@ -1360,7 +1634,7 @@ function apply(list) {
     if (!n) continue;
     if (w.visible === false) { n.root.style.display = 'none'; continue; }
     n.root.style.display = '';
-    if (n.update) n.update(w);
+    updateNode(n, w);
   }
 }
 
@@ -1368,11 +1642,7 @@ async function refresh() {
   try {
     const r = await fetch(api('/api/widgets'));
     const list = JSON.parse(await r.text());
-    const hasDisplay = list.some(w => w.type === 'Display');
-    view.style.display = hasDisplay ? 'block' : 'none';
-    if (window.__acSetVideoTools) window.__acSetVideoTools(hasDisplay);
-    apply(list);
-    document.getElementById('stat').textContent = '已连接';
+    if (!wsOk) applyList(list);
   } catch (e) {
     document.getElementById('stat').textContent = '断开';
   }
@@ -1382,9 +1652,10 @@ async function refresh() {
 // 优先用 WebSocket 推送控件状态；连不上就退回 1 秒轮询。
 let wsOk = false;
 function applyList(list) {
-  const hasDisplay = list.some(w => w.type === 'Display');
-  view.style.display = hasDisplay ? 'block' : 'none';
-  if (window.__acSetVideoTools) window.__acSetVideoTools(hasDisplay);
+  wantsStream = list.some(w => w.type === 'Display' && w.visible !== false);
+  view.style.display = wantsStream ? 'block' : 'none';
+  updateStream();
+  if (window.__acSetVideoTools) window.__acSetVideoTools(wantsStream);
   apply(list);
   document.getElementById('stat').textContent = '已连接';
 }

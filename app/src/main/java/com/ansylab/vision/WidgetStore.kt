@@ -86,6 +86,9 @@ object WidgetStore {
 
         @Volatile
         var submitted: Boolean = false
+
+        // 左、右摇杆分别计时。零表示没有需要续期的远程输入。
+        val remoteUntil = LongArray(2)
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -111,6 +114,7 @@ object WidgetStore {
     var revision: Long = 0L
         private set
 
+    @Synchronized
     private fun bump() {
         revision += 1
     }
@@ -126,21 +130,19 @@ object WidgetStore {
     private fun create(model: Model): String {
         synchronized(items) { items[model.id] = model }
         bump()
-        bump()
-    main.post { onChanged?.invoke() }
+        main.post { onChanged?.invoke() }
         return model.id
     }
 
     fun clear() {
-        val run = {
-            synchronized(items) {
-                items.clear()
-                seq.set(0)
-            }
-            onChanged?.invoke()
-            Unit
+        // 先完成数据变更，再派发界面更新。整个进程内不复用旧编号。
+        synchronized(items) {
+            if (items.isEmpty()) return
+            items.clear()
+            bump()
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) run() else main.post(run)
+        if (Looper.myLooper() == Looper.getMainLooper()) onChanged?.invoke()
+        else main.post { onChanged?.invoke() }
     }
 
     fun snapshot(): List<Model> = synchronized(items) { items.values.toList() }
@@ -305,13 +307,9 @@ object WidgetStore {
         )
     )
 
-    fun addDisplay(region: String = REGION_MAIN): String {
-        synchronized(items) {
-            items.values.firstOrNull { it.type == TYPE_DISPLAY }?.let { return it.id }
-        }
-        return create(
-            Model(id = nextId(), type = TYPE_DISPLAY, region = normRegion(region), label = "")
-        )
+    fun addDisplay(region: String = REGION_MAIN): String = synchronized(items) {
+        items.values.firstOrNull { it.type == TYPE_DISPLAY }?.id
+            ?: create(Model(id = nextId(), type = TYPE_DISPLAY, region = normRegion(region), label = ""))
     }
 
     // ------------------------------------------------------------ 事件读取
@@ -323,29 +321,52 @@ object WidgetStore {
     fun textValue(id: String): String = find(id)?.text ?: ""
 
     /** 按钮：读一次就把「被点过」标记清掉。 */
-    fun takeClick(id: String): Boolean {
-        val m = find(id) ?: return false
-        if (!m.clicked) return false
+    fun takeClick(id: String): Boolean = synchronized(items) {
+        val m = items[id] ?: return false
+        val received = m.enabled && m.visible && m.clicked
         m.clicked = false
-        return true
+        received
     }
 
     /** 输入框：读一次就把「点过确定」标记清掉。 */
-    fun takeSubmit(id: String): Boolean {
-        val m = find(id) ?: return false
-        if (!m.submitted) return false
+    fun takeSubmit(id: String): Boolean = synchronized(items) {
+        val m = items[id] ?: return false
+        val received = m.enabled && m.visible && m.submitted
         m.submitted = false
-        return true
+        received
     }
 
-    fun joystickX(id: String, second: Boolean = false): Float {
-        val m = find(id) ?: return 0f
-        return if (second) m.jx2 else m.jx
+    const val REMOTE_HOLD_MS = 1000L
+
+    /** 即使主线程正忙，脚本取值时也绝不返回过期的遥控量。调用时持有 items 锁。 */
+    private fun expireRemote(m: Model) {
+        if (m.remoteUntil[0] == 0L && m.remoteUntil[1] == 0L) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        var changed = false
+        for (side in 0..1) {
+            val end = m.remoteUntil[side]
+            if (end != 0L && now >= end) {
+                writeAxis(m, 0f, 0f, side == 1, false)
+                changed = true
+            }
+        }
+        if (changed) notifyAxis(m.id)
     }
 
-    fun joystickY(id: String, second: Boolean = false): Float {
-        val m = find(id) ?: return 0f
-        return if (second) m.jy2 else m.jy
+    fun expireJoystick(id: String) {
+        synchronized(items) { items[id]?.let { expireRemote(it) } }
+    }
+
+    fun joystickX(id: String, second: Boolean = false): Float = synchronized(items) {
+        val m = items[id] ?: return 0f
+        expireRemote(m)
+        if (second) m.jx2 else m.jx
+    }
+
+    fun joystickY(id: String, second: Boolean = false): Float = synchronized(items) {
+        val m = items[id] ?: return 0f
+        expireRemote(m)
+        if (second) m.jy2 else m.jy
     }
 
     fun comboIndex(id: String): Int = find(id)?.index ?: 0
@@ -362,23 +383,41 @@ object WidgetStore {
     // ------------------------------------------------------------ 界面 → 状态
 
     fun setNumber(id: String, v: Double) {
-        find(id)?.number = v
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (m.number == v) return
+            m.number = v
+            bump()
+        }
     }
 
     fun setFlag(id: String, v: Boolean) {
-        find(id)?.flag = v
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (m.flag == v) return
+            m.flag = v
+            bump()
+        }
     }
 
     fun markClicked(id: String) {
-        find(id)?.clicked = true
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (m.enabled && m.visible && m.type == TYPE_BUTTON) m.clicked = true
+        }
     }
 
     fun markSubmitted(id: String) {
-        find(id)?.submitted = true
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (m.enabled && m.visible) m.submitted = true
+        }
     }
 
-    fun setJoystick(id: String, x: Float, y: Float, second: Boolean) {
-        val m = find(id) ?: return
+    private fun writeAxis(m: Model, x: Float, y: Float, second: Boolean, remote: Boolean) {
+        m.remoteUntil[if (second) 1 else 0] = if (remote && (x != 0f || y != 0f)) {
+            android.os.SystemClock.elapsedRealtime() + REMOTE_HOLD_MS
+        } else 0L
         if (second) {
             m.jx2 = x
             m.jy2 = y
@@ -388,23 +427,51 @@ object WidgetStore {
         }
     }
 
-    /** 外部（网页）改摇杆位置：就地移动摇杆头，不整块重建。 */
-    fun setJoystickLive(id: String, x: Float, y: Float, second: Boolean) {
-        setJoystick(id, x, y, second)
+    fun setJoystick(id: String, x: Float, y: Float, second: Boolean) {
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (!m.enabled || !m.visible) return
+            writeAxis(m, x, y, second, false)
+            bump()
+        }
+    }
+
+    private fun notifyAxis(id: String) {
         bump()
         main.post { onLiveChanged?.invoke(id) }
     }
 
+    /** 只有远程输入需要保活。脚本设置的坐标保持原有语义。 */
+    fun setJoystickLive(id: String, x: Float, y: Float, second: Boolean, remote: Boolean = true) {
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (remote && (!m.enabled || !m.visible)) return
+            if (!x.isFinite() || !y.isFinite()) return
+            writeAxis(m, x.coerceIn(-1f, 1f), y.coerceIn(-1f, 1f), second, remote)
+        }
+        notifyAxis(id)
+    }
+
     fun setInputText(id: String, text: String) {
-        find(id)?.text = text
+        synchronized(items) {
+            val m = items[id] ?: return
+            if (m.text == text) return
+            m.text = text
+            bump()
+        }
     }
 
     /** 界面里选了某一项（下拉/单选/列表通用）。 */
     fun setComboIndex(id: String, index: Int) {
-        val m = find(id) ?: return
-        val clamped = if (m.items.isEmpty()) 0 else index.coerceIn(0, m.items.size - 1)
-        m.index = clamped
-        m.text = m.items.getOrNull(clamped) ?: ""
+        synchronized(items) {
+            val m = items[id] ?: return
+            val clamped = if (m.items.isEmpty()) 0 else index.coerceIn(0, m.items.size - 1)
+            val text = m.items.getOrNull(clamped) ?: ""
+            if (m.index == clamped && m.text == text) return
+            m.index = clamped
+            m.text = text
+            bump()
+        }
     }
 
     // ------------------------------------------------------------ 脚本 → 状态
@@ -428,8 +495,7 @@ object WidgetStore {
         m.index = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
         m.text = list.getOrNull(m.index) ?: ""
         bump()
-        bump()
-    main.post { onChanged?.invoke() }
+        main.post { onChanged?.invoke() }
     }
 
     /** 折线图推入一个点（脚本主循环里调用）。 */
@@ -482,14 +548,12 @@ object WidgetStore {
     /** 外部（网页）改开关/勾选：就地刷新，不整块重建。 */
     fun setFlagLive(id: String, v: Boolean) {
         setFlag(id, v)
-        bump()
         main.post { onLiveChanged?.invoke(id) }
     }
 
     /** 外部（网页）拖滑块：就地刷新，不整块重建。 */
     fun setNumberLive(id: String, v: Double) {
         setNumber(id, v)
-        bump()
         main.post { onLiveChanged?.invoke(id) }
     }
 
@@ -501,7 +565,6 @@ object WidgetStore {
      */
     fun setIndex(id: String, index: Int) {
         setComboIndex(id, index)
-        bump()
         main.post { onLiveChanged?.invoke(id) }
     }
 
@@ -520,42 +583,45 @@ object WidgetStore {
         main.post { onLiveChanged?.invoke(id) }
     }
 
-    fun setVisible(id: String, v: Boolean) {
-        val m = find(id) ?: return
-        if (m.visible == v) return
-        m.visible = v
-        bump()
-        bump()
-    main.post { onChanged?.invoke() }
-    }
+    fun setVisible(id: String, v: Boolean) = setAvailability(id, visible = v)
 
-    fun setEnabled(id: String, v: Boolean) {
-        val m = find(id) ?: return
-        if (m.enabled == v) return
-        m.enabled = v
+    fun setEnabled(id: String, v: Boolean) = setAvailability(id, enabled = v)
+
+    private fun setAvailability(id: String, visible: Boolean? = null, enabled: Boolean? = null) {
+        synchronized(items) {
+            val m = items[id] ?: return
+            if ((visible == null || visible == m.visible) && (enabled == null || enabled == m.enabled)) return
+            if (visible != null) m.visible = visible
+            if (enabled != null) m.enabled = enabled
+            if (!m.enabled || !m.visible) {
+                m.clicked = false
+                m.submitted = false
+                writeAxis(m, 0f, 0f, false, false)
+                writeAxis(m, 0f, 0f, true, false)
+            }
+        }
         bump()
-        bump()
-    main.post { onChanged?.invoke() }
+        main.post { onChanged?.invoke() }
     }
 
     fun setLabelOf(id: String, label: String) {
         val m = find(id) ?: return
+        if (m.label == label) return
         m.label = label
-        when (m.type) {
-            TYPE_LABEL, TYPE_HEADER -> {
-                m.text = label
-                bump()
-        main.post { onTextChanged?.invoke(id, label) }
-            }
-            else -> { bump(); main.post { onChanged?.invoke() } }
+        if (m.type == TYPE_LABEL || m.type == TYPE_HEADER) {
+            m.text = label
+            bump()
+            main.post { onTextChanged?.invoke(id, label) }
+        } else {
+            bump()
+            main.post { onChanged?.invoke() }
         }
     }
 
     fun remove(id: String) {
-        synchronized(items) { items.remove(id) }
+        synchronized(items) { if (items.remove(id) == null) return }
         bump()
-        bump()
-    main.post { onChanged?.invoke() }
+        main.post { onChanged?.invoke() }
     }
 
 

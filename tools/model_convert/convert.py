@@ -24,10 +24,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import shutil
 import sys
 import time
+from typing import Optional
 
 DEFAULT_IMGSZ = 640
 DEFAULT_OPSET = 17
@@ -80,23 +82,38 @@ def inspect(path: str, imgsz: int) -> dict:
     dyn = []
     in_shape, out_shape = None, None
     for i in m.graph.input:
-        dims = [d.dim_value or d.dim_param for d in i.type.tensor_type.shape.dim]
+        dims = [d.dim_value or d.dim_param or None for d in i.type.tensor_type.shape.dim]
         in_shape = dims
-        if any(isinstance(d, str) and d for d in dims):
+        if any(not isinstance(d, int) or d <= 0 for d in dims):
             dyn.append("input")
     for o in m.graph.output:
-        dims = [d.dim_value or d.dim_param for d in o.type.tensor_type.shape.dim]
+        dims = [d.dim_value or d.dim_param or None for d in o.type.tensor_type.shape.dim]
         out_shape = dims
-        if any(isinstance(d, str) and d for d in dims):
+        if any(not isinstance(d, int) or d <= 0 for d in dims):
             dyn.append("output")
 
     bn = node_types.get("BatchNormalization", 0)
     problems = []
 
-    if not in_shape or len(in_shape) != 4 or in_shape[1] != 3:
-        problems.append("输入不是 NCHW 四维（当前 %s）" % (in_shape,))
-    if in_shape and in_shape[2] not in (None, imgsz):
-        problems.append("输入高 %s != imgsz %d" % (in_shape[2], imgsz))
+    if len(m.graph.input) != 1 or len(m.graph.output) != 1:
+        problems.append("手机端需要单输入、单输出的检测模型")
+    if any(t.type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+           for t in (*m.graph.input, *m.graph.output)):
+        problems.append("手机端输入和输出都必须是 FLOAT32")
+    if imgsz <= 0 or in_shape != [1, 3, imgsz, imgsz]:
+        problems.append("输入应为 [1, 3, %d, %d]（当前 %s）" % (imgsz, imgsz, in_shape))
+    if (not out_shape or len(out_shape) != 3 or out_shape[0] != 1
+            or not isinstance(out_shape[1], int) or out_shape[1] <= 4):
+        problems.append("检测输出应为 [1, 4 + 类别数, 候选框数]（当前 %s）" % (out_shape,))
+    elif meta.get("names"):
+        try:
+            names = ast.literal_eval(meta["names"])
+        except (ValueError, SyntaxError):
+            names = None
+        if isinstance(names, (dict, list, tuple)) and len(names) + 4 != out_shape[1]:
+            problems.append("检测输出通道数与 names 中的类别数不符")
+    if meta.get("task", "detect") != "detect" or meta.get("end2end", "").lower() == "true":
+        problems.append("手机端仅支持未带端到端后处理的 YOLO 检测模型")
     if dyn:
         problems.append("存在动态维度（%s），QNN 无法编译" % ",".join(dyn))
     if bn:
@@ -121,14 +138,14 @@ def inspect(path: str, imgsz: int) -> dict:
             "out_shape": out_shape, "opset": opset}
 
 
-def verify_run(path: str, info: dict) -> bool:
-    """用 ONNX Runtime（CPU）跑一次随机输入，确认图能执行。"""
+def verify_run(path: str, info: dict) -> Optional[bool]:
+    """用 ONNX Runtime（CPU）试跑。无法加载验证依赖时返回 None。"""
     try:
         import numpy as np
         import onnxruntime as ort
-    except ImportError:
-        print("[3/3] 未安装 onnxruntime/numpy，跳过运行时校验")
-        return True
+    except (ImportError, OSError) as exc:
+        print("[3/3] [警告] 无法加载 onnxruntime 或 numpy，跳过 CPU 试跑。%s" % exc)
+        return None
 
     print("[3/3] 运行时校验（CPU）")
     try:
@@ -140,6 +157,12 @@ def verify_run(path: str, info: dict) -> bool:
         t0 = time.time()
         outs = sess.run(None, {name: x})
         dt = (time.time() - t0) * 1000
+        if len(outs) != 1 or not all(outs[0].shape):
+            raise ValueError("检测模型需要一个非空输出")
+        if info.get("out_shape") and list(outs[0].shape) != info["out_shape"]:
+            raise ValueError("实际输出形状与模型声明不符")
+        if not np.isfinite(outs[0]).all():
+            raise ValueError("输出含 NaN 或无穷值")
         print("      执行成功 %.1f ms，输出 %s" % (dt, [o.shape for o in outs]))
         return True
     except Exception as e:
@@ -173,17 +196,26 @@ def main() -> int:
         print("      重命名 -> %s" % out)
 
     info = inspect(out, a.imgsz)
-    if not a.no_verify:
-        verify_run(out, info)
+    if a.no_verify:
+        print("[3/3] 按 --no-verify 跳过 CPU 试跑")
+        verified = None
+    else:
+        verified = verify_run(out, info)
 
     print()
-    if info["ok"]:
-        print("结论：可用于手机端。推到设备后跑自检：")
-        print('   ansylab.probe_model("%s")' % out)
-        return 0
-    print("结论：存在风险，先在手机上跑自检确认：")
-    print("   ansylab.probe_model(\"%s\")" % out)
-    return 2
+    if verified is False:
+        print("CPU 试跑失败，请先检查模型和运行环境。")
+        return 2
+    if not info["ok"]:
+        print("静态校验未通过，请先处理上述风险项。")
+        return 2
+    if verified is None:
+        print("已导出并通过静态校验，尚未验证 CPU 推理。")
+        return 0 if a.no_verify else 2
+
+    print("静态校验和 CPU 试跑均通过。请在手机上执行自检。")
+    print("   ansylab.probe_model(%r)" % out)
+    return 0
 
 
 if __name__ == "__main__":

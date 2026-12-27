@@ -31,7 +31,11 @@ object AppRepository {
     private val PREFERRED_ORDER = listOf("yolo", "serial", "imu", "widget")
 
     fun list(context: Context): List<AppEntry> {
-        val dirs = root(context).listFiles { f -> f.isDirectory } ?: return emptyList()
+        val root = root(context)
+        val dirs = synchronized(AppInstaller) {
+            AppInstaller.recover(root)
+            root.listFiles { f -> f.isDirectory }
+        } ?: return emptyList()
         val entries = dirs.mapNotNull { dir -> toEntry(dir.name, dir) }
         val saved = Storage.appOrder(context)
 
@@ -54,23 +58,41 @@ object AppRepository {
     }
 
     fun find(context: Context, name: String): AppEntry? {
-        val dir = File(root(context), name)
-        return if (dir.isDirectory) toEntry(name, dir) else null
+        val root = root(context)
+        return synchronized(AppInstaller) {
+            AppInstaller.recover(root)
+            AppInstaller.child(root, name)?.takeIf { it.isDirectory }?.let { toEntry(name, it) }
+        }
     }
 
     private fun toEntry(name: String, dir: File): AppEntry {
-        val scripts = dir.listFiles { f -> f.isFile && f.extension.equals("py", true) }
-            ?.sortedBy { it.name.lowercase() }
-            .orEmpty()
-        val script = scripts.firstOrNull { it.name.equals("main.py", true) } ?: scripts.firstOrNull()
+        val script = AppInstaller.entryScript(dir)
         val icon = File(dir, "icon.png").takeIf { it.isFile }
         return AppEntry(name, dir, icon, script)
     }
 
+    /** 只编译入口检查语法，导入期间不会执行脚本中的设备操作。 */
+    private fun validateEntry(file: File) {
+        val source = file.readBytes().decodeToString(throwOnInvalidSequence = true)
+        val builtins = com.chaquo.python.Python.getInstance().builtins
+        builtins.callAttr("compile", source, file.name, "exec")?.close()
+    }
+
     /** 卸载：直接删掉 apps/<name>/ 整个文件夹。 */
     fun delete(context: Context, name: String): Boolean {
-        val dir = File(root(context), name)
-        return !dir.exists() || dir.deleteRecursively()
+        return AppInstaller.delete(root(context), name)
+    }
+
+    /** 首页在后台队列中先确认同名处理方式，避免为弹窗提前复制整个压缩包。 */
+    internal fun importSelection(
+        context: Context, uri: Uri, folder: Boolean, replace: String? = null, copy: Boolean = false
+    ): AppEntry? {
+        val raw = if (folder) {
+            val doc = DocumentFile.fromTreeUri(context, uri) ?: return null
+            doc.name?.trim()
+        } else queryName(context, uri)?.substringBeforeLast('.')
+        val name = AppInstaller.destination(root(context), sanitize(raw.orEmpty()), replace, copy)
+        return if (folder) importTree(context, uri, name) else importZip(context, uri, name)
     }
 
     /**
@@ -79,9 +101,9 @@ object AppRepository {
      * 压缩包里如果只有一层根目录（常见于「右键压缩文件夹」），会自动把这层剥掉，
      * 免得程序里多出一级目录。
      */
-    fun importZip(context: Context, uri: Uri): AppEntry? {
-        val zipName = queryName(context, uri)?.substringBeforeLast('.') ?: "app"
-        val tmp = File(context.cacheDir, "import_${System.currentTimeMillis()}.zip")
+    fun importZip(context: Context, uri: Uri, targetName: String? = null): AppEntry? {
+        val zipName = targetName ?: queryName(context, uri)?.substringBeforeLast('.') ?: "app"
+        val tmp = File.createTempFile("import_", ".zip", context.cacheDir)
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tmp.outputStream().use { output -> input.copyTo(output) }
@@ -97,91 +119,37 @@ object AppRepository {
         if (!file.isFile) return null
         val zipName = nameHint?.takeIf { it.isNotBlank() }
             ?: file.name.substringBeforeLast('.').ifBlank { "app" }
-        val tmp = file
-
-        // 先扫一遍条目名，判断是否需要剥掉公共根目录
-        val names = mutableListOf<String>()
-        java.util.zip.ZipInputStream(tmp.inputStream().buffered()).use { zis ->
-            while (true) {
-                val e = zis.nextEntry ?: break
-                val n = e.name.replace('\\', '/')
-                if (!e.isDirectory && !n.startsWith("__MACOSX/")) names.add(n)
-            }
-        }
-        if (names.isEmpty()) return null
-
-        val roots = names.map { it.substringBefore('/') }.distinct()
-        val stripPrefix = if (roots.size == 1 && names.all { it.contains('/') }) "${roots[0]}/" else ""
-
-        val dir = File(root(context), sanitize(zipName))
-        if (dir.exists()) dir.deleteRecursively()
-        dir.mkdirs()
-
-        var copied = 0
-        java.util.zip.ZipInputStream(tmp.inputStream().buffered()).use { zis ->
-            while (true) {
-                val e = zis.nextEntry ?: break
-                val raw = e.name.replace('\\', '/')
-                if (e.isDirectory || raw.startsWith("__MACOSX/")) continue
-                val relative = if (stripPrefix.isNotEmpty() && raw.startsWith(stripPrefix)) {
-                    raw.substring(stripPrefix.length)
-                } else raw
-                if (relative.isEmpty()) continue
-                val target = File(dir, relative)
-                // 防止 ../ 之类的路径穿越
-                if (!target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) continue
-                target.parentFile?.mkdirs()
-                target.outputStream().use { zis.copyTo(it) }
-                copied++
-            }
-        }
-        if (copied == 0) {
-            dir.deleteRecursively()
-            return null
-        }
+        val dir = AppInstaller.fromZip(root(context), sanitize(zipName), file, ::validateEntry) ?: return null
+        Storage.markImported(context, dir.name)
         return toEntry(dir.name, dir)
     }
 
-    /** 最近一次导入失败的原因（给界面提示用）。 */
-    var lastImportError: String = ""
-        private set
-
-    /**
-     * 导入一个已转换好的 YOLO 模型：自动建项目文件夹，并放一份通用的
-     * yolo_demo 脚本进去（脚本会在同目录下找模型文件）。
-     */
-    fun importTree(context: Context, uri: Uri): AppEntry? {
+    /** 文档目录和压缩包共用暂存、校验和回滚流程。 */
+    fun importTree(context: Context, uri: Uri, targetName: String? = null): AppEntry? {
         val doc = DocumentFile.fromTreeUri(context, uri) ?: return null
-        val name = (doc.name ?: "app").trim().ifBlank { "app" }
-        val dir = File(root(context), sanitize(name))
-        if (dir.exists()) dir.deleteRecursively()
-        dir.mkdirs()
-
-        var copied = 0
-        for (child in doc.listFiles()) {
-            if (!child.isFile) continue
-            val fileName = child.name ?: continue
-            // 只收程序需要的东西，避免把杂七杂八的图片/视频拷进来
-            val keep = fileName.equals("icon.png", true) ||
-                fileName.endsWith(".py", true) ||
-                fileName.endsWith(".onnx", true)
-            if (!keep) continue
-            val input = context.contentResolver.openInputStream(child.uri)
-            if (input != null) {
-                input.use { src ->
-                    File(dir, fileName).outputStream().use { dst -> src.copyTo(dst) }
-                }
-                copied++
+        val name = targetName ?: (doc.name ?: "app").trim().ifBlank { "app" }
+        val dir = AppInstaller.install(root(context), sanitize(name), ::validateEntry) { staging ->
+            for (child in doc.listFiles()) {
+                if (!child.isFile) continue
+                val fileName = child.name ?: throw java.io.IOException("Cannot read document name")
+                // 只收程序需要的东西，避免把杂七杂八的图片/视频拷进来
+                val keep = fileName.equals("icon.png", true) ||
+                    fileName.endsWith(".py", true) ||
+                    fileName.endsWith(".onnx", true)
+                if (!keep) continue
+                val target = AppInstaller.child(staging, fileName)?.takeUnless { it.exists() }
+                    ?: throw java.io.IOException("Invalid or duplicate file")
+                val input = context.contentResolver.openInputStream(child.uri)
+                    ?: throw java.io.IOException("Cannot open $fileName")
+                val bytes = input.use { src -> target.outputStream().use { src.copyTo(it) } }
+                val length = child.length()
+                if (length > 0 && bytes != length) throw java.io.IOException("Incomplete file: $fileName")
             }
-        }
-        if (copied == 0) {
-            dir.deleteRecursively()
-            return null
-        }
+        } ?: return null
+        Storage.markImported(context, dir.name)
         return toEntry(dir.name, dir)
     }
 
-    /** 文件名里不能出现的字符换成下划线。 */
     /** 从 content:// 里取文件名（压缩包名会拿它当程序名）。 */
     @android.annotation.SuppressLint("Recycle")  // 已用 use{} 关闭，lint 识别不到
     private fun queryName(context: Context, uri: Uri): String? {
@@ -199,6 +167,8 @@ object AppRepository {
         if (name.isNullOrBlank()) name = uri.lastPathSegment
         return name
     }
+
+    /** 文件名里不能出现的字符换成下划线。 */
     private fun sanitize(name: String): String =
         name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(48).ifBlank { "app" }
 }

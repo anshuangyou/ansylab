@@ -31,20 +31,21 @@ object SerialPortManager {
      * 而 ConcurrentLinkedQueue.size() 是 O(n) 遍历 —— 脚本每 5 ms 轮询一次，
      * 等于持续在链表上走一遍。这里改成预分配 byte[]，入队/出队都是 System.arraycopy。
      */
-    private class ByteRing(private val capacity: Int = 256 * 1024) {
+    internal class ByteRing(private val capacity: Int = 256 * 1024) {
+        init { require(capacity > 0) }
         private val buf = ByteArray(capacity)
         private var head = 0
         private var count = 0
 
         /** 缓冲满时丢弃的最旧字节数。 */
-        var dropped: Long = 0
+        @Volatile var dropped: Long = 0
             private set
 
         /** 累计写入字节数（用来和 USB 计数对账）。 */
-        var putBytes: Long = 0
+        @Volatile var putBytes: Long = 0
             private set
 
-        var takenBytes: Long = 0
+        @Volatile var takenBytes: Long = 0
             private set
 
         @Synchronized
@@ -53,9 +54,10 @@ object SerialPortManager {
             putBytes += data.size
             if (data.size >= capacity) {
                 System.arraycopy(data, data.size - capacity, buf, 0, capacity)
+                // 整块替换时，原队列里尚未读取的字节也会被覆盖。
+                dropped += count.toLong() + (data.size - capacity)
                 head = 0
                 count = capacity
-                dropped += (data.size - capacity).toLong()
                 return
             }
             val tail = (head + count) % capacity
@@ -93,9 +95,14 @@ object SerialPortManager {
         }
 
         @Synchronized
-        fun clear() {
+        fun clear(resetStats: Boolean = false) {
             head = 0
             count = 0
+            if (resetStats) {
+                dropped = 0
+                putBytes = 0
+                takenBytes = 0
+            }
         }
     }
 
@@ -104,8 +111,10 @@ object SerialPortManager {
     private const val ACTION_USB_PERMISSION = "com.ansylab.vision.USB_PERMISSION"
 
     private var manager: UsbManager? = null
-    private var port: UsbSerialPort? = null
+    @Volatile private var port: UsbSerialPort? = null
     private var ioManager: SerialInputOutputManager? = null
+    // 同一个 USB 端口对象也可能快速重开。按每次打开区分读线程。
+    @Volatile private var activeReader: Any? = null
 
     /** 环形缓冲统计（诊断用）。 */
     val putBytes: Long get() = rx.putBytes
@@ -115,13 +124,10 @@ object SerialPortManager {
     /** 收到但还没被 Python 取走的字节。 */
     private val rx = ByteRing()
 
-    @Volatile private var prioSet = false
-
     @Volatile var maxGapMs: Double = 0.0
     @Volatile var gapSumMs: Double = 0.0
     @Volatile var gapBig: Int = 0
     @Volatile var gapN: Int = 0
-    private var lastRxNs: Long = 0L
 
     @Volatile
     var lastError: String = ""
@@ -214,52 +220,64 @@ object SerialPortManager {
         }
 
         return try {
-            val conn = usb.openDevice(device) ?: return "打开 USB 设备失败"
             val p = driver.ports.first()
-            p.open(conn)
-            p.setParameters(baud, dataBits, stopBits, parity)
-            if (flow != 0) {
-                runCatching { p.setFlowControl(flowMode(flow)) }
+            val conn = usb.openDevice(device) ?: return "打开 USB 设备失败"
+            try {
+                p.open(conn)
+            } catch (t: Throwable) {
+                runCatching { conn.close() }
+                throw t
             }
+            // 后续参数或流控配置失败时，外层 close() 必须能够释放刚打开的端口。
             port = p
+            p.setParameters(baud, dataBits, stopBits, parity)
+            if (flow != 0) p.setFlowControl(flowMode(flow))
             currentName = describe(driver)
-            isOpen = true
-            bytesReceived = 0
-            bytesSent = 0
-            rx.clear()
+            val reader = Any()
+            synchronized(rx) {
+                rx.clear(resetStats = true)
+                bytesReceived = 0
+                bytesSent = 0
+                maxGapMs = 0.0
+                gapSumMs = 0.0
+                gapBig = 0
+                gapN = 0
+                activeReader = reader
+                isOpen = true
+            }
 
             val io = SerialInputOutputManager(p, object : SerialInputOutputManager.Listener {
+                private var lastRxNs = 0L
+
                 override fun onNewData(data: ByteArray) {
-                    if (!prioSet) {
-                        prioSet = true
-                        // USB 收数线程优先级拉高：CH340 的 32 字节 FIFO 撑不住毫秒级调度抖动
-                        runCatching {
-                            android.os.Process.setThreadPriority(
-                                android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    synchronized(rx) {
+                        // 旧读线程晚到时，数据和回调间隔都不能计入新端口。
+                        if (activeReader !== reader || !isOpen) return
+                        val t = System.nanoTime()
+                        if (lastRxNs != 0L) {
+                            val gapMs = (t - lastRxNs) / 1_000_000.0
+                            if (gapMs > maxGapMs) maxGapMs = gapMs
+                            if (gapMs > 5.0) gapBig++
+                            gapSumMs += gapMs
+                            gapN++
                         }
+                        lastRxNs = t
+                        rx.put(data)
+                        bytesReceived += data.size
                     }
-                    // 诊断：记录回调间隔，判断丢字节是「主机调度停顿」还是「驱动内部丢」
-                    val t = System.nanoTime()
-                    if (lastRxNs != 0L) {
-                        val gapMs = (t - lastRxNs) / 1_000_000.0
-                        if (gapMs > maxGapMs) maxGapMs = gapMs
-                        if (gapMs > 5.0) gapBig++
-                        gapSumMs += gapMs
-                        gapN++
-                    }
-                    lastRxNs = t
-                    rx.put(data)
-                    bytesReceived += data.size
                 }
 
                 override fun onRunError(e: Exception) {
-                    lastError = "串口读线程异常: ${e.message}"
-                    PyBridge.log("[serial] $lastError")
+                    synchronized(this@SerialPortManager) {
+                        if (activeReader !== reader) return
+                        isOpen = false
+                        lastError = "串口读线程异常: ${e.message}"
+                        PyBridge.log("[serial] $lastError")
+                    }
                 }
             })
-            // 小缓冲 + 短超时：CH34x 的 USB 读是按包返回的，
-            // 默认 16KB 缓冲在 921600 下要攒很久才回调一次，期间芯片 FIFO 会溢出丢字节。
-            runCatching { io.readBufferSize = 64 }
+            // 库默认按读端点的最大包长分配缓冲，并设置读线程优先级。
+            // 保留 CH34x 的 64 字节包长，同时兼容 512 字节等高速端点。
             runCatching { io.readTimeout = 20 }
             ioManager = io
             io.start()
@@ -304,6 +322,7 @@ object SerialPortManager {
     @Synchronized
     fun write(data: ByteArray, timeoutMs: Int = 1000): Int {
         val p = port ?: run { lastError = "串口没打开"; return -1 }
+        if (!isOpen) return -1  // 读线程已断开时，port 还可能等待清理。
         return try {
             p.write(data, timeoutMs)
             bytesSent += data.size
@@ -361,8 +380,21 @@ object SerialPortManager {
         }
     }
 
+    /** 截止本次接收，原子取走已经入队的尾包。仅自动保存等需要尾包的调用方使用。 */
+    @Synchronized
+    fun closeAndDrain(): ByteArray {
+        val tail = synchronized(rx) {
+            isOpen = false
+            rx.take(Int.MAX_VALUE)
+        }
+        close()
+        return tail
+    }
+
     @Synchronized
     fun close() {
+        activeReader = null
+        isOpen = false
         try {
             ioManager?.stop()
         } catch (_: Throwable) {
@@ -373,7 +405,6 @@ object SerialPortManager {
         } catch (_: Throwable) {
         }
         port = null
-        isOpen = false
         rx.clear()
     }
 }

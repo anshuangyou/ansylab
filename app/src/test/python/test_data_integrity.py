@@ -1,0 +1,169 @@
+"""Host tests for serial framing, exported measurements and inference errors."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+
+class DataIntegrityTest(unittest.TestCase):
+    def setUp(self):
+        self.bridge, self.native = Mock(), Mock()
+        self.bridge.sessionGen.return_value = 1
+        self.bridge.shouldStop.return_value = False
+        self.bridge.serialOpen.return_value = ""
+        self.queue = bytearray()
+        self.bridge.serialRead.side_effect = self.read_bytes
+        self.bridge.serialAvailable.side_effect = lambda: len(self.queue)
+        self.bridge.serialStats.side_effect = lambda: json.dumps({"pending": len(self.queue)})
+        java = types.ModuleType("java")
+        java.jclass = lambda n: self.native if n.endswith("NativeCamera") else self.bridge
+        path = Path(__file__).resolve().parents[2] / "main/python/ansylab.py"
+        spec = importlib.util.spec_from_file_location("api_under_test", path)
+        self.app = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, java=java, numpy=Mock(), cv2=Mock()):
+            spec.loader.exec_module(self.app)
+        self.app._bind_session()
+        self.port = self.app.Serial()
+
+    def read_bytes(self, n):
+        chunk = self.queue[:n]
+        del self.queue[:n]
+        return bytes(chunk)
+
+    def test_line_preserves_remaining_binary_and_pending_stats(self):
+        self.queue.extend(b"ok\r\n\x00\xff\nmore")
+        self.assertEqual(self.port.read_line(), "ok\r\n")
+        self.assertEqual(self.port.available, 7)
+        self.assertEqual(self.port.stats()["pending"], 7)
+        self.queue.extend(b"!")
+        self.assertEqual(self.port.read(3), b"\x00\xff\n")
+        self.assertEqual(self.port.read(32), b"more!")
+        self.assertEqual(self.port.available, 0)
+
+    def test_cap_multiple_lines_and_utf8_across_native_reads(self):
+        self.queue.extend("abcdefghi\n你好\nlast\n".encode())
+        self.assertEqual(self.port.read_line(max_bytes=0), "")
+        self.assertEqual(self.port.read_line(max_bytes=4), "abcd")
+        self.assertEqual(self.port.read_line(max_bytes=4), "efgh")
+        self.assertEqual(self.port.read_line(max_bytes=2), "i\n")
+        self.bridge.serialRead.side_effect = lambda n: self.read_bytes(min(n, 2))
+        self.assertEqual(self.port.read_line(), "你好\n")
+        self.assertEqual(self.port.read_line(), "last\n")
+        self.assertEqual(self.port.read_line(timeout_ms=5), "")
+
+    def test_no_read_ahead_leaks_across_flush_or_reopen(self):
+        self.port.open()
+        for _ in range(2):
+            self.queue.extend(b"first\ntrailing")
+            self.assertEqual(self.port.read_line(), "first\n")
+            if _ == 0:
+                self.port.flush_input()
+            else:
+                self.port.close()
+                self.port.open()
+            self.assertEqual(self.port.read(256), b"")
+
+    def test_close_and_drain_returns_pending_and_native_bytes_once(self):
+        self.port.open()
+        self.queue.extend(b"head\n\xff\x00")
+        self.assertEqual(self.port.read_line(), "head\n")
+        self.queue.extend(b"tail")
+        self.bridge.serialCloseAndDrain.side_effect = lambda: self.read_bytes(len(self.queue))
+        self.bridge.shouldStop.return_value = True
+        self.assertEqual(self.port.close_and_drain(), b"\xff\x00tail")
+        self.assertEqual(self.port.close_and_drain(), b"")
+        self.bridge.serialCloseAndDrain.assert_called_once_with()
+        self.assertEqual(self.port.available, 0)
+
+    def test_retired_port_cannot_drain_new_session(self):
+        self.port.open()
+        self.bridge.sessionGen.return_value = 2
+        self.assertEqual(self.port.close_and_drain(), b"")
+        self.bridge.serialCloseAndDrain.assert_not_called()
+
+    def test_flush_only_discards_data_present_at_entry(self):
+        self.port.open()
+        self.queue.extend(b"x" * 5000)
+
+        def refill(limit):
+            self.assertLessEqual(self.bridge.serialRead.call_count, 2)
+            chunk = self.read_bytes(limit)
+            self.queue.extend(b"later")
+            return chunk
+
+        self.bridge.serialRead.side_effect = refill
+        self.port.flush_input()
+        self.assertEqual(self.queue, b"laterlater")
+
+    def test_flush_honours_stop_during_continuous_input(self):
+        self.port.open()
+        self.queue.extend(b"x" * 5000)
+
+        def stop(limit):
+            self.bridge.shouldStop.return_value = True
+            return self.read_bytes(limit)
+
+        self.bridge.serialRead.side_effect = stop
+        with self.assertRaises(KeyboardInterrupt):
+            self.port.flush_input()
+        self.assertEqual(self.bridge.serialRead.call_count, 1)
+
+    def test_csv_auto_names_survive_clock_collision(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.bridge.dataRoot.return_value = root
+            paths = []
+            with patch.object(self.app.time, "time", return_value=12345.678), \
+                    patch.object(self.app.time, "strftime", return_value="same"):
+                for i in range(3):
+                    p = self.app.Plot(str(i))
+                    p.push(i)
+                    paths.append(Path(p.export_csv()))
+            self.assertEqual(len(set(paths)), 3)
+            for i, path in enumerate(paths):
+                self.assertEqual(path.read_text("utf-8").splitlines()[-1], "0,%.6f" % i)
+
+    def test_confidence_and_iou_are_scoped_to_one_detection(self):
+        yolo = self.app.YOLO.__new__(self.app.YOLO)
+        yolo.conf, yolo.iou, yolo._nc = 0.25, 0.45, 1
+        yolo._in_view = object()
+        yolo._preprocess_native = lambda img: (1.0, 0, 0)
+        image = types.SimpleNamespace(shape=(100, 100, 3))
+        try:
+            import numpy as np
+        except ImportError:
+            yolo._postprocess = Mock(return_value=[])
+            self.bridge.yoloRunNative.return_value = b"valid"
+            yolo.detect(image, conf=0.0, iou=0.9)
+            self.assertEqual(yolo._postprocess.call_args.kwargs, {"conf": 0, "iou": 0.9})
+        else:
+            self.app.np = np
+            self.bridge.yoloRunNative.return_value = np.array(
+                [[30, 40], [30, 30], [40, 40], [40, 40], [0.90, 0.80]],
+                dtype=np.float32).tobytes()
+            self.assertEqual([len(yolo.detect(image, iou=v)) for v in [None, 0.9, None]], [1, 2, 1])
+            self.assertEqual(len(yolo.detect(image, iou=0.9, conf=0.95)), 0)
+            self.assertEqual(len(yolo.detect(image, iou=0.9, conf=0.0)), 2)
+        self.assertEqual((yolo.conf, yolo.iou), (0.25, 0.45))
+
+    def test_failed_inference_cannot_masquerade_as_no_detection(self):
+        yolo = self.app.YOLO.__new__(self.app.YOLO)
+        yolo._in_view = object()
+        yolo.conf, yolo.iou = 0.25, 0.45
+        yolo._preprocess_native = lambda img: (1.0, 0, 0)
+        yolo._postprocess = Mock(return_value=[])
+        img = types.SimpleNamespace(shape=(48, 64, 3))
+        self.bridge.yoloRunNative.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "YOLO"):
+            yolo.detect(img, conf=0.85)
+        self.assertEqual(yolo.conf, 0.25)
+        yolo._postprocess.assert_not_called()
+        self.bridge.yoloRunNative.return_value = b"valid"
+        self.assertEqual(yolo.detect(img), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

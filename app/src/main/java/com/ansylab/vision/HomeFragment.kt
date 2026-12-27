@@ -215,18 +215,45 @@ class HomeFragment : Fragment() {
         } catch (_: Throwable) {
             // 不是所有 provider 都支持持久授权，失败不影响本次拷贝
         }
-        val app = AppRepository.importTree(requireContext(), uri)
-        finishImport(app, getString(R.string.no_py_in_folder))
+        importProgram(uri, folder = true)
     }
 
     private fun importZip(uri: Uri) {
-        val app = try {
-            AppRepository.importZip(requireContext(), uri)
-        } catch (t: Throwable) {
-            Toast.makeText(requireContext(), getString(R.string.unzip_failed, t.message ?: ""), Toast.LENGTH_LONG).show()
-            null
+        importProgram(uri, folder = false)
+    }
+
+    private var conflictDialog: AlertDialog? = null
+
+    private fun importProgram(uri: Uri, folder: Boolean, replace: String? = null, copy: Boolean = false) {
+        val host = activity as? MainActivity ?: return
+        val context = host.applicationContext
+        binding.btnImport.isEnabled = false
+        host.changeApps({
+            AppRepository.importSelection(context, uri, folder, replace, copy)
+        }) { result ->
+            val b = _binding ?: return@changeApps
+            b.btnImport.isEnabled = true
+            val reason = when (val error = result.exceptionOrNull()) {
+                is AppInstaller.NameConflict -> {
+                    conflictDialog = AlertDialog.Builder(requireContext())
+                        .setTitle(getString(R.string.import_conflict_title, error.appName))
+                        .setMessage(R.string.import_conflict_body)
+                        .setPositiveButton(R.string.import_update) { _, _ ->
+                            importProgram(uri, folder, replace = error.appName)
+                        }
+                        .setNeutralButton(R.string.import_copy) { _, _ ->
+                            importProgram(uri, folder, copy = true)
+                        }
+                        .setNegativeButton(R.string.cancel, null)
+                        .show()
+                    return@changeApps
+                }
+                is java.util.zip.ZipException -> getString(R.string.unzip_failed, error.message.orEmpty())
+                null -> getString(if (folder) R.string.no_py_in_folder else R.string.no_app_in_zip)
+                else -> error.message ?: error.javaClass.simpleName
+            }
+            finishImport(result.getOrNull(), reason)
         }
-        finishImport(app, getString(R.string.no_app_in_zip))
     }
 
     private fun finishImport(app: AppEntry?, errorMessage: String) {
@@ -258,19 +285,22 @@ class HomeFragment : Fragment() {
             .setMessage(getString(R.string.remove_message))
             .setNegativeButton(getString(R.string.cancel), null)
             .setPositiveButton(getString(R.string.remove)) { _, _ ->
-                val ok = AppRepository.delete(requireContext(), app.name)
-                if (ok) {
-                    reload()
-                    Toast.makeText(requireContext(), getString(R.string.removed, app.name), Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(requireContext(), getString(R.string.remove_failed), Toast.LENGTH_SHORT).show()
+                val host = activity as? MainActivity ?: return@setPositiveButton
+                host.changeApps({ AppRepository.delete(host.applicationContext, app.name) }) { result ->
+                    if (_binding == null) return@changeApps
+                    val text = if (result.getOrDefault(false)) {
+                        reload()
+                        getString(R.string.removed, app.name)
+                    } else getString(R.string.remove_failed)
+                    Toast.makeText(requireContext(), text, Toast.LENGTH_SHORT).show()
+                    if (adapter.itemCount == 0) exitSelectMode()
                 }
-                if (adapter.itemCount == 0) exitSelectMode()
             }
             .show()
     }
 
-    private fun reload() {
+    fun reload() {
+        if (_binding == null) return
         val apps = AppRepository.list(requireContext())
         adapter.submit(apps)
         binding.emptyHint.visibility = if (apps.isEmpty()) View.VISIBLE else View.GONE
@@ -279,6 +309,8 @@ class HomeFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        conflictDialog?.dismiss()
+        conflictDialog = null
         super.onDestroyView()
         _binding = null
     }

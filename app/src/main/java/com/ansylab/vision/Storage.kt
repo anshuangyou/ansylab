@@ -2,6 +2,7 @@ package com.ansylab.vision
 
 import android.content.Context
 import java.io.File
+import java.io.IOException
 
 /**
  * 统一的数据根目录。
@@ -28,6 +29,16 @@ object Storage {
 
     /** 已经释放过的内置示例名字，避免用户删掉之后又被塞回来。 */
     private const val KEY_SEEDED_DEMOS = "seeded_demos"
+    private const val IMPORTED_ENTRY = "imported"
+
+    private fun entryKey(ctx: Context, name: String) = "demo_entry_${location(ctx)}_$name"
+
+    /** 只在导入提交后记录。即便入口与原版完全相同，也不得自动升级用户导入的项目。 */
+    internal fun markImported(ctx: Context, name: String) {
+        if (name in BundledScript.original) {
+            setString(ctx, entryKey(ctx, name), IMPORTED_ENTRY)
+        }
+    }
 
     /** 进程内只释放一次：ensure() 调用非常频繁，不能每次都扫 assets + 写 prefs。 */
     @Volatile
@@ -35,6 +46,10 @@ object Storage {
 
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+
+    private fun setString(ctx: Context, key: String, value: String) {
+        prefs(ctx).edit().putString(key, value).apply()
+    }
 
     fun location(ctx: Context): String =
         prefs(ctx).getString(KEY_LOCATION, LOCATION_INTERNAL) ?: LOCATION_INTERNAL
@@ -79,7 +94,7 @@ object Storage {
      *
      * 按**单个程序**增量释放，而不是只在首次启动时整体释放：
      *  - 版本更新新增的示例，老用户升级后也能看到（否则新 demo 永远发不出去）；
-     *  - 目标目录已存在就一律跳过，绝不覆盖用户改过的程序；
+     *  - 目标目录存在时不重新安装，仅允许按原版指纹升级入口脚本；
      *  - 释放过（或用户本来就删掉）的名字记在 prefs 里，删掉的不会再冒出来。
      */
     @Synchronized
@@ -87,6 +102,7 @@ object Storage {
         if (demosSeeded) return
         demosSeeded = true
         val dir = apps(ctx)
+        AppInstaller.recover(dir)
         val names = try {
             ctx.assets.list("demo") ?: emptyArray()
         } catch (_: Throwable) {
@@ -95,50 +111,77 @@ object Storage {
         if (names.isEmpty()) return
 
         val p = prefs(ctx)
-        val seeded = HashSet(p.getStringSet(KEY_SEEDED_DEMOS, emptySet()) ?: emptySet())
+        val previous = p.getStringSet(KEY_SEEDED_DEMOS, emptySet()).orEmpty()
+        val seeded = HashSet(previous)
         var copied = 0
         for (name in names) {
             val dst = File(dir, name)
             if (dst.exists()) {
-                seeded.add(name)      // 已存在：认下来，以后不再管
+                if (seeded.add(name)) markImported(ctx, name)
                 continue
             }
             if (name in seeded) continue   // 释放过但被用户删了，尊重删除
-            if (copyAssetDir(ctx, "demo/$name", dst)) {
+            // 完整复制并确认目录仍未被用户占用后才提交。失败时不写成功标记，下次启动重试。
+            val installed = try {
+                AppInstaller.install(dir, name, validate = {
+                    AppInstaller.destination(dir, name, replace = null, copy = false)
+                }) { staging ->
+                    copyAssetDir(ctx, "demo/$name", staging)
+                }
+            } catch (e: Exception) {
+                PyBridge.log("[apps] 释放示例失败 $name: ${e.message}")
+                null
+            }
+            if (installed != null) {
                 seeded.add(name)
                 copied++
             }
         }
-        p.edit().putStringSet(KEY_SEEDED_DEMOS, seeded).apply()
+        // 旧版只在首次运行时复制示例。仅替换指纹匹配的原版入口，保留自定义内容。
+        val updates = p.edit()
+        for ((name, initial) in BundledScript.original) {
+            if (name !in seeded || name !in names) continue
+            val entry = File(dir, "$name/main.py")
+            if (!entry.isFile) continue
+            val key = entryKey(ctx, name)
+            try {
+                val recorded = p.getString(key, "").orEmpty()
+                if (recorded == IMPORTED_ENTRY) continue
+                if (name == "yolo" && name in previous && recorded.isEmpty()) {
+                    if (BundledScript.repairLegacyModel(entry, initial) { ctx.assets.open("demo/$name/$it") }) {
+                        PyBridge.log("[apps] 已补齐旧版内置示例 yolo 的缺失模型")
+                    }
+                }
+                val asset = ctx.assets.open("demo/$name/main.py").use { it.readBytes() }
+                val known = recorded.ifEmpty { initial }
+                val current = BundledScript.refresh(entry, asset, known)
+                if (current != null && known != current) updates.putString(key, current)
+            } catch (e: Exception) {
+                PyBridge.log("[apps] 内置脚本 $name 更新失败，保留原文件: ${e.message}")
+            }
+        }
+
+        updates.putStringSet(KEY_SEEDED_DEMOS, seeded).apply()
         if (copied > 0) {
             PyBridge.log("[apps] 已释放 $copied 个内置示例")
         }
     }
 
-    private fun copyAssetDir(ctx: Context, assetPath: String, dst: File): Boolean {
-        val children = try {
-            ctx.assets.list(assetPath) ?: emptyArray()
-        } catch (_: Throwable) {
-            emptyArray()
-        }
-        return try {
-            if (children.isEmpty()) {
-                dst.parentFile?.mkdirs()
-                ctx.assets.open(assetPath).use { input ->
-                    dst.outputStream().use { output -> input.copyTo(output) }
-                }
-                true
-            } else {
-                dst.mkdirs()
-                var any = false
-                for (child in children) {
-                    if (copyAssetDir(ctx, "$assetPath/$child", File(dst, child))) any = true
-                }
-                any
+    /** 任一子文件复制失败，交由安装器丢弃整个暂存目录。 */
+    private fun copyAssetDir(ctx: Context, assetPath: String, dst: File) {
+        val children = ctx.assets.list(assetPath) ?: throw IOException("无法读取 $assetPath")
+        if (children.isEmpty()) {
+            val bytes = ctx.assets.open(assetPath).use { input ->
+                dst.outputStream().use { output -> input.copyTo(output) }
             }
-        } catch (t: Throwable) {
-            PyBridge.log("[apps] 释放示例失败 $assetPath: ${t.message}")
-            false
+            if (bytes != dst.length() || (bytes == 0L && dst.extension in setOf("py", "onnx", "png"))) {
+                throw IOException("示例文件不完整: $assetPath")
+            }
+            return
+        }
+        if (!dst.isDirectory && !dst.mkdirs()) throw IOException("无法创建 ${dst.name}")
+        for (child in children) {
+            copyAssetDir(ctx, "$assetPath/$child", File(dst, child))
         }
     }
 
@@ -245,7 +288,7 @@ object Storage {
             .filter { it.isNotEmpty() }
 
     fun setAppOrder(ctx: Context, names: List<String>) {
-        prefs(ctx).edit().putString("app_order", names.joinToString(",")).apply()
+        setString(ctx, "app_order", names.joinToString(","))
     }
 
     /** 界面语言：zh / en（默认中文）。 */
@@ -253,7 +296,7 @@ object Storage {
         prefs(ctx).getString("language", "zh") ?: "zh"
 
     fun setLanguage(ctx: Context, v: String) {
-        prefs(ctx).edit().putString("language", v).apply()
+        setString(ctx, "language", v)
     }
 
     /** 网页控制开关（默认关）。 */
@@ -278,7 +321,7 @@ object Storage {
     }
 
     fun setWebPassword(ctx: Context, v: String) {
-        prefs(ctx).edit().putString(KEY_WEB_PW, v).apply()
+        setString(ctx, KEY_WEB_PW, v)
         writeSnapshot(ctx)
     }
 
@@ -287,7 +330,7 @@ object Storage {
         prefs(ctx).getString(KEY_SCALE, "fit") ?: "fit"
 
     fun setDisplayScale(ctx: Context, v: String) {
-        prefs(ctx).edit().putString(KEY_SCALE, v).apply()
+        setString(ctx, KEY_SCALE, v)
         writeSnapshot(ctx)
     }
 
