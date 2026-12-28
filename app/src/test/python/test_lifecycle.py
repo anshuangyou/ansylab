@@ -186,6 +186,95 @@ class LifecycleTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _ = frame.rgba
 
+    def benchmark_model(self):
+        model = self.app.YOLO.__new__(self.app.YOLO)
+        model.use_npu = True
+        self.app._track(model)
+        self.bridge.yoloInfo.return_value = "ep=QNN/HTP arch=V68"
+        return model
+
+    def test_npu_timing_discards_warmup_and_excludes_camera(self):
+        model = self.benchmark_model()
+        self.bridge.yoloBenchmarkNanos.side_effect = [500000000, 30000000, 10000000, 20000000, 40000000]
+        got = model.benchmark_npu(frames=4, warmup=1)
+        self.assertEqual(dict(frames=4, warmup=1, fps=40, mean_ms=25, p50_ms=25, p95_ms=40), got)
+        self.bridge.yoloEndBenchmark.assert_called_once_with()
+        self.bridge.startCamera.assert_not_called()
+        self.bridge.yoloRunNative.assert_not_called()
+        self.bridge.present.assert_not_called()
+
+    def test_benchmark_refuses_cpu_or_invalid_samples(self):
+        model = self.benchmark_model()
+        with self.assertRaises(ValueError):
+            model.benchmark_npu(frames=0)
+        with self.assertRaises(ValueError):
+            model.benchmark_npu(warmup=-1)
+        self.bridge.yoloInfo.return_value = "ep=CPU"
+        with self.assertRaisesRegex(RuntimeError, "QNN/HTP"):
+            model.benchmark_npu()
+        self.bridge.yoloBenchmarkNanos.assert_not_called()
+
+    def test_benchmark_cancel_failure_and_stop_release_input(self):
+        model = self.benchmark_model()
+        self.bridge.yoloBenchmarkNanos.return_value = 15000000
+        self.assertIsNone(model.benchmark_npu(warmup=0, progress=lambda n, total: n < 2))
+        self.assertEqual(2, self.bridge.yoloBenchmarkNanos.call_count)
+        self.bridge.yoloBenchmarkNanos.return_value = 0
+        with self.assertRaises(RuntimeError):
+            model.benchmark_npu()
+        self.bridge.yoloBenchmarkNanos.side_effect = RuntimeError("backend")
+        with self.assertRaisesRegex(RuntimeError, "backend"):
+            model.benchmark_npu()
+        def stop(done, total):
+            self.bridge.shouldStop.return_value = True
+        with self.assertRaises(KeyboardInterrupt):
+            model.benchmark_npu(progress=stop)
+        self.assertEqual(4, self.bridge.yoloEndBenchmark.call_count)
+
+    def test_benchmark_cannot_use_or_clear_a_replacement_session(self):
+        model = self.benchmark_model()
+        with self.assertRaises(RuntimeError):
+            model.benchmark_npu(progress=lambda n, total: self.benchmark_model())
+        self.bridge.yoloBenchmarkNanos.assert_not_called()
+        self.bridge.yoloEndBenchmark.assert_not_called()
+
+    def test_camera_start_rejection_does_not_wait_for_timeout(self):
+        self.native.frameSeq.return_value = 0
+        self.bridge.cameraRunning.return_value = False
+        camera = self.app.Camera(fps=120, camera_id="2")
+        with patch.object(self.app.time, "sleep", side_effect=AssertionError("should not wait")):
+            self.assertFalse(camera.open(timeout_ms=5000))
+        self.bridge.startCameraById.assert_called_once_with(640, 480, 120, "2")
+        self.bridge.stopCamera.assert_called_once_with()
+
+    def test_texture_modes_require_a_lens_and_reject_unknown_names(self):
+        with self.assertRaises(ValueError):
+            self.app.Camera(capture_mode="unknown")
+        with self.assertRaises(ValueError):
+            self.app.Camera(fps=120, capture_mode="high_speed").open()
+        self.bridge.startCamera.assert_not_called()
+        self.bridge.startPreviewCamera.assert_not_called()
+
+    def test_preview_and_high_speed_use_an_exact_lens_and_release_on_rejection(self):
+        self.native.frameSeq.return_value = 0
+        self.bridge.cameraRunning.return_value = False
+        for mode, fps, high in (("preview", 60, False), ("high_speed", 120, True)):
+            cam = self.app.Camera(1280, 720, fps=fps, capture_mode=mode)
+            self.assertFalse(cam.open(camera_id=0))
+            self.bridge.startPreviewCamera.assert_called_with(1280, 720, fps, "0", high)
+            self.assertNotIn(type(cam), self.app._RESOURCES)
+        self.bridge.startCameraById.assert_not_called()
+        self.assertEqual(2, self.bridge.stopCamera.call_count)
+
+    def test_camera_frame_counts_are_owned_and_distinct(self):
+        camera = self.app.Camera()
+        self.app._track(camera)
+        self.bridge.cameraFrameCounts.return_value = (120, 43)
+        self.assertEqual((120, 43), camera.frame_counts())
+        camera.release()
+        with self.assertRaises(RuntimeError):
+            camera.frame_counts()
+
     def test_conversion_error_unlocks_display_without_presenting(self):
         self.bridge.prepareDisplay.return_value = True
         self.native.beginDraw.return_value = 100

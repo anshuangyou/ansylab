@@ -243,6 +243,7 @@ class AppFragment : Fragment(), DisplaySink {
         val hasDisplay = WidgetStore.hasDisplay()
         b.displayContainer.visibility = if (hasDisplay) View.VISIBLE else View.GONE
         if (!hasDisplay) {
+            b.displayView.clearFrame()
             b.displayPlaceholder.visibility = View.VISIBLE
         }
 
@@ -642,7 +643,8 @@ class AppFragment : Fragment(), DisplaySink {
 
     override fun onFrame(bitmap: Bitmap) {
         val b = _binding ?: return
-        b.displayView.setImageBitmap(bitmap)
+        if (b.displayContainer.visibility != View.VISIBLE) return
+        b.displayView.showFrame(bitmap)
         b.displayPlaceholder.visibility = View.GONE
     }
 

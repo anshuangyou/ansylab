@@ -56,6 +56,12 @@ object PyBridge {
     }
 
     @JvmStatic
+    fun startPreviewCamera(width: Int, height: Int, fps: Int, cameraId: String, highSpeed: Boolean) {
+        val mode = if (highSpeed) CameraController.Mode.HIGH_SPEED else CameraController.Mode.PREVIEW
+        cameraRef?.start(width, height, cameraId, fps, mode)
+    }
+
+    @JvmStatic
     fun stopCamera() {
         cameraRef?.stop()
     }
@@ -94,6 +100,15 @@ object PyBridge {
     /** 当前真正在用的 camera id（可能是默认选出来的）。 */
     @JvmStatic
     fun cameraCurrentId(): String = CameraCatalog.currentId ?: ""
+
+    @JvmStatic
+    fun cameraRunning(): Boolean = cameraRef?.isRunning() == true
+
+    /** 完成采集和本机实际绘制的新帧。两者都不使用 Python 循环次数估算。 */
+    @JvmStatic
+    fun cameraFrameCounts(): LongArray = longArrayOf(
+        cameraRef?.capturedFrames() ?: 0L, FramePreviewView.drawnFrames()
+    )
 
     // ------------------------------------------------------------------ 显示
 
@@ -419,6 +434,17 @@ object PyBridge {
     /** 输入已经写在 native 缓冲里（见 NativeCamera.allocInput），直接推理。 */
     @JvmStatic
     fun yoloRunNative(): ByteArray? = YoloSession.runFromNative()
+
+    /** null 表示改用完整张量；空数组表示推理成功，没有过阈值的候选。 */
+    @JvmStatic
+    fun yoloCandidates(threshold: Float, classes: Int): ByteArray? =
+        YoloSession.runCandidates(threshold, classes)
+
+    @JvmStatic
+    fun yoloBenchmarkNanos(): Long = YoloSession.benchmarkNanos()
+
+    @JvmStatic
+    fun yoloEndBenchmark() = YoloSession.endBenchmark()
 
     @JvmStatic
     fun yoloClose() {

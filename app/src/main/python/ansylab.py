@@ -242,10 +242,15 @@ class Camera:
     - `Camera.open("2")`     用指定 camera id（先用 `Camera.list()` 看有哪些）
     - `Camera.list()`        列出本机所有相机
     - `camera.torch = True`  开闪光灯（需要相机已打开）
+    - `capture_mode` 默认 analysis。preview / high_speed 对应镜头的
+      previewFps / highSpeedFps，必须指定 ID 和档位。纹理按比例缩至宽度最多 640。
     """
 
     def __init__(self, width=640, height=480, fps=30, camera_id=None,
-                 focus="continuous"):
+                 focus="continuous", capture_mode="analysis"):
+        if capture_mode not in ("analysis", "preview", "high_speed"):
+            raise ValueError("capture_mode 应为 analysis、preview 或 high_speed")
+        self.capture_mode = capture_mode
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
@@ -288,11 +293,16 @@ class Camera:
         _check_stop()
         if camera_id is not None:
             self.camera_id = str(camera_id)
+        if self.capture_mode != "analysis" and not self.camera_id:
+            raise ValueError("预览或高速模式需要指定 camera_id")
         try:
             _Bridge.setCameraFocus(self.focus)
         except Exception:
             pass
-        if self.camera_id:
+        if self.capture_mode != "analysis":
+            _Bridge.startPreviewCamera(self.width, self.height, self.fps,
+                                       self.camera_id, self.capture_mode == "high_speed")
+        elif self.camera_id:
             _Bridge.startCameraById(self.width, self.height, self.fps, self.camera_id)
         else:
             _Bridge.startCamera(self.width, self.height, self.fps)
@@ -327,6 +337,10 @@ class Camera:
             _check_stop()
             if int(_Native.frameSeq()) > 0:
                 return True
+            # 启动失败时控制器已经停止，立即退回给调用方切换档位。
+            if not _Bridge.cameraRunning():
+                log("[ansylab] 相机启动已中止，请检查镜头、分辨率和帧率")
+                return False
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.01)
@@ -372,6 +386,13 @@ class Camera:
                        int(_Native.droppedFrames())))
                 return None
             time.sleep(0.002)
+
+    def frame_counts(self):
+        """返回 (Camera2 完成采集数, 本机预览绘制新帧数)。每次开相机后重新取基线。"""
+        _check_stop()
+        _check_owner(self)
+        captured, drawn = _Bridge.cameraFrameCounts()
+        return int(captured), int(drawn)
 
     def frame(self, timeout_ms=2000):
         """返回 Frame（上下文管理器），超时返回 None。"""
@@ -1801,6 +1822,8 @@ class YOLO:
     frame 是 OpenCV 习惯的 BGR ndarray，返回坐标已映射回原图。
     """
 
+    _compact_output = False
+
     def __init__(self, model_path, conf=0.25, iou=0.45, imgsz=None, names=None,
                  use_npu=True):
         self.model_path = str(model_path)
@@ -1834,6 +1857,7 @@ class YOLO:
             raw = (ctypes.c_float * self._in_count).from_address(self._in_ptr)
             self._in_view = np.frombuffer(raw, dtype=np.float32).reshape(
                 (1, 3, self.imgsz, self.imgsz))
+            self._compact_output = True
 
     @staticmethod
     def _names_from_model():
@@ -1872,8 +1896,7 @@ class YOLO:
     def _preprocess_native(self, img):
         """新路径：预处理结果直接写进 native 缓冲，省掉 tobytes() 和跨语言拷贝。
 
-        cv2.dnn.blobFromImage 一次完成 BGR→RGB、/255、HWC→CHW；
-        letterbox 的缩放和 pad 仍然用 cv2（NEON 加速），写进复用的画布。
+        复用 letterbox 画布，直接将 BGR→RGB、/255、HWC→CHW 写入输入视图。
         """
         h, w = img.shape[:2]
         s = self.imgsz
@@ -1885,8 +1908,11 @@ class YOLO:
 
         dx, dy = (s - nw) // 2, (s - nh) // 2
         self._canvas[:] = 114
-        self._canvas[dy:dy + nh, dx:dx + nw] = cv2.resize(
-            img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        target = self._canvas[dy:dy + nh, dx:dx + nw]
+        if (w, h) == (nw, nh):
+            target[:] = img
+        else:
+            cv2.resize(img, (nw, nh), dst=target, interpolation=cv2.INTER_LINEAR)
 
         # 等价于 blobFromImage（BGR→RGB、/255、HWC→CHW），
         # 但直接写进预分配的 native 缓冲，不再每帧分配 4.9 MB
@@ -1913,10 +1939,12 @@ class YOLO:
         if not np.any(keep):
             return []
 
-        boxes = out[keep, :4]
-        cls = cls[keep]
-        scores = scores[keep]
+        return self._decode_boxes(out[keep, :4], cls[keep], scores[keep],
+                                  scale, dx, dy, orig_w, orig_h, overlap)
 
+    @staticmethod
+    def _decode_boxes(boxes, cls, scores, scale, dx, dy, orig_w, orig_h, overlap):
+        """完整张量和紧凑候选共用同一套坐标还原、裁剪、分类 NMS。"""
         # cx,cy,w,h -> x1,y1,x2,y2（letterbox 坐标）
         cx, cy, bw, bh = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
         x1 = cx - bw / 2
@@ -1942,11 +1970,18 @@ class YOLO:
         # 单次阈值只用于本次后处理，默认配置不随调用改变。
         orig_h, orig_w = img.shape[:2]
         t0 = time.monotonic()
+        candidates = None
         if self._in_view is not None:
             # 快路径：预处理直接写进 native 缓冲，只传一次指针
             scale, dx, dy = self._preprocess_native(img)
             t1 = time.monotonic()
-            raw = _Bridge.yoloRunNative()
+            if self._compact_output:
+                # 静态 YOLO 输出在 native 端按类别取最大值，只传过阈值的行。
+                threshold = self.conf if conf is None else float(conf)
+                candidates = _Bridge.yoloCandidates(threshold, self._nc)
+                if candidates is None:
+                    self._compact_output = False
+            raw = _Bridge.yoloRunNative() if candidates is None else candidates
         else:
             tensor, scale, dx, dy = self._preprocess(img)
             t1 = time.monotonic()
@@ -1954,10 +1989,55 @@ class YOLO:
         t2 = time.monotonic()
         if raw is None:
             raise RuntimeError("YOLO 推理失败：后端未返回结果，请检查模型输入与运行日志")
-        dets = self._postprocess(raw, scale, dx, dy, orig_w, orig_h, conf=conf, iou=iou)
+        if candidates is None:
+            dets = self._postprocess(raw, scale, dx, dy, orig_w, orig_h, conf=conf, iou=iou)
+        elif len(candidates) == 0:
+            dets = []
+        else:
+            if len(candidates) % 24:
+                raise RuntimeError("YOLO 候选数据长度异常")
+            rows = np.frombuffer(candidates, dtype=np.float32).reshape(-1, 6)
+            dets = self._decode_boxes(rows[:, :4], rows[:, 4], rows[:, 5],
+                                      scale, dx, dy, orig_w, orig_h,
+                                      self.iou if iou is None else float(iou))
         t3 = time.monotonic()
         self.last_timing = ((t1 - t0) * 1000.0, (t2 - t1) * 1000.0, (t3 - t2) * 1000.0)
         return dets
+
+    def benchmark_npu(self, frames=100, warmup=5, progress=None):
+        """用全零输入计时 QNN/HTP 同步推理，不含拍摄、预处理、后处理与绘制。
+
+        progress(已测帧数, 总帧数) 返回 False 可提前取消，此时返回 None。
+        """
+        _check_stop()
+        _check_owner(self)
+        if not self.use_npu or "ep=QNN/HTP" not in self.info:
+            raise RuntimeError("当前未使用 QNN/HTP，无法进行纯 NPU 测速")
+        frames, warmup = int(frames), int(warmup)
+        if frames < 1 or warmup < 0:
+            raise ValueError("测速帧数须大于零，预热帧数不能小于零")
+        samples = []
+        try:
+            for n in range(-warmup, frames):
+                if progress is not None and progress(len(samples), frames) is False:
+                    return None
+                _check_stop()
+                _check_owner(self)
+                ns = int(_Bridge.yoloBenchmarkNanos())
+                if ns <= 0:
+                    raise RuntimeError("NPU 测速未返回有效耗时")
+                if n >= 0:
+                    samples.append(ns / 1_000_000.0)
+        finally:
+            # 切换脚本后由旧会话的 close 释放张量，不能动新会话。
+            if (_RESOURCES.get(type(self)) is self
+                    and self._generation == int(_Bridge.sessionGen())):
+                _Bridge.yoloEndBenchmark()
+        samples.sort()
+        mean = sum(samples) / frames
+        median = (samples[(frames - 1) // 2] + samples[frames // 2]) / 2
+        return dict(frames=frames, warmup=warmup, fps=1000.0 / mean,
+                    mean_ms=mean, p50_ms=median, p95_ms=samples[math.ceil(frames * 0.95) - 1])
 
     @property
     def info(self):

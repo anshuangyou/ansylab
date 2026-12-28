@@ -1,8 +1,10 @@
 package com.ansylab.vision
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -39,6 +41,9 @@ object YoloSession {
 
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
+    private var benchmarkInput: OnnxTensor? = null
+    private var candidateOutput: CandidateOutput? = null
+    private var candidatesDisabled = false
     private var inputName: String = "images"
     private var inputShape: LongArray = longArrayOf(1, 3, 640, 640)
     private var outputShape: LongArray = longArrayOf(1, 84, 8400)
@@ -587,13 +592,84 @@ object YoloSession {
      */
     @Synchronized
     fun runFromNative(): ByteArray? {
-        if (inputShape.isEmpty() || inputShape.any { it <= 0 }) return null
-        val count = inputShape.fold(1L) { acc, v -> acc * v }.toInt()
-        if (count <= 0) return null
-        val buffer = NativeCamera.inputBuffer(count) ?: return null
+        val input = nativeInput() ?: return null
+        return runInternal(input)
+    }
+
+    /** native 输入缓冲可能重新分配，每帧重新获取视图。 */
+    private fun nativeInput(): FloatBuffer? {
+        if (inputShape.isEmpty()) return null
+        val count = inputShape.fold(1L) { n, dim ->
+            if (dim !in 1L..(Int.MAX_VALUE / Float.SIZE_BYTES / n)) return null
+            n * dim
+        }
+        val buffer = NativeCamera.inputBuffer(count.toInt()) ?: return null
         buffer.rewind()
-        val fb = buffer.order(ByteOrder.nativeOrder()).asFloatBuffer()
-        return runInternal(fb)
+        return buffer.order(ByteOrder.nativeOrder()).asFloatBuffer()
+    }
+
+    /** ORT 直接写入这块内存，JNI 在同一把会话锁内读完。Result.close() 不负责释放绑定的输出。 */
+    private class CandidateOutput(
+        name: String, val classes: Int, val anchors: Int, val buffer: ByteBuffer, val tensor: OnnxTensor
+    ) {
+        val pinned = mapOf(name to tensor)
+    }
+
+    private fun bindCandidates(s: OrtSession, e: OrtEnvironment, classes: Int): CandidateOutput? {
+        if (classes !in 1..1024 || s.numOutputs != 1L) return null
+        val output = s.outputInfo.entries.singleOrNull() ?: return null
+        val info = output.value.info as? TensorInfo ?: return null
+        val shape = info.shape
+        if (info.type != OnnxJavaType.FLOAT || shape.size != 3 || shape[0] != 1L ||
+            shape[1] != 4L + classes || shape[2] !in 1L..100_000L) return null
+        val count = shape[1] * shape[2]
+        if (count > 16L * 1024 * 1024) return null
+        val buffer = ByteBuffer.allocateDirect(count.toInt() * Float.SIZE_BYTES).order(ByteOrder.nativeOrder())
+        val tensor = OnnxTensor.createTensor(e, buffer.asFloatBuffer(), shape)
+        return try {
+            // ORT 若复制了缓冲，JNI 读取原地址就会拿到旧数据。
+            check(!tensor.ownsBuffer())
+            CandidateOutput(output.key, classes, shape[2].toInt(), buffer, tensor)
+        } catch (_: Throwable) {
+            tensor.close()
+            null
+        }
+    }
+
+    /** 空数组表示没有候选。null 通知 Python 对当前帧和本会话后续帧使用完整输出。 */
+    @Synchronized
+    fun runCandidates(threshold: Float, classes: Int): ByteArray? {
+        if (candidatesDisabled) return null
+        val s = session ?: return null
+        val e = env ?: return null
+        return try {
+            val output = candidateOutput ?: bindCandidates(s, e, classes)?.also { candidateOutput = it }
+                ?: return disableCandidates()
+            if (output.classes != classes || !threshold.isFinite()) return disableCandidates()
+            val input = nativeInput() ?: return disableCandidates()
+            OnnxTensor.createTensor(e, input, inputShape).use { tensor ->
+                s.run(mapOf(inputName to tensor), output.pinned).use { result ->
+                    check(result.size() == 1 && result[0] === output.tensor && !result.isResultOwner(0))
+                }
+            }
+            NativeCamera.selectCandidates(output.buffer, classes, output.anchors, threshold)
+                ?: disableCandidates()
+        } catch (_: Throwable) {
+            disableCandidates()
+        }
+    }
+
+    private fun releaseCandidates() {
+        val output = candidateOutput ?: return
+        candidateOutput = null
+        runCatching { if (!output.tensor.isClosed) output.tensor.close() }
+    }
+
+    private fun disableCandidates(): ByteArray? {
+        candidatesDisabled = true
+        releaseCandidates()
+        PyBridge.log("[yolo] 当前会话无法使用紧凑输出，回退到完整输出")
+        return null
     }
 
     private fun runInternal(fb: FloatBuffer): ByteArray? {
@@ -604,11 +680,9 @@ object YoloSession {
                 s.run(mapOf(inputName to tensor)).use { result ->
                     val out = result[0] as OnnxTensor
                     val buffer = out.floatBuffer
-                    val floats = FloatArray(buffer.remaining())
-                    buffer.get(floats)
-
-                    val bytes = ByteArray(floats.size * 4)
-                    ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asFloatBuffer().put(floats)
+                    // 直接写入交给 Python 的字节数组，省去每帧一份整张输出的中间拷贝。
+                    val bytes = ByteArray(buffer.remaining() * 4)
+                    ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asFloatBuffer().put(buffer)
                     bytes
                 }
             }
@@ -619,8 +693,45 @@ object YoloSession {
         }
     }
 
+    /**
+     * 单次同步推理，仅计 ORT run。复用独立的全零输入，不读取相机或用户图片，
+     * 不复制输出到 Python。每次返回后脚本都能检查停止请求。
+     */
+    @Synchronized
+    fun benchmarkNanos(): Long {
+        check(usingNpu && npuState == NPU_ON) { "纯 NPU 测速需要 QNN/HTP 会话" }
+        val s = checkNotNull(session)
+        val input = benchmarkInput ?: run {
+            require(inputShape.isNotEmpty() && inputShape[0] == 1L) { "仅支持静态单张输入" }
+            val count = inputShape.fold(1L) { n, dim ->
+                require(dim in 1L..(16L * 1024 * 1024 / n)) { "测速输入尺寸异常" }
+                n * dim
+            }
+            val zeros = ByteBuffer.allocateDirect(count.toInt() * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            OnnxTensor.createTensor(checkNotNull(env), zeros, inputShape).also { benchmarkInput = it }
+        }
+        val inputs = mapOf(inputName to input)
+        val start = System.nanoTime()
+        return s.run(inputs).use { result ->
+            val elapsed = System.nanoTime() - start
+            check(result.size() > 0 && elapsed > 0) { "测速没有有效输出" }
+            elapsed
+        }
+    }
+
+    @Synchronized
+    fun endBenchmark() {
+        val input = benchmarkInput
+        benchmarkInput = null
+        input?.close()
+    }
+
     @Synchronized
     fun close() {
+        runCatching { endBenchmark() }
+        releaseCandidates()
+        candidatesDisabled = false
         try {
             session?.close()
         } catch (_: Throwable) {

@@ -1,14 +1,13 @@
 package com.ansylab.vision
 
-import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
 
 /**
  * 与 libansylab.so 的 JNI 接口。
  *
  * 设计要点：
- *  - 相机帧**借用** ImageProxy：Python 读的就是相机自己的 buffer，
- *    读完（releaseFrame）才 close，全程不拷贝像素。
+ *  - 借用 CameraX ImageProxy 或纹理读回缓冲，Python 直接读同一块内存。
+ *    读完（releaseFrame）才 close，归还给对应的提供方。
  *  - Python 通过 [takeFrame] 拿到地址和几何信息，用 ctypes 在该地址上
  *    建 numpy 视图（必须走 JNI 取指针：AGP 默认 extractNativeLibs=false，
  *    库没有解压到磁盘，Python 侧无法 dlopen 打开 .so）。
@@ -40,12 +39,12 @@ object NativeCamera {
     /**
      * 相机线程调用：把这一帧借给 native，不拷贝像素。
      *
-     * 调用方**不要**再 close 这个 ImageProxy —— native 会在 Python 读完
+     * 调用方**不要**再 close 这个缓冲持有者 —— native 会在 Python 读完
      * （[releaseFrame]）或丢帧时负责 close。
      */
     @JvmStatic
     external fun pushFrame(
-        image: ImageProxy,
+        image: AutoCloseable,
         buffer: ByteBuffer,
         rowStride: Int,
         width: Int,
@@ -65,7 +64,7 @@ object NativeCamera {
     @JvmStatic
     external fun takeFrame(lastSeq: Long): LongArray?
 
-    /** 归还 slot：关闭 ImageProxy 把 buffer 还给相机。 */
+    /** 归还 slot：把 buffer 还给相机或纹理读回池。 */
     @JvmStatic
     external fun releaseFrame(slot: Int)
 
@@ -96,6 +95,16 @@ object NativeCamera {
     /** 输入缓冲的 direct ByteBuffer 视图。 */
     @JvmStatic
     external fun inputBuffer(floatCount: Int): ByteBuffer?
+
+    /**
+     * 从原生字节序的 direct buffer 当前位置读取 [1, 4 + classes, anchors] 的 float32 输出。
+     * 按原顺序返回紧凑的 (cx, cy, w, h, cls, score) 六列 float32。无候选返回空数组，
+     * 不支持的布局或筛选失败返回 null，调用方可沿用完整输出的后处理。
+     */
+    @JvmStatic
+    external fun selectCandidates(
+        output: ByteBuffer, classes: Int, anchors: Int, threshold: Float
+    ): ByteArray?
 
     /** 确保显示缓冲是 w*h*4，返回首地址（软件显示路径用）。 */
     @JvmStatic

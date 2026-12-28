@@ -1,8 +1,12 @@
 package com.ansylab.vision
 
 import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.util.Size
+import com.ansylab.vision.CameraRates.Mode
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -17,51 +21,131 @@ import org.json.JSONObject
  *   flash        是否有闪光灯
  *   level        INFO_SUPPORTED_HARDWARE_LEVEL（0=limited 1=full 2=legacy 3=3）
  *   maxSize      最大输出尺寸（宽x高）
+ *   analysisFps  普通 YUV 分析输出，按尺寸列出可申请的 [最低, 最高] 帧率
+ *   previewFps   普通 SurfaceTexture 预览可补充的 >30 fps 档
+ *   highSpeedFps 仅限 Camera2 受限高速会话的 SurfaceTexture 预览档
  */
 object CameraCatalog {
+    // CameraX 的 RGBA 分析帧由相机的 YUV 输出转换而来。
+    private const val FORMAT = ImageFormat.YUV_420_888
+
+    /** 枚举和启动复查共用同一套条件，不跨镜头缓存。 */
+    private class Streams(private val c: CameraCharacteristics) {
+        private val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val aeRanges by lazy {
+            runCatching {
+                c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    ?.map { Mode(it.lower, it.upper) }.orEmpty()
+            }.getOrDefault(emptyList())
+        }
+        val yuvSizes by lazy {
+            runCatching { map?.getOutputSizes(FORMAT).orEmpty().toSet() }.getOrDefault(emptySet())
+        }
+        val textureSizes by lazy {
+            runCatching { map?.getOutputSizes(SurfaceTexture::class.java).orEmpty().toSet() }
+                .getOrDefault(emptySet())
+        }
+        val highSpeedSizes by lazy {
+            runCatching {
+                val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                val required = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+                if (caps?.contains(required) == true) {
+                    map?.highSpeedVideoSizes.orEmpty().intersect(textureSizes).sortedBy { size ->
+                        when (size) {
+                            Size(1280, 720) -> 0
+                            Size(1920, 1080) -> 1
+                            else -> 2
+                        }
+                    }
+                } else emptyList()
+            }.getOrDefault(emptyList())
+        }
+
+        fun analysis(size: Size): List<Mode> {
+            val streams = map ?: return emptyList()
+            if (size !in yuvSizes) return emptyList()
+            val duration = runCatching { streams.getOutputMinFrameDuration(FORMAT, size) }.getOrDefault(0L)
+            return CameraRates.supported(aeRanges, duration)
+        }
+
+        fun preview(size: Size, highSpeed: Boolean): List<Mode> {
+            val streams = map ?: return emptyList()
+            if (size !in textureSizes) return emptyList()
+            return runCatching {
+                if (highSpeed) {
+                    if (size !in highSpeedSizes) return emptyList()
+                    CameraRates.highSpeed(streams.getHighSpeedVideoFpsRangesFor(size).map { Mode(it.lower, it.upper) })
+                } else {
+                    if (aeRanges.none { it.high > 30 }) return emptyList()
+                    val duration = streams.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
+                    CameraRates.preview(aeRanges, duration, analysis(size))
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    /** 绑定前按 CameraX 实际选择的镜头复查，不能把副摄的高速档传给主摄。 */
+    internal fun analysisMode(ctx: Context, id: String, width: Int, height: Int, fps: Int): CameraRates.Mode? {
+        val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        return Streams(manager.getCameraCharacteristics(id)).analysis(Size(width, height))
+            .firstOrNull { it.high == fps }
+    }
+
+    internal fun previewMode(
+        ctx: Context, id: String, width: Int, height: Int, fps: Int, highSpeed: Boolean
+    ): CameraRates.Mode? = runCatching {
+        val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        Streams(manager.getCameraCharacteristics(id)).preview(Size(width, height), highSpeed)
+            .firstOrNull { it.high == fps }
+    }.getOrNull()
+
+    private fun profiles(
+        sizes: Iterable<Size>, includeEmpty: Boolean = false, modes: (Size) -> List<Mode>
+    ): JSONObject {
+        val result = JSONObject()
+        for (size in sizes) {
+            val rates = JSONArray()
+            for (mode in modes(size)) rates.put(JSONArray().put(mode.low).put(mode.high))
+            if (includeEmpty || rates.length() > 0) result.put(size.toString(), rates)
+        }
+        return result
+    }
 
     fun listJson(ctx: Context): String {
         val out = JSONArray()
         try {
             val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             for (id in manager.cameraIdList) {
-                val c = manager.getCameraCharacteristics(id)
-                val o = JSONObject()
-                o.put("id", id)
-                o.put("facing", facingName(c.get(CameraCharacteristics.LENS_FACING)))
-                val fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                o.put("focal", fl?.firstOrNull()?.toDouble() ?: 0.0)
-                o.put(
-                    "orientation",
-                    c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-                )
-                o.put(
-                    "flash",
-                    c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                )
-                o.put(
-                    "level",
-                    c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
-                )
-                val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                val sizes = map?.getOutputSizes(android.graphics.ImageFormat.YUV_420_888)
-                val biggest = sizes?.maxByOrNull { it.width.toLong() * it.height } ?: null
-                o.put(
-                    "maxSize",
-                    if (biggest != null) "${biggest.width}x${biggest.height}" else ""
-                )
-                // 设备支持的 AE 目标帧率范围，形如 "15-30,30-30"
-                o.put(
-                    "fpsRanges",
-                    c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                        ?.joinToString(",") { "${it.lower}-${it.upper}" } ?: ""
-                )
-                out.put(o)
+                runCatching {
+                    out.put(lensJson(id, manager.getCameraCharacteristics(id)))
+                }.onFailure { e ->
+                    PyBridge.log("[camera] 镜头 $id 不可用: ${e.message}")
+                }
             }
         } catch (t: Throwable) {
             PyBridge.log("[camera] 枚举失败: $t")
         }
         return out.toString()
+    }
+
+    private fun lensJson(id: String, c: CameraCharacteristics): JSONObject {
+        val streams = Streams(c)
+        val o = JSONObject()
+        o.put("id", id)
+        o.put("facing", facingName(c.get(CameraCharacteristics.LENS_FACING)))
+        val fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+        o.put("focal", fl?.firstOrNull()?.toDouble() ?: 0.0)
+        o.put("orientation", c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+        o.put("flash", c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+        o.put("level", c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1)
+        val biggest = streams.yuvSizes.maxByOrNull { it.width.toLong() * it.height }
+        o.put("maxSize", biggest?.toString().orEmpty())
+        // 设备支持的 AE 目标帧率范围，形如 "15-30,30-30"
+        o.put("fpsRanges", streams.aeRanges.joinToString(",") { "${it.low}-${it.high}" })
+        o.put("analysisFps", profiles(streams.yuvSizes, includeEmpty = true, modes = streams::analysis))
+        o.put("previewFps", profiles(streams.textureSizes) { streams.preview(it, highSpeed = false) })
+        o.put("highSpeedFps", profiles(streams.highSpeedSizes) { streams.preview(it, highSpeed = true) })
+        return o
     }
 
     private fun facingName(v: Int?): String = when (v) {

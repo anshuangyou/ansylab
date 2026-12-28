@@ -4,6 +4,12 @@
 
 [下载正式签名 APK](https://github.com/anshuangyou/ansylab/releases/latest) · [快速开始](#3-快速开始) · [Python API](#7-python-api) · [模型要求](#8-模型要求)
 
+**本地测试版 1.8-fps.2**
+
+此包尚未发布到 GitHub。打开内置 `yolo`，选择后置主摄，展开「相机帧率 (FPS)」。如果有「高速 120 · 1920×1080」，可直接选择，无需先改普通分辨率。各档位表示请求目标，实际速度看画面下方的采集、推理和本机绘制三项读数。
+
+realme RMX2202 后摄在该档位下，内置 YOLOv8n 使用 QNN HTP，三个连续约一秒的窗口实测采集 58.5–59.0 FPS、推理 57.0–58.9 FPS、本机绘制 57.0–58.5 FPS。短时测量仅代表这台设备和当时的环境。普通档可随时切回，其他机型的档位和速度需要单独验证。
+
 **v1.8 更新**
 
 - 骁龙 888 可用 QNN HTP 运行内置 YOLOv8n。示例在画面上显示实际推理后端。
@@ -123,16 +129,14 @@ while ansylab.running():
 ### 一帧数据怎么走
 
 ```
-CameraX ImageAnalysis
-   └─> native 帧池（AHardwareBuffer，3 帧轮转）
-         ├─> Python：cv2 可直接读的 ndarray（零拷贝视图）
-         │     ├─> 模型推理（ORT → QNN → Hexagon HTP）
-         │     └─> 绘制 / 计算
-         └─> 显示：写回 AHardwareBuffer → SurfaceView
-               └─> 网页：同一帧编码为 JPEG，MJPEG 推流
+普通档    CameraX ImageAnalysis → ImageProxy ──────────────┐
+预览/高速 Camera2 → SurfaceTexture → GPU 缩放 → RGBA 读回 ─┴→ native 帧池
+    └─> Python 读取 ndarray → 模型推理 → 绘制
+          ├─> 本机预览（优先使用 AHardwareBuffer）
+          └─> 网页预览（开启网页控制且有订阅时编码 JPEG）
 ```
 
-关键点：帧从相机到 Python 不复制，Python 到屏幕也不复制；只有网页推流需要编码。
+两个入口共用三个帧槽。Python 直接借用 RGBA 内存，归还后该槽才能复用。旋转、BGR 转换和纹理读回仍有开销。
 
 ### 程序是什么
 
@@ -415,7 +419,7 @@ import ansylab
 ansylab.running()      # 当前会话是否有效；切页/返回后变 False
 ansylab.sleep(0.05)    # 可中断 sleep：切页后立刻抛 KeyboardInterrupt
 ansylab.log("x")       # 写入界面日志行与 logs/last_run.log
-ansylab.stats()        # 帧池统计（fps、丢帧、pin 状态）
+ansylab.stats()        # 帧池序号、帧池满时的丢帧数、显示提交序号
 ansylab.data_root()    # 数据根目录绝对路径
 ```
 
@@ -433,16 +437,29 @@ ansylab.data_root()    # 数据根目录绝对路径
 ansylab.Camera.list()       # [{'id','facing','focal','orientation','flash','level','maxSize'}]
 ansylab.Camera.describe()   # 同上，多行文本
 
-cam = ansylab.Camera(640, 480, fps=30, camera_id=None, focus="continuous")
+cam = ansylab.Camera(640, 480, fps=30, camera_id=None, focus="continuous",
+                     capture_mode="analysis")
 cam.open()                  # 返回是否拿到首帧（失败返回 False）
 ```
 
 | 参数 | 取值 | 说明 |
 |---|---|---|
-| `width` / `height` | 常用 640×480、1280×720 | 相机可能给出最接近的尺寸 |
-| `fps` | 15 / 24 / 30，0 为默认 | 请求固定帧率，实际受设备能力限制 |
-| `camera_id` | `"0"` / `"1"`，空为后置主摄 | 用 `Camera.list()` 查看可用 id |
-| `focus` | `auto` / `continuous` / `infinity` / `none` | 对应 Camera2 对焦模式 |
+| `width` / `height` | 常用 640×480、1280×720、1920×1080 | 普通档 ≤30 FPS 可协商近似尺寸，高帧率档按指定尺寸请求 |
+| `fps` | 见镜头和尺寸对应的帧率区间 | 传区间上限，普通档可传 0 使用系统默认值 |
+| `camera_id` | 用 `Camera.list()` 查看 | 普通档可省略以使用后置主摄，预览和高速档需要明确指定 |
+| `focus` | `auto` / `continuous` / `infinity` / `none` | 普通档使用，预览和高速档由相机会话控制 |
+| `capture_mode` | `analysis`（默认）、`preview`、`high_speed` | 分别对应 `analysisFps`、`previewFps`、`highSpeedFps` |
+
+本地测试版可以按镜头查看三种模式。输出以 `"1920x1080"` 等尺寸为键，值为 `[下限, 上限]` 的列表。普通预览只列出同尺寸普通分析缺少的高帧率档。
+
+```python
+for lens in ansylab.Camera.list():
+    print(lens["id"], lens["facing"])
+    for key in ("analysisFps", "previewFps", "highSpeedFps"):
+        print(key, lens.get(key, {}))
+```
+
+预览和高速档先在 GPU 上把取景画面等比缩到宽度最多 640，再按传感器方向转正。例如 1920×1080 取景在竖屏上可得到 360×640 的 BGR 帧。两种档位均禁用闪光灯。内置示例在启动失败或持续断流时尝试回退一次，有帧但采集偏慢时给出换档提示。自定义脚本需要检查 `cam.open()` 的返回值。
 
 读取帧的三种方式：
 
@@ -452,15 +469,20 @@ bgr = cam.read_into(buf)         # 复用缓冲区：尺寸不变时零分配
 frame = cam.frame(timeout_ms=2000)   # 底层 Frame 对象，可直接取 RGBA
 ```
 
-零拷贝写法（推荐在 30 fps 循环里使用）：
+循环读取时可复用输出数组。
 
 ```python
+view = ansylab.display()
 buf = None
-while ansylab.running():
-    buf = cam.read_into(buf)     # 第一次传 None，之后一直复用同一块
-    if buf is None:              # 超时或切页
-        continue
-    ansylab.display().show(buf)
+try:
+    while ansylab.running():
+        frame = cam.read_into(buf)
+        if frame is None:
+            continue
+        buf = frame
+        view.show(frame)
+finally:
+    cam.release()
 ```
 
 其它操作：
@@ -469,14 +491,15 @@ while ansylab.running():
 cam.torch            # 是否有闪光灯（bool）
 cam.set_torch(True)  # 开关闪光灯
 cam.torch = True     # 同上，属性写法
-cam.current_id       # CameraX 实际绑定的相机 ID，未打开或释放后为空
+cam.current_id       # 实际绑定的相机 ID，未打开或释放后为空
+cam.frame_counts()   # 采集完成和本机绘制的累计次数，重开相机后重新取基线
 cam.release()
 ```
 
 `Frame` 对象（`cam.frame()` 的返回值）：
 
 ```python
-frame.rgba()          # RGBA ndarray（零拷贝视图）
+frame.rgba            # RGBA ndarray（零拷贝视图）
 frame.bgr()           # 转成 BGR
 frame.bgr(dst)        # 写入已有数组，避免分配
 frame.close()         # 必须关闭，否则该帧不会被回收
@@ -725,6 +748,12 @@ model.close()
 - 首次建会话会编译图（1.5–6 秒），每次启动都会发生
 - `model.detect(frame, conf=0.3, iou=0.6)` 的两个阈值仅用于本次调用。无目标返回空列表，推理后端未返回结果时抛出 `RuntimeError`。
 - `model.info` 显示实际后端。示例角标同步显示 NPU 或 CPU。
+
+#### 本地测试版的帧率和测速
+
+- `CAP` 统计 Camera2 完成回调，`INF` 统计完成的 `detect()`，`VIEW` 统计本机控件绘制的新帧。在同一时间窗口计数，推理来不及处理时跳过旧帧。
+- 切换到「纯 NPU 测速」会先释放相机。脚本可调用 `model.benchmark_npu(frames=100, warmup=5)`，以全零输入测量 QNN/HTP 同步推理，排除拍摄、预后处理和显示。CPU 模式不提供该测速。
+- 对支持的静态 YOLO 输出，应用复用输出缓冲并在原生层筛选候选框，再交给 Python 还原坐标和执行 NMS。不支持时自动使用完整输出。
 
 #### 骁龙 888 / SM8350
 

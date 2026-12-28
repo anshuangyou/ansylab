@@ -149,6 +149,50 @@ class DataIntegrityTest(unittest.TestCase):
             self.assertEqual(len(yolo.detect(image, iou=0.9, conf=0.0)), 2)
         self.assertEqual((yolo.conf, yolo.iou), (0.25, 0.45))
 
+    def test_compact_candidates_distinguish_empty_fallback_and_damaged_results(self):
+        yolo = self.app.YOLO.__new__(self.app.YOLO)
+        yolo.conf, yolo.iou, yolo._nc = 0.25, 0.45, 80
+        yolo._in_view, yolo._compact_output = object(), True
+        yolo._preprocess_native = lambda img: (1.0, 0, 0)
+        yolo._postprocess = Mock(return_value=["full"])
+        img = types.SimpleNamespace(shape=(48, 64, 3))
+        self.bridge.yoloCandidates.side_effect = [b"", b"truncated", None]
+        self.assertEqual(yolo.detect(img, conf=0.0), [])
+        self.bridge.yoloCandidates.assert_called_once_with(0.0, 80)
+        self.bridge.yoloRunNative.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "候选"):
+            yolo.detect(img)
+        self.assertEqual(yolo.detect(img), ["full"])
+        self.assertEqual(yolo.detect(img), ["full"])
+        self.assertEqual(self.bridge.yoloCandidates.call_count, 3)
+        self.assertEqual(self.bridge.yoloRunNative.call_count, 2)
+        self.assertEqual(yolo.conf, 0.25)
+
+    def test_compact_and_full_outputs_share_clipping_padding_and_nms(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("requires numpy")
+        self.app.np = np
+        yolo = self.app.YOLO.__new__(self.app.YOLO)
+        yolo.conf, yolo.iou, yolo._nc = 0.25, 0.45, 2
+        yolo._in_view, yolo._compact_output = object(), True
+        yolo._preprocess_native = lambda img: (2.0, 10, 20)
+        img = types.SimpleNamespace(shape=(48, 64, 3))
+        source = np.array([[25, 35, 48, 80, 0.90, 0.05],
+                           [28, 37, 48, 80, 0.80, 0.07],
+                           [60, 88, 20, 72, 0.01, 0.25],
+                           [60, 80, 20, 25, 0.01, 0.12]], dtype=np.float32)
+        expected = yolo._postprocess(source.T.copy().tobytes(), 2.0, 10, 20, 64, 48)
+        self.assertEqual(len(expected), 2)
+        compact = source[:3].copy()
+        compact[:, 4] = [0, 0, 1]
+        compact[:, 5] = [0.9, 0.8, 0.25]
+        self.bridge.yoloCandidates.return_value = compact.tobytes()
+        self.assertEqual(yolo.detect(img), expected)
+        self.assertEqual(len(yolo.detect(img, iou=1.0)), 3)
+        self.bridge.yoloRunNative.assert_not_called()
+
     def test_failed_inference_cannot_masquerade_as_no_detection(self):
         yolo = self.app.YOLO.__new__(self.app.YOLO)
         yolo._in_view = object()

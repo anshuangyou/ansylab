@@ -151,7 +151,7 @@ object WidgetStore {
         synchronized(items) { items.values.filter { it.region == region } }
 
     fun hasDisplay(): Boolean =
-        synchronized(items) { items.values.any { it.type == TYPE_DISPLAY } }
+        synchronized(items) { items.values.any { it.type == TYPE_DISPLAY && it.visible } }
 
     fun find(id: String): Model? = synchronized(items) { items[id] }
 

@@ -1,10 +1,16 @@
 package com.ansylab.vision
 
 import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
@@ -17,12 +23,15 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.read
 import kotlin.concurrent.write
 import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
- * CameraX 取帧器（只有 ImageAnalysis，不再绑定 Preview）。
+ * 普通档走 CameraX ImageAnalysis，显式选择的纹理预览和高速档走单独的 Camera2 会话。
  *
  * 方向：`setTargetRotation(ROTATION_0)` + `setOutputImageRotationEnabled(true)`，
  * 让 CameraX 按竖屏把画面转正；个别机型/预览尺寸不支持时，rotationDegrees 会非 0，
@@ -39,6 +48,12 @@ class CameraController(
     private val lifecycleOwner = CameraLifetime(host)
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var useCase: ImageAnalysis? = null
+    @Volatile private var fast: FastCamera? = null
+    private val stopFastInBackground = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) {
+            if (fast != null) stopOnMain()
+        }
+    }
     private var closing: CountDownLatch? = null
     private var disposed = false
     private val analyzerExecutor = Executors.newSingleThreadExecutor()
@@ -60,6 +75,7 @@ class CameraController(
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
     private var provider: ProcessCameraProvider? = null
+    private var releasingAnalysis: CameraInfo? = null
 
     /** bind 之后拿到的 CameraX Camera，闪光灯要靠它控制。 */
     @Volatile private var boundCamera: androidx.camera.core.Camera? = null
@@ -79,6 +95,10 @@ class CameraController(
     /** 期望的相机帧率；0 表示用系统默认（通常 30）。 */
     @Volatile
     private var requestedFps: Int = 0
+
+    // CameraX KEEP_ONLY_LATEST 会跳过来不及分析的帧。用 Camera2 完成回调独立计数。
+    @Volatile private var captureCounter = AtomicLong()
+    fun capturedFrames(): Long = captureCounter.get()
 
     /** 当前使用的 camera id；null 表示用默认后置主摄。 */
     @Volatile
@@ -104,19 +124,27 @@ class CameraController(
             private set
     }
 
+    enum class Mode { ANALYSIS, PREVIEW, HIGH_SPEED }
+
     fun start(
-        requestWidth: Int, requestHeight: Int, cameraId: String? = null, fps: Int = 0
+        requestWidth: Int, requestHeight: Int, cameraId: String? = null, fps: Int = 0,
+        mode: Mode = Mode.ANALYSIS
     ) {
         onMainThread {
             check(!disposed) { "程序页已销毁" }
             closing?.let { done ->
-                check(tryFinishStop(done)) { "上一帧仍在使用，请先关闭 Frame 再重新打开相机" }
+                check(tryFinishStop(done)) {
+                    if (fast?.closed?.count == 1L) "上一台相机正在释放，请稍后重试"
+                    else "上一帧仍在使用，请先关闭 Frame 再重新打开相机"
+                }
             }
-            startOnMain(requestWidth, requestHeight, cameraId, fps)
+            startOnMain(requestWidth, requestHeight, cameraId, fps, mode)
         }
     }
 
-    private fun startOnMain(requestWidth: Int, requestHeight: Int, cameraId: String?, fps: Int) {
+    private fun startOnMain(
+        requestWidth: Int, requestHeight: Int, cameraId: String?, fps: Int, mode: Mode
+    ) {
         if (running) {
             PyBridge.log("[camera] 已在运行，忽略重复启动")
             return
@@ -127,6 +155,11 @@ class CameraController(
         running = true
         val token = generation.incrementAndGet()
 
+        if (mode != Mode.ANALYSIS) {
+            startPreview(requestWidth, requestHeight, cameraId, fps, mode == Mode.HIGH_SPEED, token)
+            return
+        }
+        releasingAnalysis = null
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             // 期间又发生过 stop/start：这次回调已经过期，不能 bind。
@@ -138,15 +171,31 @@ class CameraController(
                 val cameraProvider = future.get()
                 provider = cameraProvider
 
-                // 用 ResolutionSelector 明确要 4:3 + 请求的分辨率。
+                val selector = buildSelector(cameraProvider, requestedId)
+                val cameraId = selector.filter(cameraProvider.availableCameraInfos).firstOrNull()
+                    ?.let { Camera2CameraInfo.from(it).cameraId }
+                val mode = if (requestedFps > 0 && cameraId != null) {
+                    runCatching {
+                        CameraCatalog.analysisMode(context, cameraId, requestWidth, requestHeight, requestedFps)
+                    }.getOrNull()
+                } else null
+                if (requestedFps > 30 && mode == null) {
+                    throw IllegalArgumentException("镜头 $cameraId 不支持 ${requestWidth}x$requestHeight @ $requestedFps")
+                }
+                // 16:9 请求优先匹配 16:9。高速档不能悄悄换成另一个未校验帧率的尺寸。
                 // 不能用已废弃的 setTargetResolution：部分机型会返回正方形帧，
                 // 既费带宽又不好用。
                 val resolutionSelector = ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setAspectRatioStrategy(
+                        if (requestWidth * 9L == requestHeight * 16L) {
+                            AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                        } else AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                    )
                     .setResolutionStrategy(
                         ResolutionStrategy(
                             Size(requestWidth, requestHeight),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            if (requestedFps > 30) ResolutionStrategy.FALLBACK_RULE_NONE
+                            else ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                         )
                     )
                     .build()
@@ -158,39 +207,39 @@ class CameraController(
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
 
-                // 对焦模式（由脚本 Camera(focus=...) 指定）：bind 前用 Camera2 互操作设置
-                try {
-                    val af = when (desiredFocus) {
-                        "auto" -> android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_AUTO
-                        "infinity", "none" ->
-                            android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_OFF
-                        else ->
-                            android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                    }
-                    val ext = androidx.camera.camera2.interop.Camera2Interop
-                        .Extender(analysisBuilder)
-                    ext.setCaptureRequestOption(
-                        android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE, af
-                    )
-                    // 帧率：0 表示不干预，其余请求固定区间（设备不支持会被忽略）
-                    if (requestedFps > 0) {
-                        ext.setCaptureRequestOption(
-                            android.hardware.camera2.CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                            android.util.Range(requestedFps, requestedFps)
-                        )
-                    }
-                } catch (_: Throwable) {
+                val af = when (desiredFocus) {
+                    "auto" -> CaptureRequest.CONTROL_AF_MODE_AUTO
+                    "infinity", "none" -> CaptureRequest.CONTROL_AF_MODE_OFF
+                    else -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 }
+                val ext = androidx.camera.camera2.interop.Camera2Interop.Extender(analysisBuilder)
+                ext.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, af)
+                if (mode != null) {
+                    ext.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(mode.low, mode.high)
+                    )
+                } else if (requestedFps != 0) {
+                    PyBridge.log("[camera] 没有匹配的 AE 区间，使用系统默认帧率")
+                }
+                // 每次新建分析用例时替换计数器。旧会话的延迟回调只能写入旧计数器。
+                val counter = AtomicLong()
+                captureCounter = counter
+                ext.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
+                    ) {
+                        counter.incrementAndGet()
+                    }
+                })
                 val analysis = analysisBuilder.build()
                 useCase = analysis
                 analysis.setAnalyzer(analyzerExecutor) { image -> onFrame(image, token) }
 
-                val selector = buildSelector(cameraProvider, requestedId)
                 boundCamera =
                     cameraProvider.bindToLifecycle(lifecycleOwner, selector, analysis)
                 PyBridge.log(
                     "[camera] 已启动 ${requestWidth}x$requestHeight id=${CameraCatalog.currentId ?: "未知"}" +
-                        " fps=${if (requestedFps > 0) requestedFps.toString() else "默认"}（native 帧池）"
+                        " AE=${mode?.let { "${it.low}-${it.high}" } ?: "系统默认"}（native 帧池）"
                 )
 
                 // 看门狗：快速开关时 CameraX 偶尔会出现「绑定成功但不出帧」。
@@ -224,9 +273,66 @@ class CameraController(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    /** 脚本可在持有 Frame 时请求 stop，不能在这里等待它自己归还。 */
+    private fun startPreview(
+        w: Int, h: Int, id: String?, fps: Int, highSpeed: Boolean, token: Int,
+        deadline: Long = android.os.SystemClock.uptimeMillis() + 1000L
+    ) {
+        if (!running || token != generation.get()) return
+        try {
+            check(!disposed && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                "只能在前台开启相机"
+            }
+            // CameraX unbind 仅发起关闭。抢在设备归还前 openCamera 会使真机偶发误回退。
+            val previous = releasingAnalysis?.cameraState?.value?.type
+            if (previous != null && previous != CameraState.Type.CLOSED &&
+                android.os.SystemClock.uptimeMillis() < deadline) {
+                main.postDelayed({ startPreview(w, h, id, fps, highSpeed, token, deadline) }, 20)
+                return
+            }
+            releasingAnalysis = null
+            require(!id.isNullOrBlank()) { "需要选择镜头" }
+            val range = requireNotNull(CameraCatalog.previewMode(context, id, w, h, fps, highSpeed)) {
+                "镜头 $id 不支持所选模式 ${w}x$h @ $fps"
+            }
+            val counter = AtomicLong()
+            captureCounter = counter
+            val camera = FastCamera(context, id, w, h, range, highSpeed, counter,
+                deliver = { owner, buffer, width, height, rotation ->
+                    frameGate.read {
+                        if (running && token == generation.get()) {
+                            if (active === this && CameraCatalog.currentId != id) CameraCatalog.currentId = id
+                            NativeCamera.pushFrame(owner, buffer, width * 4, width, height, rotation)
+                        } else owner.close()
+                    }
+                },
+                onError = { error ->
+                    main.post {
+                        if (running && token == generation.get()) {
+                            PyBridge.log("[camera] Camera2 取帧失败: $error")
+                            stopOnMain()
+                        }
+                    }
+                }
+            )
+            camera.start()
+            fast = camera
+            lifecycleOwner.lifecycle.addObserver(stopFastInBackground)
+        } catch (t: Throwable) {
+            PyBridge.log("[camera] Camera2 启动失败: $t")
+            stopOnMain()
+        }
+    }
+
+    /** 仅在后台线程等设备释放，不等脚本自己仍持有的 Frame。 */
     fun stop() {
-        onMainThread { stopOnMain() }
+        val deviceClosed = onMainThread {
+            val latch = fast?.closed
+            stopOnMain()
+            latch
+        }
+        if (deviceClosed != null && !main.looper.isCurrentThread) {
+            deviceClosed.await(1800, TimeUnit.MILLISECONDS)
+        }
     }
 
     /** 只在脚本退出后的后台队列里等待。新脚本必须等本次解绑完成。 */
@@ -237,9 +343,24 @@ class CameraController(
 
     private fun stopOnMain(): CountDownLatch {
         closing?.let { return it }
-        running = false
-        boundCamera = null
-        generation.incrementAndGet()   // 让还没执行的启动回调作废
+        frameGate.write {
+            running = false
+            boundCamera?.let { releasingAnalysis = it.cameraInfo }
+            boundCamera = null
+            generation.incrementAndGet()   // 让还没执行的启动回调作废
+        }
+        fast?.let { camera ->
+            lifecycleOwner.lifecycle.removeObserver(stopFastInBackground)
+            camera.close()
+            // HAL 可能阻塞工作线程。旧回调已按代次隔离，独立缓冲仍由租约保活。
+            // 超时后允许清理脚本，绝不强制回收仍在被 Python 读取的帧。
+            main.postDelayed({
+                if (fast === camera && camera.closed.count != 0L) {
+                    PyBridge.log("[camera] Camera2 释放超时，后台继续释放设备")
+                    fast = null
+                }
+            }, 1700)
+        }
         val done = CountDownLatch(1)
         closing = done
         pollStop(done)
@@ -252,6 +373,7 @@ class CameraController(
 
     private fun tryFinishStop(done: CountDownLatch): Boolean {
         if (closing !== done) return true
+        if (fast?.closed?.count == 1L) return false
         // 等分析线程里正在处理的那一帧走完，再清 native 状态
         if (!frameGate.write { NativeCamera.reset() }) return false
         try {
@@ -265,6 +387,7 @@ class CameraController(
             lifecycleOwner.reset()
         } finally {
             useCase = null
+            fast = null
             provider = null
             if (active === this) active = null
             // native 的硬件显示缓冲已经被 reset 释放，UI 侧的 hwBitmaps 也必须一起清，
@@ -287,6 +410,7 @@ class CameraController(
     }
 
     private fun releaseOwner() {
+        releasingAnalysis = null
         lifecycleOwner.destroy()
         analyzerExecutor.shutdown()
     }
@@ -340,6 +464,7 @@ class CameraController(
      * 不能用 CameraManager.setTorchMode：相机已占用时会报 CAMERA_IN_USE。
      */
     fun setTorch(on: Boolean): String {
+        if (fast != null) return "纹理预览和高速档暂不支持闪光灯，请切换到普通档"
         val cam = boundCamera ?: return "相机还没启动"
         if (cam.cameraInfo.hasFlashUnit() != true) return "当前相机没有闪光灯"
         return try {

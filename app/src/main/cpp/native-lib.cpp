@@ -2,14 +2,19 @@
 #include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
 #include <android/log.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <dlfcn.h>
 #include <unistd.h>
 #include <string>
 #include <cstdlib>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -24,14 +29,14 @@
 
 namespace {
 
-// 三个槽位，每个槽位「借用」一帧 CameraX 的 ImageProxy：
-// Python 读的就是相机自己的 buffer，读完（release）再 close，全程不拷贝。
+// 三个槽位，每个槽位借用一个 ImageProxy 或一个纹理读回缓冲。
+// Python 直接读对应的 buffer，读完（release）再 close。
 // 比「拷进 native 帧池」又省掉一次 3 MB/frame 的 memcpy。
 constexpr int kSlots = 3;
 
 struct BorrowedSlot {
-    jobject proxy = nullptr;   // ImageProxy 的 GlobalRef，release 时 close
-    uint8_t *data = nullptr;   // CameraX direct buffer 的 CPU 指针（已加 position 偏移）
+    jobject proxy = nullptr;   // AutoCloseable 的 GlobalRef，release 时 close
+    uint8_t *data = nullptr;   // direct buffer 的 CPU 指针（已加 position 偏移）
     int width = 0;
     int height = 0;
     int rowStride = 0;
@@ -155,7 +160,7 @@ int pickSlot() {
 jmethodID proxyCloseMethod(JNIEnv *env) {
     // 不同机型或相机可交付不同的实现类，缓存接口方法而非首个实例的方法。
     static const jmethodID method = [env] {
-        jclass cls = env->FindClass("androidx/camera/core/ImageProxy");
+        jclass cls = env->FindClass("java/lang/AutoCloseable");
         if (!cls) return static_cast<jmethodID>(nullptr);
         auto close = env->GetMethodID(cls, "close", "()V");
         env->DeleteLocalRef(cls);
@@ -196,7 +201,7 @@ void closeSlot(JNIEnv *env, int idx) {
 }
 
 /**
- * 借出一帧：只记下 ImageProxy 与指针，不拷贝像素。
+ * 借出一帧：只记下缓冲持有者与指针，不拷贝像素。
  * 调用方负责在 Python 读完时 closeSlot（由 releaseFrame 触发）。
  */
 void pushBorrowed(JNIEnv *env, jobject proxy, uint8_t *data, int rowStride, int w, int h,
@@ -445,6 +450,114 @@ Java_com_ansylab_vision_NativeCamera_inputBuffer(JNIEnv *env, jclass, jint float
     }
     return env->NewDirectByteBuffer(gInputBuf.data(),
                                     static_cast<jlong>(floatCount) * 4);
+}
+
+namespace {
+
+struct Candidate {
+    float cx, cy, width, height, label, score;
+};
+static_assert(sizeof(Candidate) == 6 * sizeof(float));
+
+// 输入按类别分行。逐行连续读取一块相邻锚点，让最大值和类别号留在一级缓存。
+void collectCandidates(const float *data, int classes, int anchors, float threshold,
+                       std::vector<Candidate> &result) {
+    constexpr int kBlock = 512;
+    alignas(16) float best[kBlock], labels[kBlock];
+    for (int base = 0; base < anchors; base += kBlock) {
+        const int n = std::min(kBlock, anchors - base);
+        const float *row = data + 4 * anchors + base;
+        std::memcpy(best, row, n * sizeof(float));
+        std::memset(labels, 0, n * sizeof(float));
+        for (int c = 1; c < classes; ++c) {
+            row += anchors;
+            // 严格大于保留首个同分项。任一分数为 NaN 时保留 NaN，最后按阈值丢弃。
+            int i = 0;
+#if defined(__ARM_NEON)
+            const auto label = vdupq_n_f32(static_cast<float>(c));
+            for (; i + 4 <= n; i += 4) {
+                const auto score = vld1q_f32(row + i);
+                const auto previous = vld1q_f32(best + i);
+                // 同一掩码选择分数和类别，避免按单个锚点分支写回。
+                const auto wins = vornq_u32(vcgtq_f32(score, previous), vceqq_f32(score, score));
+                vst1q_f32(best + i, vbslq_f32(wins, score, previous));
+                vst1q_f32(labels + i, vbslq_f32(wins, label, vld1q_f32(labels + i)));
+            }
+#endif
+            for (; i < n; ++i) {
+                const float score = row[i];
+                const bool wins = score > best[i] || std::isnan(score);
+                best[i] = wins ? score : best[i];
+                labels[i] = wins ? static_cast<float>(c) : labels[i];
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            if (best[i] >= threshold) {
+                const float *box = data + base + i;
+                result.push_back({box[0], box[anchors], box[2 * anchors], box[3 * anchors],
+                                  labels[i], best[i]});
+            }
+        }
+    }
+}
+
+// JNI 的 direct buffer 地址指向缓冲起点，容量也不反映 position 和 limit。
+const float *directFloatData(JNIEnv *env, jobject buffer, jlong bytes) {
+    const jlong capacity = env->GetDirectBufferCapacity(buffer);
+    if (capacity < bytes) return nullptr;
+    const auto *data = static_cast<const uint8_t *>(env->GetDirectBufferAddress(buffer));
+    if (!data) return nullptr;
+    jclass type = env->GetObjectClass(buffer);
+    if (!type) return nullptr;
+    const auto position = env->GetMethodID(type, "position", "()I");
+    if (!position) return nullptr;
+    const auto limit = env->GetMethodID(type, "limit", "()I");
+    if (!limit) return nullptr;
+    const auto order = env->GetMethodID(type, "order", "()Ljava/nio/ByteOrder;");
+    if (!order) return nullptr;
+    const jint start = env->CallIntMethod(buffer, position);
+    if (env->ExceptionCheck() || start < 0) return nullptr;
+    const jint end = env->CallIntMethod(buffer, limit);
+    if (env->ExceptionCheck() || end > capacity || start + bytes > end) return nullptr;
+    if (reinterpret_cast<uintptr_t>(data + start) % alignof(float) != 0) return nullptr;
+
+    jobject actual = env->CallObjectMethod(buffer, order);
+    if (env->ExceptionCheck() || !actual) return nullptr;
+    jclass byteOrder = env->GetObjectClass(actual);
+    if (!byteOrder) return nullptr;
+    const auto nativeOrder = env->GetStaticMethodID(byteOrder, "nativeOrder", "()Ljava/nio/ByteOrder;");
+    if (!nativeOrder) return nullptr;
+    jobject expected = env->CallStaticObjectMethod(byteOrder, nativeOrder);
+    if (env->ExceptionCheck() || !env->IsSameObject(actual, expected)) return nullptr;
+    return reinterpret_cast<const float *>(data + start);
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_ansylab_vision_NativeCamera_selectCandidates(JNIEnv *env, jclass, jobject output,
+                                                      jint classes, jint anchors, jfloat threshold) {
+    if (!output || classes < 1 || classes > 1024 || anchors < 1 || anchors > 100000) return nullptr;
+    const jlong count = static_cast<jlong>(classes + 4) * anchors;
+    if (count > 16LL * 1024 * 1024) return nullptr;
+    const float *data = directFloatData(env, output, count * sizeof(float));
+    if (data) {
+        try {
+            std::vector<Candidate> result;
+            result.reserve(std::min(anchors, 64));
+            collectCandidates(data, classes, anchors, threshold, result);
+            const auto size = static_cast<jsize>(result.size() * sizeof(Candidate));
+            jbyteArray bytes = env->NewByteArray(size);
+            if (bytes && size > 0) {
+                env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte *>(result.data()));
+            }
+            if (!env->ExceptionCheck()) return bytes;
+        } catch (...) {
+            // 临时数组分配失败时回退到原路径，不能让 C++ 异常穿过 JNI。
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return nullptr;
 }
 
 extern "C" JNIEXPORT jint JNICALL
