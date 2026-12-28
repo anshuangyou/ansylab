@@ -235,31 +235,62 @@ class Frame:
         return False
 
 
-class Camera:
-    """手机相机。帧数据直接从 native 帧池读，不再经过 Java 的 byte[]。
+# 同一硬件帧率下，优先保留全尺寸分析帧，再试预览和受限高速会话。
+_CAMERA_PROFILES = (("analysis", "analysisFps"), ("preview", "previewFps"),
+                    ("high_speed", "highSpeedFps"))
+_camera_picks = {}  # 进程内共享，跨脚本保留。值为 (模式, 硬件档位, 探测时 CAP)。
 
-    - `Camera.open()`        用默认后置主摄
-    - `Camera.open("2")`     用指定 camera id（先用 `Camera.list()` 看有哪些）
-    - `Camera.list()`        列出本机所有相机
-    - `camera.torch = True`  开闪光灯（需要相机已打开）
-    - `capture_mode` 默认 analysis。preview / high_speed 对应镜头的
-      previewFps / highSpeedFps，必须指定 ID 和档位。纹理按比例缩至宽度最多 640。
+
+def _camera_candidates(lens, size, target):
+    options = set()
+    for priority, (_, field) in enumerate(_CAMERA_PROFILES):
+        for low, high in (lens.get(field) or {}).get(size, ()):
+            if 0 < low <= high and high >= target:
+                options.add((high, priority))
+    return [(_CAMERA_PROFILES[i][0], high) for high, i in sorted(options)]
+
+
+class Camera:
+    """手机相机。帧数据直接从 native 帧池读取。
+
+    默认自动选档。目标不超过 30 FPS 时直接打开分析会话，0 表示系统默认。
+    更高目标只探测同镜头同尺寸的档位。成功后 capture_mode 和 fps 表示所选
+    会话及硬件档位，target_fps 保留请求值，actual_fps 是探测值，未探测为 None。
+    显式指定 analysis / preview / high_speed 时跳过自动选档。
     """
 
     def __init__(self, width=640, height=480, fps=30, camera_id=None,
-                 focus="continuous", capture_mode="analysis"):
-        if capture_mode not in ("analysis", "preview", "high_speed"):
-            raise ValueError("capture_mode 应为 analysis、preview 或 high_speed")
+                 focus="continuous", capture_mode=None):
         self.capture_mode = capture_mode
         self.width = int(width)
         self.height = int(height)
-        self.fps = int(fps)
+        self.fps = fps
+        self.actual_fps = None
         # 对焦模式：auto / continuous / infinity / none（open() 时应用）
         self.focus = str(focus or "continuous")
         self.camera_id = None if camera_id is None else str(camera_id)
         self._opened = False
         self._last_seq = -1
         self.open_timeout_ms = 8000
+
+    # 分开保存请求和所选硬件档，释放后重新打开仍按原目标选档。
+    @property
+    def fps(self):
+        return self._hardware_fps
+
+    @fps.setter
+    def fps(self, value):
+        self.target_fps = self._hardware_fps = int(value)
+
+    @property
+    def capture_mode(self):
+        return self._mode
+
+    @capture_mode.setter
+    def capture_mode(self, value):
+        if value not in (None, "auto", "analysis", "preview", "high_speed"):
+            raise ValueError("capture_mode 应为 None、auto、analysis、preview 或 high_speed")
+        self._requested_mode = self._mode = value or "auto"
 
     # ---------------------------------------------------------------- 枚举
     @staticmethod
@@ -289,39 +320,150 @@ class Camera:
 
     # ---------------------------------------------------------------- 打开
     def open(self, camera_id=None, timeout_ms=None):
-        """打开相机；camera_id 给空则用当前/默认相机。返回是否拿到首帧。"""
+        """打开相机，返回是否拿到首帧。timeout_ms 是每次尝试的首帧超时。"""
         _check_stop()
+        if self._opened:
+            self.release()
         if camera_id is not None:
             self.camera_id = str(camera_id)
-        if self.capture_mode != "analysis" and not self.camera_id:
+        self.actual_fps = None
+        self._hardware_fps = self.target_fps
+        self._mode = self._requested_mode
+        if self._mode in ("preview", "high_speed") and not self.camera_id:
             raise ValueError("预览或高速模式需要指定 camera_id")
         try:
             _Bridge.setCameraFocus(self.focus)
         except Exception:
             pass
-        if self.capture_mode != "analysis":
-            _Bridge.startPreviewCamera(self.width, self.height, self.fps,
-                                       self.camera_id, self.capture_mode == "high_speed")
-        elif self.camera_id:
-            _Bridge.startCameraById(self.width, self.height, self.fps, self.camera_id)
+        if self._mode == "auto":
+            if self.target_fps > 30:
+                return self._open_auto(timeout_ms)
+            self._mode = "analysis"
+        return self._start(self.camera_id, self._mode, self.fps, timeout_ms)
+
+    def _start(self, lens_id, mode, fps, timeout_ms):
+        if mode != "analysis":
+            _Bridge.startPreviewCamera(self.width, self.height, fps, lens_id, mode == "high_speed")
+        elif lens_id:
+            _Bridge.startCameraById(self.width, self.height, fps, lens_id)
         else:
-            _Bridge.startCamera(self.width, self.height, self.fps)
+            _Bridge.startCamera(self.width, self.height, fps)
         _track(self)
         self._last_seq = -1
-        ok = self._wait_first_frame(timeout_ms)
-        # 只有真的拿到首帧才算打开成功；否则保持未打开，
-        # 下一次 frame() 会自动重试 open()，而不是一直读超时
-        self._opened = bool(ok)
-        if not ok:
-            self.release()
+        try:
+            if not self._wait_first_frame(timeout_ms):
+                return False
+            actual = str(_Bridge.cameraCurrentId())
+            log("[ansylab] rotation=%d° frame=%dx%d rowStride=%d camera=%s"
+                % (_Native.rotationDegrees(), _Native.frameWidth(),
+                   _Native.frameHeight(), _Native.frameRowStride(), actual or "默认"))
+            self._opened = True
+            return True
+        finally:
+            if not self._opened:
+                self.release()
+
+    def _sample_capture(self, mode):
+        """首帧到达后只用 Camera2 完成计数测速，不计推理和绘制。"""
+        initial = self.frame_counts()[0]
+        start = time.monotonic()
+        deadline = start + 0.8
+        while True:
+            _check_stop()
+            _check_owner(self)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if mode == "analysis":
+                # CameraX 只有归还 ImageProxy 才继续投递。丢弃探测帧，不做像素转换。
+                lease = int(_Native.acquireFrame())
+                if lease >= 0:
+                    _Native.releaseFrame(lease)
+            time.sleep(min(remaining, 0.005 if mode == "analysis" else 0.01))
+        delta = self.frame_counts()[0] - initial
+        elapsed = time.monotonic() - start
+        if delta < 0 or not _Bridge.cameraRunning():
+            raise RuntimeError("探测期间相机会话已中断")
+        return delta / elapsed
+
+    def _try_profile(self, lens_id, mode, fps, timeout_ms, measured=None):
+        """命中缓存或恢复已测档时只等首帧。失败和停止都要归还当前会话。"""
+        _check_stop()
+        keep = False
+        try:
+            if not self._start(lens_id, mode, fps, timeout_ms):
+                return False
+            if self.current_id != lens_id:
+                raise RuntimeError("实际镜头与申请镜头不一致")
+            if measured is None:
+                measured = self._sample_capture(mode)
+                log("[camera] #%s %s %d 档，实测 CAP %.1f FPS" % (lens_id, mode, fps, measured))
+            self._mode, self._hardware_fps, self.actual_fps = mode, fps, measured
+            keep = True
+            return True
+        except Exception as error:
+            log("[camera] #%s %s %d 档失败：%s" % (lens_id, mode, fps, error))
             return False
-        # 实际生效的 id（有可能指定的相机被系统隐藏，退回了主摄）
-        actual = str(_Bridge.cameraCurrentId())
-        log("[ansylab] rotation=%d° frame=%dx%d rowStride=%d camera=%s"
-            % (_Native.rotationDegrees(), _Native.frameWidth(),
-               _Native.frameHeight(), _Native.frameRowStride(),
-               actual or "默认"))
-        return ok
+        finally:
+            if not keep:
+                self.release()
+
+    def _open_auto(self, timeout_ms):
+        lenses = self.list()
+        if self.camera_id:
+            lens = next((c for c in lenses if str(c["id"]) == self.camera_id), None)
+        else:
+            lens = next((c for c in lenses if c.get("facing") == "back"), None)
+            if lens is None and lenses:
+                lens = lenses[0]
+        if lens is None:
+            log("[camera] 未找到目标镜头")
+            return False
+        lens_id = str(lens["id"])
+        size = "%dx%d" % (self.width, self.height)
+        target = self.target_fps
+        threshold = target - max(1, target * 0.05)
+        profiles = [lens.get(field) for _, field in _CAMERA_PROFILES]
+        key = (lens_id, json.dumps(profiles, sort_keys=True), size, target)
+        cached = _camera_picks.get(key)
+        if cached is not None:
+            mode, fps, measured = cached
+            if self._try_profile(lens_id, mode, fps, timeout_ms, measured):
+                log("[camera] 复用 %s %d 档，上次 CAP %.1f FPS%s" %
+                    (mode, fps, measured, "，未达目标" if measured < threshold else ""))
+                return True
+            _camera_picks.pop(key, None)
+
+        options = _camera_candidates(lens, size, target)
+        if cached is not None:
+            options.remove(cached[:2])  # 本轮已开过，避免再次等同一档超时。
+        tested = []
+        for i, (mode, fps) in enumerate(options):
+            if not self._try_profile(lens_id, mode, fps, timeout_ms):
+                continue
+            measured = self.actual_fps
+            tested.append((mode, fps, measured))
+            if measured >= threshold:
+                break
+            if i + 1 < len(options):
+                self.release()
+
+        # 最后一个候选若最快，保留当前会话。否则按实测速率降序恢复可用档。
+        for mode, fps, measured in sorted(tested, key=lambda item: -item[2]):
+            if self._opened and (self.capture_mode, self.fps) != (mode, fps):
+                self.release()
+            if not self._opened and not self._try_profile(lens_id, mode, fps, timeout_ms, measured):
+                continue
+            if measured < threshold:
+                log("[camera] 未达目标 %d FPS，采用 %s %d 档，实测 CAP %.1f FPS"
+                    % (target, mode, fps, measured))
+            if len(_camera_picks) >= 64:
+                _camera_picks.pop(next(iter(_camera_picks)))
+            _camera_picks[key] = (mode, fps, measured)
+            return True
+        self._mode, self._hardware_fps, self.actual_fps = "auto", target, None
+        log("[camera] #%s %s 目标 %d FPS 无可用档位" % (lens_id, size, target))
+        return False
 
     def _wait_first_frame(self, timeout_ms=None):
         """相机是异步初始化的（模拟器上要 2 秒左右），这里等到第一帧进池。

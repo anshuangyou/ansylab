@@ -25,6 +25,9 @@ FAST = dict(id="2", facing="back", analysisFps={
     "1920x1080": [[30, 60], [30, 30]],
     "1280x720": [[60, 60]],
 })
+FAST_640 = dict(FAST,
+                highSpeedFps={**FAST["highSpeedFps"], "640x480": [[120, 120], [240, 240]]},
+                previewFps={**FAST["previewFps"], "640x480": [[30, 60]]})
 IR = dict(id="4", facing="external", analysisFps={"320x240": [[1, 2]]},
           highSpeedFps={}, previewFps={})
 
@@ -85,10 +88,14 @@ class YoloModesTest(unittest.TestCase):
         self.demo.time.monotonic.side_effect = lambda: self.frames * 0.25
         self.demo.print = Mock()
 
-    def camera(self, w, h, fps, camera_id, capture_mode="analysis"):
+    def camera(self, w, h, fps, camera_id):
+        # The demo submits a target only. Simulate the mode chosen inside Camera.open.
+        capture_mode = "analysis"
+        if camera_id == "2" and fps > 30:
+            capture_mode = "preview" if fps == 60 else "high_speed"
         self.opened.append((camera_id, w, h, fps))
         self.modes.append(capture_mode)
-        c = Mock(current_id=camera_id)
+        c = Mock(current_id=camera_id, capture_mode=capture_mode, fps=fps, actual_fps=None)
         c.open.return_value = fps not in self.reject
         shape = (h, w, 3) if capture_mode == "analysis" else (640, 360, 3)
         c.read_into.return_value = SimpleNamespace(shape=shape)
@@ -103,52 +110,85 @@ class YoloModesTest(unittest.TestCase):
         control = self.combos[label]
         control.index = control.items.index(item)
 
-    def choose_special_mode(self, item="高速 120 · 1280×720"):
-        self.api.Camera.list.return_value = [FAST, IR]
+    def choose_special_mode(self, item="120"):
+        self.api.Camera.list.return_value = [FAST_640, IR]
         def change(frame):
             self.shown(frame)
             if self.frames == 1:
                 self.select(item)
         self.api.display.return_value.show.side_effect = change
 
-    def test_camera_switch_and_resolution_rebuild_the_available_ranges(self):
+    def test_camera_switch_and_resolution_rebuild_the_available_rates(self):
         lens, size, rate = Control("lens", ["back", "front"]), Control("size", ["640x480"]), Control("rate")
         options = self.demo.CameraOptions([BACK, FRONT], lens, size, rate)
-        self.assertEqual(("0", "640x480", 120, "analysis"), options.read())
+        self.assertEqual(("0", "640x480", 30), options.read())
         self.assertIn("960x540", size.items)
         self.assertEqual(["15", "30", "60", "90", "120", "系统默认"], rate.items)
+        rate.index = rate.items.index("60")
+        self.assertEqual(("0", "640x480", 60), options.read())
         size.index = 1
-        self.assertEqual(("0", "1280x720", 60, "analysis"), options.read())
-        self.assertEqual(["30", "30–60", "系统默认"], rate.items)
+        self.assertEqual(("0", "1280x720", 60), options.read())
+        self.assertEqual(["30", "60", "系统默认"], rate.items)
         lens.index = 1
-        self.assertEqual(("1", "640x480", 30, "analysis"), options.read())
-        self.assertEqual(["15–30", "系统默认"], rate.items)
+        self.assertEqual(("1", "640x480", 30), options.read())
+        self.assertEqual(["30", "系统默认"], rate.items)
         self.assertEqual({0: "系统默认"}, self.demo.camera_rates({}, "640x480"))
 
-    def test_special_modes_are_explicit_and_cross_resolution(self):
+    def test_rates_are_per_size_and_never_switch_size(self):
         lens, size, rate = Control("lens", ["fast", "ir"]), Control("size", ["640x480"]), Control("rate")
         options = self.demo.CameraOptions([FAST, IR], lens, size, rate)
-        self.assertEqual(("2", "640x480", 30, "analysis"), options.read())
-        self.assertEqual(["10", "15", "24", "30", "系统默认", "高速 120 · 1920×1080",
-                          "高速 120 · 1280×720", "预览 60 · 1920×1080", "高速 240 · 1280×720"],
-                         rate.items)
-        self.assertEqual("120", self.demo.camera_rates(FAST, "1920x1080", "high_speed")[120])
-        self.assertIn("可手选 高速 120 · 1920×1080", options.tip)
-        self.assertIn("申请目标", options.tip)
-        rate.index = rate.items.index("高速 240 · 1280×720")
-        self.assertEqual(("2", "1280x720", 240, "high_speed"), options.read())
-        size.index = 1
-        self.assertEqual(("2", "1280x720", 60, "analysis"), options.read())
+        self.assertEqual(("2", "640x480", 30), options.read())
+        self.assertEqual(["10", "15", "24", "30", "系统默认"], rate.items)
+        self.assertIn("1920x1080", size.items)
+        self.assertIn("1280x720", options.tip)
+        size.index = size.items.index("1280x720")
+        self.assertEqual(("2", "1280x720", 30), options.read())
+        self.assertEqual(["30", "60", "120", "240", "系统默认"], rate.items)
+        rate.index = rate.items.index("240")
+        self.assertEqual(("2", "1280x720", 240), options.read())
+        self.assertEqual("1280x720", size.value)
+        size.index = size.items.index("1920x1080")
+        request = options.read()
+        self.assertEqual(("2", "1920x1080", 60), request)
+        self.assertEqual(["60", "120"], rate.items)
+        self.assertIsNone(options.fallback(request))
         lens.index = 1
-        self.assertEqual(("4", "320x240", 2, "analysis"), options.read())
-        self.assertEqual(["1–2", "系统默认"], rate.items)
-        self.assertIn("未提供高帧率", options.tip)
+        self.assertEqual(("4", "320x240", 2), options.read())
+        self.assertEqual(["2", "系统默认"], rate.items)
         self.assertIn("#2", options.tip)
+
+    def test_high_speed_only_adds_target_60_and_displays_chosen_hardware(self):
+        self.api.Camera.list.return_value = [
+            dict(id="2", facing="back", highSpeedFps={"1920x1080": [[120, 120], [240, 240]]})]
+        def create(*args, **kwargs):
+            c = self.camera(*args, **kwargs)
+            c.capture_mode, c.fps, c.actual_fps = "high_speed", 240, 59.8
+            return c
+        self.api.Camera.side_effect = create
+        self.demo.main()
+        self.assertEqual([("2", 1920, 1080, 60)], self.opened)
+        self.assertEqual(["60", "120", "240"], self.combos["相机帧率 (FPS)"].items)
+        self.assertEqual("1920x1080", self.combos["分辨率"].value)
+        self.assertIn("高速取景 1920×1080（240 档）  目标 60 FPS", self.labels[1].set.call_args.args[0])
+        self.assertFalse(self.toggles["闪光灯"].enabled)
+
+    def test_under_target_is_reported_without_replacing_requested_fps(self):
+        self.choose_special_mode("60")
+        def create(*args, **kwargs):
+            c = self.camera(*args, **kwargs)
+            if kwargs["fps"] == 60:
+                c.capture_mode, c.fps, c.actual_fps = "high_speed", 120, 36.4
+            return c
+        self.api.Camera.side_effect = create
+        self.demo.main()
+        self.assertEqual([30, 60], self.released)
+        self.assertIn("36.4 FPS，未达目标 60 FPS", self.labels[1].set.call_args.args[0])
+        self.assertEqual("60", self.combos["相机帧率 (FPS)"].value)
 
     def test_only_slow_lenses_do_not_advertise_invented_rates(self):
         self.api.Camera.list.return_value = [FRONT, IR]
         self.demo.main()
-        self.assertEqual(["15–30", "系统默认"], self.combos["相机帧率 (FPS)"].items)
+        self.assertEqual(["30", "系统默认"], self.combos["相机帧率 (FPS)"].items)
         self.assertIn("未提供高于 30 FPS", self.labels[1].set.call_args.args[0])
 
     def test_analysis_only_lens_suggests_its_faster_resolution(self):
@@ -156,10 +196,10 @@ class YoloModesTest(unittest.TestCase):
         self.api.Camera.list.return_value = [lens]
         self.demo.main()
         self.assertEqual([("3", 640, 480, 30)], self.opened)
-        self.assertIn("切换分辨率到 1280x720 可选 60 FPS", self.labels[1].set.call_args.args[0])
+        self.assertIn("切换到分辨率 1280x720 可选 60 FPS", self.labels[1].set.call_args.args[0])
 
     def test_select_preview_high_speed_and_return_to_ordinary(self):
-        self.api.Camera.list.return_value = [FAST]
+        self.api.Camera.list.return_value = [FAST_640]
         sessions = []
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
@@ -171,22 +211,22 @@ class YoloModesTest(unittest.TestCase):
             torch = self.toggles["闪光灯"]
             self.assertEqual(self.frames in (1, 8), torch.enabled)
             if self.frames == 1:
-                self.select("预览 60 · 1920×1080")
+                self.select("60")
             if self.frames == 2:
-                self.assertIn("预览取景 1920×1080  目标 30–60 FPS", self.labels[1].set.call_args.args[0])
-                self.select("高速 120 · 1280×720")
+                self.assertIn("预览取景 640×480  目标 60 FPS", self.labels[1].set.call_args.args[0])
+                self.select("120")
             if self.frames == 3:
                 torch.value = True  # 模拟切换前已发出的点击迟到。
             if self.frames == 7:
                 detail = self.labels[1].set.call_args.args[0]
-                self.assertIn("高速取景 1280×720  目标 120 FPS", detail)
-                self.assertIn("缩放后实际帧 360×640", detail)
+                self.assertIn("高速取景 640×480  目标 120 FPS", detail)
+                self.assertIn("实际帧 360×640", detail)
                 self.assertIn("实测采集 60.0  推理 5.0  本机绘制 2.0 FPS", self.labels[0].set.call_args.args[0])
                 self.select("24")
         self.api.display.return_value.show.side_effect = change
         self.demo.main()
-        self.assertEqual([("2", 640, 480, 30), ("2", 1920, 1080, 60),
-                          ("2", 1280, 720, 120), ("2", 640, 480, 24)], self.opened)
+        self.assertEqual([("2", 640, 480, 30), ("2", 640, 480, 60),
+                          ("2", 640, 480, 120), ("2", 640, 480, 24)], self.opened)
         self.assertEqual(["analysis", "preview", "high_speed", "analysis"], self.modes)
         self.assertEqual([30, 60, 120, 24], self.released)
         for c in sessions:
@@ -208,30 +248,31 @@ class YoloModesTest(unittest.TestCase):
             self.shown(frame)
             control = self.combos["相机帧率 (FPS)"]
             if self.frames <= 5:
-                control.index = [3, 2, 1, 0, 5][self.frames - 1]
+                control.index = [4, 3, 2, 0, 5][self.frames - 1]
         self.api.display.return_value.show.side_effect = change
         self.demo.main()
-        self.assertEqual([120, 90, 60, 30, 15, 0], [x[-1] for x in self.opened])
-        self.assertEqual([120, 90, 60, 30, 15, 0], self.released)
+        self.assertEqual([30, 120, 90, 60, 15, 0], [x[-1] for x in self.opened])
+        self.assertEqual([30, 120, 90, 60, 15, 0], self.released)
         self.model.close.assert_called_once()
         self.assertEqual(8, self.model.detect.call_count)
 
     def test_open_failure_falls_back_once_and_updates_the_control(self):
-        self.reject.add(120)
+        self.reject.add(30)
         self.demo.main()
-        self.assertEqual([120, 30], [x[-1] for x in self.opened])
-        self.assertEqual("30", self.combos["相机帧率 (FPS)"].value)
+        self.assertEqual([30, 0], [x[-1] for x in self.opened])
+        self.assertEqual("系统默认", self.combos["相机帧率 (FPS)"].value)
         self.assertIn("回退", self.labels[1].set.call_args.args[0])
         self.assertEqual(8, self.frames)
 
     def test_missing_camera_does_not_loop_attempts(self):
-        self.reject.update([120, 30])
+        self.reject.update([30, 0])
         self.demo.main()
-        self.assertEqual([120, 30], [x[-1] for x in self.opened])
+        self.assertEqual([30, 0], [x[-1] for x in self.opened])
         self.assertTrue(self.retry.visible)
         self.model.detect.assert_not_called()
 
     def test_stalled_high_rate_falls_back_without_spinning(self):
+        self.choose_special_mode()
         def open_cam(*args, **kwargs):
             c = self.camera(*args, **kwargs)
             if kwargs["fps"] == 120:
@@ -239,7 +280,7 @@ class YoloModesTest(unittest.TestCase):
             return c
         self.api.Camera.side_effect = open_cam
         self.demo.main()
-        self.assertEqual([120, 30], [x[-1] for x in self.opened])
+        self.assertEqual([30, 120, 30], [x[-1] for x in self.opened])
         self.assertIn("没有新帧，回退到 30", self.labels[1].set.call_args.args[0])
         self.assertEqual(8, self.frames)
 
@@ -247,7 +288,7 @@ class YoloModesTest(unittest.TestCase):
         self.choose_special_mode()
         self.reject.add(120)
         self.demo.main()
-        self.assertEqual([("2", 640, 480, 30), ("2", 1280, 720, 120), ("2", 640, 480, 30)],
+        self.assertEqual([("2", 640, 480, 30), ("2", 640, 480, 120), ("2", 640, 480, 30)],
                          self.opened)
         self.assertEqual(["analysis", "high_speed", "analysis"], self.modes)
         self.assertEqual([30, 120, 30], self.released)
@@ -257,10 +298,10 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual(8, self.frames)
 
     def test_preview_read_error_falls_back_to_analysis(self):
-        self.choose_special_mode("预览 60 · 1920×1080")
+        self.choose_special_mode("60")
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "preview":
+            if c.capture_mode == "preview":
                 c.read_into.side_effect = RuntimeError("stream closed")
             return c
         self.api.Camera.side_effect = create
@@ -274,7 +315,7 @@ class YoloModesTest(unittest.TestCase):
         self.choose_special_mode()
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "high_speed":
+            if c.capture_mode == "high_speed":
                 c.read_into.side_effect = [c.read_into.return_value, None, None]
                 self.reject.add(30)
             return c
@@ -290,7 +331,7 @@ class YoloModesTest(unittest.TestCase):
         self.choose_special_mode()
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "high_speed":
+            if c.capture_mode == "high_speed":
                 c.read_into.side_effect = [c.read_into.return_value, None, None]
             return c
         self.api.Camera.side_effect = create
@@ -316,8 +357,8 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual(8, self.frames)
         self.assertIn("实测采集 12.0", self.labels[0].set.call_args.args[0])
         self.assertIn("目标 120 FPS", self.labels[1].set.call_args.args[0])
-        self.assertIn("采集持续偏低，可手选 高速 120 · 1920×1080 或普通档", self.labels[1].set.call_args.args[0])
-        self.assertEqual("高速 120 · 1280×720", self.combos["相机帧率 (FPS)"].value)
+        self.assertIn("采集持续偏低，可降低目标帧率或分辨率", self.labels[1].set.call_args.args[0])
+        self.assertEqual("120", self.combos["相机帧率 (FPS)"].value)
 
     def test_low_capture_advice_requires_consecutive_windows_and_clears_on_recovery(self):
         cam = Mock()
@@ -327,14 +368,14 @@ class YoloModesTest(unittest.TestCase):
             self.assertTrue(rates.detected(cam, second))
             self.assertEqual(consecutive, rates.slow_windows)
 
-    def test_low_capture_advice_offers_no_unsupported_or_already_active_mode(self):
-        for camera, item in ((FAST, "高速 120 · 1920×1080"),
-                             (dict(FAST, highSpeedFps={}), "预览 60 · 1920×1080")):
-            lens, size, rate = Control("lens", ["back"]), Control("size", ["640x480"]), Control("rate")
-            options = self.demo.CameraOptions([camera], lens, size, rate)
-            options.read()
-            rate.index = rate.items.index(item)
-            self.assertEqual("采集持续偏低，可手选普通档", options.slow_hint(options.read()))
+    def test_high_speed_only_fails_without_opening_another_size(self):
+        self.api.Camera.list.return_value = [dict(id="2", facing="back",
+                                                 highSpeedFps={"1920x1080": [[120, 120]]})]
+        self.reject.add(60)
+        self.demo.main()
+        self.assertEqual([("2", 1920, 1080, 60)], self.opened)
+        self.assertTrue(self.retry.visible)
+        self.assertEqual("1920x1080", self.combos["分辨率"].value)
 
     def test_low_capture_advice_ignores_ordinary_and_near_target_rates(self):
         for target in (0, 15, 30, 36):
@@ -352,14 +393,14 @@ class YoloModesTest(unittest.TestCase):
             return False
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "high_speed":
+            if c.capture_mode == "high_speed":
                 c.open.side_effect = cancelled
             return c
         self.api.Camera.side_effect = create
         self.demo.main()
-        self.assertEqual([("2", 640, 480, 30), ("2", 1280, 720, 120), ("4", 320, 240, 2)],
+        self.assertEqual([("2", 640, 480, 30), ("2", 640, 480, 120), ("4", 320, 240, 2)],
                          self.opened)
-        self.assertEqual(["1–2", "系统默认"], self.combos["相机帧率 (FPS)"].items)
+        self.assertEqual(["2", "系统默认"], self.combos["相机帧率 (FPS)"].items)
         self.assertIn("切换到 #2", self.labels[1].set.call_args.args[0])
         self.assertEqual(8, self.frames)
 
@@ -367,7 +408,7 @@ class YoloModesTest(unittest.TestCase):
         self.choose_special_mode()
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "high_speed":
+            if c.capture_mode == "high_speed":
                 def stalled(*args, **kwargs):
                     if c.read_into.call_count == 2:
                         self.select("15")
@@ -387,7 +428,7 @@ class YoloModesTest(unittest.TestCase):
             return False
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "high_speed":
+            if c.capture_mode == "high_speed":
                 c.open.side_effect = cancel
             return c
         self.api.Camera.side_effect = create
@@ -399,14 +440,14 @@ class YoloModesTest(unittest.TestCase):
         self.model.benchmark_npu.assert_called_once()
 
     def test_manual_retry_after_terminal_failure_reopens_only_last_selection(self):
-        self.reject.update([120, 30])
+        self.reject.update([30, 0])
         def retry(*args):
             self.assertTrue(self.retry.visible)
             self.reject.clear()
             self.retry.clicked = True
         self.api.sleep.side_effect = retry
         self.demo.main()
-        self.assertEqual([120, 30, 30], self.released)
+        self.assertEqual([30, 0, 0], self.released)
         self.assertFalse(self.retry.visible)
         self.assertEqual(8, self.frames)
 
@@ -426,7 +467,7 @@ class YoloModesTest(unittest.TestCase):
         self.choose_special_mode()
         def create(*args, **kwargs):
             c = self.camera(*args, **kwargs)
-            if kwargs["capture_mode"] == "high_speed":
+            if c.capture_mode == "high_speed":
                 c.open.side_effect = KeyboardInterrupt("stop requested")
             return c
         self.api.Camera.side_effect = create
@@ -442,7 +483,7 @@ class YoloModesTest(unittest.TestCase):
             if self.frames == 1:
                 self.combos["运行模式"].index = 1
         def bench(frames, warmup, progress):
-            self.assertEqual([120], self.released)
+            self.assertEqual([30], self.released)
             self.assertFalse(self.api.display.return_value.visible)
             self.assertEqual((100, 5), (frames, warmup))
             self.assertTrue(progress(10, 100))
@@ -455,7 +496,7 @@ class YoloModesTest(unittest.TestCase):
         self.api.display.return_value.show.side_effect = change
         self.demo.main()
         self.model.benchmark_npu.assert_called_once()
-        self.assertEqual([120, 120], self.released)
+        self.assertEqual([30, 30], self.released)
         self.assertEqual(8, self.frames)
 
     def test_cpu_fallback_cannot_be_reported_as_npu(self):

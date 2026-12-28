@@ -32,21 +32,21 @@ class CameraRatesTest {
         assertTrue(CameraRates.supported(listOf(Mode(30, 15), Mode(0, 0)), 0).isEmpty())
     }
 
-    @Test fun previewOnlyAddsFasterOrdinaryModesMissingFromThisYuvSize() {
-        val yuv30 = CameraRates.supported(modes, 33_333_333L)
-        assertEquals(listOf(Mode(60, 60)), CameraRates.preview(modes, 16_683_334L, yuv30))
-        val yuv60 = listOf(Mode(30, 60))
-        assertEquals(listOf(Mode(90, 90)), CameraRates.preview(modes, 11_111_112L, yuv60))
-        assertTrue(CameraRates.preview(modes, 33_333_333L, emptyList()).isEmpty())
+    @Test fun previewRetainsSameRateAsAnalysisForIndependentProbing() {
+        assertEquals(listOf(Mode(60, 60)), CameraRates.preview(modes, 16_683_334L))
+        val overlapping = CameraRates.supported(modes, 11_111_112L).filter { it.high > 30 }
+        assertEquals(listOf(Mode(60, 60), Mode(90, 90)), overlapping)
+        assertEquals(overlapping, CameraRates.preview(modes, 11_111_112L))
+        assertTrue(CameraRates.preview(modes, 33_333_333L).isEmpty())
     }
 
     @Test fun ordinaryPreviewRequiresBothAeRangeAndKnownTextureDuration() {
         val ae30 = listOf(Mode(15, 30), Mode(30, 30))
-        assertTrue(CameraRates.preview(ae30, 8_333_333L, emptyList()).isEmpty())
-        assertTrue(CameraRates.preview(modes, 0L, emptyList()).isEmpty())
-        assertTrue(CameraRates.preview(emptyList(), 8_333_333L, emptyList()).isEmpty())
+        assertTrue(CameraRates.preview(ae30, 8_333_333L).isEmpty())
+        assertTrue(CameraRates.preview(modes, 0L).isEmpty())
+        assertTrue(CameraRates.preview(emptyList(), 8_333_333L).isEmpty())
         val variable = listOf(Mode(15, 60), Mode(30, 60))
-        assertEquals(listOf(Mode(30, 60)), CameraRates.preview(variable, 16_666_667L, emptyList()))
+        assertEquals(listOf(Mode(30, 60)), CameraRates.preview(variable, 16_666_667L))
     }
 
     @Test fun highSpeedUsesOnlyDeclaredUpperBoundsAndPrefersFixed120() {

@@ -241,7 +241,7 @@ class LifecycleTest(unittest.TestCase):
     def test_camera_start_rejection_does_not_wait_for_timeout(self):
         self.native.frameSeq.return_value = 0
         self.bridge.cameraRunning.return_value = False
-        camera = self.app.Camera(fps=120, camera_id="2")
+        camera = self.app.Camera(fps=120, camera_id="2", capture_mode="analysis")
         with patch.object(self.app.time, "sleep", side_effect=AssertionError("should not wait")):
             self.assertFalse(camera.open(timeout_ms=5000))
         self.bridge.startCameraById.assert_called_once_with(640, 480, 120, "2")

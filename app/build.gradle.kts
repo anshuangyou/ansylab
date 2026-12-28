@@ -21,7 +21,7 @@ android {
         minSdk = 30
         targetSdk = 35
         versionCode = 25
-        versionName = "1.8-fps.2"
+        versionName = "1.8-fps.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

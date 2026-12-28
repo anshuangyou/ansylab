@@ -22,7 +22,7 @@ import org.json.JSONObject
  *   level        INFO_SUPPORTED_HARDWARE_LEVEL（0=limited 1=full 2=legacy 3=3）
  *   maxSize      最大输出尺寸（宽x高）
  *   analysisFps  普通 YUV 分析输出，按尺寸列出可申请的 [最低, 最高] 帧率
- *   previewFps   普通 SurfaceTexture 预览可补充的 >30 fps 档
+ *   previewFps   普通 SurfaceTexture 预览支持的 >30 fps 档
  *   highSpeedFps 仅限 Camera2 受限高速会话的 SurfaceTexture 预览档
  */
 object CameraCatalog {
@@ -78,7 +78,7 @@ object CameraCatalog {
                 } else {
                     if (aeRanges.none { it.high > 30 }) return emptyList()
                     val duration = streams.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
-                    CameraRates.preview(aeRanges, duration, analysis(size))
+                    CameraRates.preview(aeRanges, duration)
                 }
             }.getOrDefault(emptyList())
         }

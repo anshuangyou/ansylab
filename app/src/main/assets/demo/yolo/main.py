@@ -62,18 +62,20 @@ MODE_NAMES = {"analysis": "分析", "high_speed": "高速", "preview": "预览"}
 
 
 def camera_sizes(camera):
-    """优先显示常见尺寸，同时保留镜头公布的其他高速分析尺寸。"""
-    profiles = camera.get("analysisFps") or {}
-    if not profiles:
-        return list(STANDARD_SIZES)
-    common = [size for size in STANDARD_SIZES if size in profiles]
-    extra = [size for size, modes in profiles.items() if size not in common
-             and (not common or any(high > 30 for low, high in modes))]
-    return common + sorted(extra, key=lambda size: abs(int(size.split("x")[0]) - 640))
+    """分辨率单独选择，保留仅预览或高速会话支持的尺寸。"""
+    analysis = camera.get("analysisFps") or {}
+    # 只要能用常见尺寸，就省略那些仅支持低帧率的非常用分析尺寸。
+    sizes = set(STANDARD_SIZES).intersection(analysis) or set(analysis)
+    for field in PROFILES.values():
+        for size, ranges in (camera.get(field) or {}).items():
+            if any(0 < low <= high and high > 30 for low, high in ranges):
+                sizes.add(size)
+    common = [size for size in STANDARD_SIZES if size in sizes]
+    extra = sorted(sizes.difference(common), key=lambda s: tuple(map(int, s.split("x"))))
+    return common + extra or list(STANDARD_SIZES)
 
 
 def camera_intervals(camera, size, mode):
-    # 和 Camera2 保持一致，同一上限优先固定档，其次取下限最高的区间。
     ranges = {}
     for low, high in (camera.get(PROFILES[mode]) or {}).get(size, []):
         if 0 < low <= high:
@@ -81,12 +83,15 @@ def camera_intervals(camera, size, mode):
     return ranges
 
 
-def camera_rates(camera, size, mode="analysis"):
-    """键是申请的上限，显示文字区分固定帧率和实际可变的 AE 区间。"""
-    ranges = camera_intervals(camera, size, mode)
-    rates = {high: str(high) if low == high else "%d–%d" % (low, high)
-             for high, low in sorted(ranges.items())}
-    if mode == "analysis":
+def camera_rates(camera, size):
+    """菜单只列当前尺寸的目标值。只有更高硬件档时也可以申请 60。"""
+    targets = set(camera_intervals(camera, size, "analysis"))
+    for mode in ("preview", "high_speed"):
+        targets.update(fps for fps in camera_intervals(camera, size, mode) if fps > 30)
+    if any(fps >= 60 for fps in targets):
+        targets.add(60)
+    rates = {fps: str(fps) for fps in sorted(targets)}
+    if size in (camera.get("analysisFps") or {}) or not targets:
         rates[0] = "系统默认"
     return rates
 
@@ -95,63 +100,29 @@ class CameraRequest(NamedTuple):
     camera_id: str
     size: str
     fps: int
-    capture_mode: str = "analysis"
-
-    def priority(self):
-        # 手选优先列出 1080p 120，其次 720p 120。更高帧率只列在常用档之后。
-        return (self.fps > 120, abs(120 - self.fps),
-                self.size != "1920x1080", self.size != "1280x720", self.size, self.capture_mode)
-
-
-def extra_rates(camera):
-    """特殊会话自带取景尺寸，不受普通分析分辨率限制。"""
-    requests = []
-    for mode in ("high_speed", "preview"):
-        for size in camera.get(PROFILES[mode]) or {}:
-            ordinary = camera_intervals(camera, size, "analysis")
-            for fps in camera_intervals(camera, size, mode):
-                if fps > 30 and not (mode == "preview" and fps in ordinary):
-                    requests.append(CameraRequest(str(camera["id"]), size, fps, mode))
-    return {r: "%s %d · %s" % (MODE_NAMES[r.capture_mode], r.fps, r.size.replace("x", "×"))
-            for r in sorted(requests, key=CameraRequest.priority)}
-
-
-def fastest(camera):
-    return max((high for key in PROFILES.values()
-                for modes in (camera.get(key) or {}).values()
-                for low, high in modes if 0 < low <= high), default=0)
 
 
 class CameraOptions:
     def __init__(self, cameras, lens, size, rate):
         self.cameras, self.lens, self.size, self.rate = cameras, lens, size, rate
         self.lens_index = self.size_key = None
-        self.limits = [fastest(camera) for camera in cameras]
+        self.requests = []
 
     def select_rate(self, target):
         self.rate.set_items(list(self.rates.values()), self.requests.index(target))
 
-    def hint(self, index, size):
-        if self.extra:
-            return "「相机帧率」可手选 %s，档位为申请目标" % next(iter(self.extra.values()))
-        if self.limits[index] > 30:
-            camera = self.cameras[index]
-            if max(camera_rates(camera, size)) <= 30:
-                best = next(s for s in camera_sizes(camera)
-                            if self.limits[index] in camera_rates(camera, s))
-                return "切换分辨率到 %s 可选 %d FPS" % (best, self.limits[index])
+    def hint(self, index):
+        if max(self.by_fps) > 30:
             return ""
-        best = self.limits.index(max(self.limits))
-        if self.limits[best] > 30:
-            return "本镜头未提供高帧率，可切换到 #%s（最高目标 %d FPS）" % (
-                self.cameras[best]["id"], self.limits[best])
+        for i in [index] + [j for j in range(len(self.cameras)) if j != index]:
+            camera = self.cameras[i]
+            for other in camera_sizes(camera):
+                targets = camera_rates(camera, other)
+                if max(targets) > 30:
+                    lens = "" if i == index else " #%s，" % camera["id"]
+                    fps = 60 if 60 in targets else max(targets)
+                    return "切换到%s分辨率 %s 可选 %d FPS" % (lens, other, fps)
         return "本镜头未提供高于 30 FPS 的档位"
-
-    def slow_hint(self, request):
-        preferred = CameraRequest(request.camera_id, "1920x1080", 120, "high_speed")
-        if preferred in self.extra and request != preferred:
-            return "采集持续偏低，可手选 %s 或普通档" % self.extra[preferred]
-        return "采集持续偏低，可手选普通档"
 
     def read(self):
         index = self.lens.index
@@ -160,24 +131,25 @@ class CameraOptions:
             sizes = camera_sizes(camera)
             current = self.size.value
             self.size.set_items(sizes, sizes.index(current) if current in sizes else 0)
-            self.extra = extra_rates(camera)
             self.lens_index = index
         size = self.size.value
         if (index, size) != self.size_key:
+            previous = self.requests[self.rate.index].fps if self.requests else None
             self.size_key = (index, size)
-            ordinary = camera_rates(camera, size)
-            self.normal = {fps: CameraRequest(str(camera["id"]), size, fps) for fps in ordinary}
-            self.rates = {self.normal[fps]: label for fps, label in ordinary.items()}
-            self.rates.update(self.extra)
-            self.requests = list(self.rates)
-            self.tip = self.hint(index, size)
-            # 初始化和切换镜头/尺寸时优先用该组合能申请的最高档。
-            self.select_rate(self.normal[max(ordinary)])
+            self.rates = camera_rates(camera, size)
+            self.by_fps = {fps: CameraRequest(str(camera["id"]), size, fps) for fps in self.rates}
+            self.requests = list(self.by_fps.values())
+            self.tip = self.hint(index)
+            default = max((fps for fps in self.rates if fps <= 30), default=min(self.rates))
+            self.select_rate(self.by_fps.get(previous, self.by_fps[default]))
         return self.requests[self.rate.index]
 
     def fallback(self, request):
-        safe = max(fps for fps in self.normal if fps <= 30) if request.fps > 30 else 0
-        return self.normal[safe]
+        # 不为回退悄悄改变尺寸。仅高速尺寸没有安全的普通档。
+        if request.fps <= 30:
+            return self.by_fps.get(0) if request.fps else None
+        safe = max((fps for fps in self.by_fps if fps <= 30), default=None)
+        return self.by_fps.get(safe)
 
 
 class FrameRates:
@@ -299,8 +271,7 @@ def main():
         nonlocal cam
         w, h = map(int, request.size.split("x"))
         try:
-            cam = ansylab.Camera(w, h, fps=request.fps, camera_id=request.camera_id,
-                                 capture_mode=request.capture_mode)
+            cam = ansylab.Camera(w, h, fps=request.fps, camera_id=request.camera_id)
             cam.open_timeout_ms = 5000
             return cam.open()
         except Exception as error:
@@ -315,9 +286,9 @@ def main():
             active = None
             return
         view.visible = False
-        if can_fallback:
-            safe = options.fallback(request)
-            message = "%s 档%s，回退到 %s" % (options.rates[request], reason, options.rates[safe])
+        safe = options.fallback(request) if can_fallback else None
+        if safe is not None:
+            message = "%s 档%s，回退到 %s" % (options.rates[request.fps], reason, options.rates[safe.fps])
             pending_fallback = (safe, message)
             options.select_rate(safe)
             info.set(message)
@@ -373,17 +344,27 @@ def main():
                 is_fallback = pending_fallback is not None and pending_fallback[0] == request
                 notice = pending_fallback[1] if is_fallback else ""
                 pending_fallback = None
-                cid, size, target, capture_mode = request
-                torch_sw.enabled = capture_mode == "analysis"
-                res_box.label = "分辨率" if capture_mode == "analysis" else "普通分辨率"
+                cid, size, target = request
+                torch_sw.enabled = False
                 camera = cams[options.lens_index]
-                bounds = camera_rates(camera, size, capture_mode)[target]
-                source = "%s取景 %s" % (MODE_NAMES[capture_mode], size.replace("x", "×"))
-                info.set("正在打开 #%s  %s  ·  目标 %s" % (cid, source, bounds))
-                detail.set(notice or (options.tip if capture_mode == "analysis" else ""))
+                target_label = options.rates[target] + (" FPS" if target else "")
+                info.set("正在打开 #%s  %s  ·  目标 %s" % (cid, size.replace("x", "×"), target_label))
+                detail.set(notice or ("正在自动选择相机档位…" if target > 30 else options.tip))
                 if not open_camera(request):
                     camera_failed(request, "打开失败", target > 0 and not is_fallback)
                     continue
+                # 探测期间可以改控件。只呈现仍在使用的请求。
+                if mode.index != 0 or options.read() != request:
+                    close_camera()
+                    active = None
+                    continue
+                capture_mode = cam.capture_mode
+                torch_sw.enabled = capture_mode == "analysis"
+                source = "%s取景 %s" % (MODE_NAMES[capture_mode], size.replace("x", "×"))
+                if cam.fps != target:
+                    source += "（%d 档）" % cam.fps
+                if cam.actual_fps is not None and cam.actual_fps < target - max(1, target * 0.05):
+                    notice = "选档时采集 %.1f FPS，未达目标 %d FPS" % (cam.actual_fps, target)
                 view.visible = True
                 actual_id = cam.current_id or cid
                 if actual_id != cid:
@@ -393,7 +374,7 @@ def main():
                 last_status = None
                 timeouts = 0
                 # 红外等慢镜头可能一秒才有一帧，分段等候以便切换模式。
-                minimum = camera_intervals(camera, size, capture_mode).get(target, 1)
+                minimum = camera_intervals(camera, size, capture_mode).get(cam.fps, 1)
                 timeout_limit = 4 if minimum <= 2 else 2
                 continue
 
@@ -444,17 +425,13 @@ def main():
                 last_status = now
                 info.set("%s  实测采集 %s  推理 %s  本机绘制 %s FPS" % ((backend,) + rates.text()))
                 actual = "%d×%d" % (frame.shape[1], frame.shape[0])
-                if capture_mode == "analysis":
-                    status = "#%s  %s  目标 %s" % (actual_id, actual, bounds)
-                    tip = options.tip
-                else:
-                    scaled = max(frame.shape[:2]) < max(map(int, size.split("x")))
-                    status = "#%s  %s  目标 %s FPS\n%s实际帧 %s" % (
-                        actual_id, source, bounds, "缩放后" if scaled else "", actual)
-                    tip = ""
+                scaled = capture_mode != "analysis" and max(frame.shape[:2]) < max(map(int, size.split("x")))
+                status = "#%s  %s  目标 %s\n%s实际帧 %s" % (
+                    actual_id, source, target_label, "缩放后" if scaled else "", actual)
                 status += "  ·  本帧 %d 个  累计 %d 个" % (len(dets), total)
+                tip = options.tip
                 if rates.slow_windows >= 2:
-                    tip = options.slow_hint(request)
+                    tip = "采集持续偏低，可降低目标帧率或分辨率"
                 if notice or tip:
                     status += "\n" + (notice or tip)
                 detail.set(status)
@@ -462,7 +439,7 @@ def main():
             if now - last_report >= 5.0:
                 print("[demo] capture=%s infer=%s display=%s" % rates.text(),
                       "frames=%d total=%d cam=%s mode=%s source=%s target=%s frame=%dx%d" % (
-                          frames, total, actual_id, capture_mode, size, bounds, frame.shape[1], frame.shape[0]))
+                          frames, total, actual_id, capture_mode, size, target, frame.shape[1], frame.shape[0]))
                 last_report = now
 
             draw(frame, dets, model.names, rates.text(), show_names.value, backend)

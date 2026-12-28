@@ -12,12 +12,10 @@ internal object CameraRates {
     fun supported(ranges: List<Mode>, minDurationNs: Long): List<Mode> =
         preferred(ranges).filter { minDurationNs <= 0 || minDurationNs <= 1_010_000_000L / it.high }
 
-    /** 普通 SurfaceTexture 预览只补充同尺寸 YUV 缺失且有帧时长依据的高帧率档。 */
-    fun preview(aeRanges: List<Mode>, minDurationNs: Long, analysis: List<Mode>): List<Mode> {
+    /** 预览的实测速率可与同档 YUV 分析不同，保留两者供自动选档。 */
+    fun preview(aeRanges: List<Mode>, minDurationNs: Long): List<Mode> {
         if (minDurationNs <= 0) return emptyList()
-        return supported(aeRanges, minDurationNs).filter { mode ->
-            mode.high > 30 && analysis.none { it.high == mode.high }
-        }
+        return supported(aeRanges, minDurationNs).filter { it.high > 30 }
     }
 
     /** 仅接受该尺寸的高速会话区间。普通流的最小帧时长不适用于高速会话。 */
