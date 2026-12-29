@@ -774,7 +774,7 @@ finally:
 
 #### 4.1.2 Speaker 扬声器
 
-[`ansylab.Speaker`](docs/speaker.md) 是脚本级单通道播放器。默认异步播放提示音或本地音频文件，新声音会替换上一段，脚本结束时自动停止并释放。相对路径从入口脚本所在目录解析。
+`ansylab.Speaker` 是脚本级单通道播放器。默认异步播放提示音或本地音频文件，新声音会替换上一段，脚本结束时自动停止并释放。相对路径从入口脚本所在目录解析。
 
 ```python
 import ansylab
@@ -816,7 +816,7 @@ with ansylab.Speaker(volume=0.3) as speaker:
 
 #### 4.1.3 Microphone 麦克风
 
-[`ansylab.Microphone`](docs/microphone.md) 采集 16 位有符号 PCM（int16，小端），支持 8000–48000 Hz、单声道 / 双声道和多种音频源。创建对象时才会在界面弹出系统录音权限对话框；拒绝或未授权时抛出 `PermissionError`。创建后自动开始采集，脚本结束或切换程序时自动释放。
+`ansylab.Microphone` 采集 16 位有符号 PCM（int16，小端），支持 8000–48000 Hz、单声道 / 双声道和多种音频源。创建对象时才会在界面弹出系统录音权限对话框；拒绝或未授权时抛出 `PermissionError`。创建后自动开始采集，脚本结束或切换程序时自动释放。
 
 ```python
 import ansylab
