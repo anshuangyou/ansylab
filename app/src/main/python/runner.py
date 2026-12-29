@@ -227,7 +227,7 @@ def run_file(path, generation=None):
         ansylab._script_dir = os.path.dirname(os.path.abspath(path))
         ansylab._autostart_web()      # 设置里开了「网页控制」就自动起服务
         ansylab.log("[py] 开始执行 " + str(path))
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             source = f.read()
 
         code = compile(source, path, "exec")

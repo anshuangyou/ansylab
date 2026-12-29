@@ -58,6 +58,11 @@ class ProjectImportTest(unittest.TestCase):
         self.assertFalse(any(str(k).startswith(str(self.project))
                              for k in sys.path_importer_cache))
 
+    def test_utf8_bom_in_entry_and_imported_module(self):
+        self.write("trial_helper.py", "\ufefflabel = '温度'\n")
+        self.execute("\ufeffimport trial_helper, ansylab\nansylab.results.append(trial_helper.label)\n")
+        self.assertEqual(self.app.results, ["温度"])
+
     def test_nested_packages_and_same_names_in_two_projects(self):
         source = ("import ansylab, sys\nfrom trial_helper import label\n"
                   "from trial_pkg import answer\n"

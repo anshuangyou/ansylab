@@ -20,8 +20,8 @@ android {
         applicationId = "com.ansylab.vision"
         minSdk = 30
         targetSdk = 35
-        versionCode = 28
-        versionName = "1.11"
+        versionCode = 29
+        versionName = "1.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

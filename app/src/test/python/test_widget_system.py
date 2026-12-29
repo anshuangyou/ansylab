@@ -490,6 +490,23 @@ class WidgetSystemTest(unittest.TestCase):
         self.app._bind_session(1)
         self.addCleanup(lambda: setattr(self.bridge, "stopped", True))
 
+    def test_media_widgets_restore_visibility_without_replacing_content(self):
+        image = self.app.ImageWidget()
+        video = self.app.VideoWidget()
+        self.assertIs(image.show(b"png"), image)
+        for widget in (image, video):
+            widget.hide()
+            self.assertFalse(widget.isVisible())
+            widget.show(None)
+            self.assertFalse(widget.isVisible())
+            widget.show()
+            self.assertTrue(widget.isVisible())
+        self.assertEqual(b"png", image.pixmap().to_png())
+        with patch.object(self.app, "_present_frame") as present:
+            video.show(b"frame")
+            video.show()
+            present.assert_called_once_with(b"frame")
+
     def test_meters_clamp_preserve_samples_and_sync_with_web(self):
         box = self.app.VBoxLayout()
         for cls in (self.app.Gauge, self.app.Sparkline):
@@ -624,6 +641,50 @@ class WidgetSystemTest(unittest.TestCase):
         r1.setChecked(True)
         self.assertTrue(r1.isChecked())
         self.assertFalse(r2.isChecked())
+
+    def test_radio_groups_follow_prebuilt_and_detached_layouts(self):
+        a = self.app
+        left, right = a.GroupBox("Left"), a.GroupBox("Right")
+        a.root.addWidget(left)
+        a.root.addWidget(right)
+        rows = a.VBoxLayout()
+        inner = a.HBoxLayout(rows)
+        inner.addStretch()
+        first = a.RadioButton("One", inner, checked=True)
+        other_rows = a.VBoxLayout()
+        second = a.RadioButton("Two", other_rows, checked=True)
+        left.setLayout(rows)
+        right.setLayout(other_rows)
+        second.setChecked(True)
+        self.assertTrue(first.isChecked() and second.isChecked())
+        self.assertEqual(self.bridge.nodes[first.id]["group"], left.id)
+        # The incoming checked option should win when both move into one group.
+        other_rows.addLayout(inner)
+        self.assertTrue(first.isChecked())
+        self.assertFalse(second.isChecked())
+        inner.removeWidget(first)
+        second.setChecked(True)
+        self.assertTrue(first.isChecked() and second.isChecked())
+        rows.addWidget(first)
+        self.assertEqual(self.bridge.nodes[first.id]["group"], left.id)
+
+    def test_radio_defaults_and_explicit_groups_are_exclusive(self):
+        a = self.app
+        row = a.HBoxLayout()
+        first = a.RadioButton("One", row, checked=True)
+        second = a.RadioButton("Two", row, checked=True)
+        self.assertFalse(first.isChecked())
+        self.assertTrue(second.isChecked())
+        first.setGroup("manual")
+        first.setChecked(True)
+        box = a.GroupBox("Page")
+        box.setLayout(row)
+        self.assertTrue(first.isChecked() and second.isChecked())
+        self.assertEqual(self.bridge.nodes[first.id]["group"], "manual")
+        first.setGroup("")
+        self.assertTrue(first.isChecked())
+        self.assertFalse(second.isChecked())
+        self.assertEqual(self.bridge.nodes[first.id]["group"], box.id)
 
     # ---------------------------------------------------------- 信号
     def test_signals_connect_and_dispatch(self):

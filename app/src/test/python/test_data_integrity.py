@@ -85,6 +85,81 @@ class DataIntegrityTest(unittest.TestCase):
         self.assertEqual(self.port.close_and_drain(), b"")
         self.bridge.serialCloseAndDrain.assert_not_called()
 
+    def test_serial_subclass_takes_over_the_same_connection(self):
+        class OtherPort(self.app.Serial):
+            pass
+
+        self.port.open()
+        other = OtherPort()
+        other.open()
+        for stale in (self.port, self.app.Serial()):
+            self.assertTrue(stale.set_dtr(False))
+            with self.assertRaises(RuntimeError):
+                stale.write(b"stale")
+            stale.close()
+        self.bridge.serialSetDtr.assert_not_called()
+        self.bridge.serialWrite.assert_not_called()
+        self.bridge.serialClose.assert_not_called()
+        other.close()
+        self.bridge.serialClose.assert_called_once()
+
+    def test_only_current_port_can_read_or_toggle_control_lines(self):
+        self.bridge.serialIsOpen.return_value = True
+        self.bridge.serialSetDtr.return_value = self.bridge.serialSetRts.return_value = ""
+        self.bridge.serialCtrlLines.return_value = "1,0"
+        self.port.open()
+        active = self.app.Serial(index=1)
+        active.open()
+
+        def inactive(port):
+            self.assertFalse(port.is_open)
+            self.assertTrue(port.set_dtr(True))
+            self.assertTrue(port.set_rts(False))
+            self.assertEqual(port.ctrl_lines, ())
+
+        inactive(self.port)
+        inactive(self.app.Serial())
+        self.bridge.serialSetDtr.assert_not_called()
+        self.bridge.serialSetRts.assert_not_called()
+        self.bridge.serialCtrlLines.assert_not_called()
+        self.assertTrue(active.is_open)
+        self.assertEqual(active.set_dtr(True), "")
+        self.assertEqual(active.set_rts(False), "")
+        self.assertEqual(active.ctrl_lines, (True, False))
+        self.bridge.sessionGen.return_value = 2
+        inactive(active)
+        self.bridge.serialSetDtr.assert_called_once_with(True)
+        self.bridge.serialSetRts.assert_called_once_with(False)
+        self.bridge.serialCtrlLines.assert_called_once_with()
+
+    def test_bgr_reuses_compatible_buffer_and_never_returns_stale_pixels(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("requires numpy and opencv")
+        self.app.cv2, self.app.np = cv2, np
+        rgba = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+        self.app._view = Mock(return_value=rgba)
+        camera = self.app.Camera()
+        camera._opened = True
+        self.native.takeFrame.return_value = (42, 100, 3, 2, 90, 12, 1)
+        expected = np.rot90(rgba, -1)[:, :, 2::-1]
+        dst = np.zeros((3, 4, 3), dtype=np.uint8)[:, :2]
+        self.assertIs(camera.read_into(dst), dst)
+        np.testing.assert_array_equal(dst, expected)
+        readonly = np.zeros_like(expected)
+        readonly.flags.writeable = False
+        for bad in (np.zeros((2, 3, 3), np.uint8), np.zeros((3, 2), np.uint8),
+                    np.zeros((3, 2, 3), np.float32), readonly, np.zeros_like(expected)[:, ::-1]):
+            with camera.frame() as frame:
+                output = frame.bgr(bad)
+                self.assertIsNot(output, bad)
+                np.testing.assert_array_equal(output, expected)
+            np.testing.assert_array_equal(camera.read_into(bad), expected)
+            self.assertFalse(bad.any())
+        self.assertEqual(self.native.releaseFrame.call_count, 11)
+
     def test_flush_only_discards_data_present_at_entry(self):
         self.port.open()
         self.queue.extend(b"x" * 5000)

@@ -1,5 +1,11 @@
 # AnsyLab
 
+**[下载最新版 APK](https://github.com/anshuangyou/ansylab/releases/latest)** · Android 11 及以上 · arm64-v8a
+
+[导入与示例](#12-功能介绍) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建)
+
+安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测。
+
 ## 1. 项目介绍
 ### 1.1 项目简介
 
@@ -41,7 +47,7 @@ AnsyLab 把 Android 侧的相机、界面、传感器等能力封装成 Python A
 
 ```
 myapp/
-├─ main.py        # 入口脚本（必需）
+├─ main.py        # 推荐的入口脚本名
 ├─ icon.png       # 主页图标（可选）
 ├─ helper.py      # 自定义 Python 模块（可选）
 └─ yolov8n.onnx   # 模型等资源文件（可选）
@@ -49,8 +55,10 @@ myapp/
 
 | 规则 | 说明 |
 |---|---|
-| 程序名 | 取目录名或压缩包名；zip 内只有一层同名根目录时会自动剥掉 |
-| 入口 | 优先 `main.py`，没有时取按名称排序的第一个 `.py` |
+| 程序名 | 默认取目录名或压缩包名。ZIP 中所有文件共用一个顶层目录时会自动去掉这一层 |
+| 入口 | 项目根目录至少放一个 UTF-8 编码的 `.py` 文件，可带 BOM。优先运行 `main.py`，否则按文件名忽略大小写排序，取第一个脚本 |
+| 文件夹导入 | 保留子目录中的 Python 包、ONNX 模型与 `.onnx.data`、常用配置、图片及音频。跳过 `.git`、`.venv`、`__pycache__`、`__MACOSX`。[完整扩展名列表](app/src/main/java/com/ansylab/vision/ProjectFolder.kt)以外的资源请用 ZIP 导入 |
+| 覆盖更新 | 已有的 `settings.json` 和 `commands.json` 优先保留。需要一套独立配置时选择另存副本 |
 | 导入校验 | 仅编译入口脚本检查语法，不执行脚本里的设备操作；同名程序可选择覆盖更新或另存副本 |
 | 程序管理 | 首页通过「导入项目压缩包 / 导入文件夹」添加程序，长按进入选择模式可卸载，也可拖拽调整顺序 |
 
@@ -66,12 +74,18 @@ page = VBoxLayout(spacing=10)
 page.addWidget(Label("电机转速"))
 
 row = HBoxLayout()
-row.addWidget(Slider(Horizontal, minimum=0, maximum=100, value=30), 1)
-row.addWidget(Label("30 %"))
+speed = Slider(Horizontal, minimum=0, maximum=100, value=30)
+value = Label("30 %")
+speed.valueChanged.connect(lambda v: value.setText(f"{v:.0f} %"))
+row.addWidget(speed, 1)
+row.addWidget(value)
 page.addLayout(row)
 
-page.addWidget(PushButton("启动"))
+reset = PushButton("复位")
+reset.clicked.connect(lambda: speed.setValue(30))
+page.addWidget(reset)
 ansylab.root.addLayout(page)
+ansylab.exec_()
 ```
 
 提供的界面能力：
@@ -90,7 +104,7 @@ ansylab.root.addLayout(page)
 
 | 硬件 | Python 入口 | 主要能力 |
 |---|---|---|
-| 相机 | `ansylab.Camera` | 枚举镜头与分辨率 / 帧率档位，分析、预览、高速三种采集模式，零拷贝读取 RGBA / BGR 帧，闪光灯与对焦控制 |
+| 相机 | `ansylab.Camera` | 枚举镜头与分辨率 / 帧率档位，分析、预览、高速三种采集模式，RGBA 零拷贝视图、BGR 缓冲复用，闪光灯与对焦控制 |
 | 姿态传感器 | `ansylab.imu()` | 加速度、陀螺仪、重力、线性加速度、旋转矢量、四元数与欧拉角，采样率可调 |
 | 磁力计 | `ansylab.Magnetometer` | 三轴磁场、磁场总强度、倾斜补偿磁航向与磁倾角，支持硬铁 / 软铁校准 |
 | USB 串口 | `ansylab.Serial` | 枚举 CH340 / CP210x / FTDI / PL2303 等 USB 转串口设备，文本 / HEX 收发、按行读取、DTR / RTS 控制 |
@@ -106,7 +120,7 @@ ansylab.root.addLayout(page)
 - **推理后端**：基于 ONNX Runtime 的 QNN EP，默认优先使用 Hexagon NPU（HTP），初始化失败自动回退 CPU；`model.info` 中 `ep=QNN/HTP` 表示 NPU 已生效
 - **检测接口**：`model.detect(frame)` 对 BGR 图像完成预处理、推理与 NMS，返回 `[x1, y1, x2, y2, cls, score]` 列表，类别名与数量从模型自动读取
 - **性能与自检**：`model.benchmark_npu()` 测量 NPU 帧率与延迟；`ansylab.probe_model(path)` 在部署前检查模型能否被 QNN 完整接管，`ansylab.npu_diag(path)` 逐档排查配置
-- **设备与模型**：APK 随包附带 V68–V81 六档 HTP 运行库，覆盖骁龙 888 至 8 Elite Gen 5；支持 YOLOv8 / v11 / v5u 导出的单输出结构；`tools/model_convert/` 提供 `.pt → .onnx` 转换、静态校验与骁龙 888 的 A16W8 量化
+- **设备与模型**：APK 附带多档 HTP 运行库。支持 YOLOv8 / v11 / v5u 导出的单输出检测模型。[转换工具](tools/model_convert/)负责导出和静态校验，骁龙 888 的 A16W8 量化使用 [quantize_v68.py](tools/quantize_v68.py)。
 
 
 ## 2. Python环境
@@ -196,7 +210,7 @@ ansylab.exec_()          # 等价于 ansylab.exec()，切页时返回
 | `ansylab.process_events()` | 手动派发所有已连接的信号 |
 | `ansylab.exec_()` / `ansylab.exec()` | 事件循环：阻塞并派发信号，直到脚本被停止 |
 | `ansylab.clear_widgets()` | 清空页面上的全部控件和布局（进入程序页时会自动清一次） |
-| `ansylab.web(port=8080, token="", fps=15.0, quality=70)` | 启动网页控制台，返回带 `.url`、`.ip`、`.stop()`、`.publish(frame)` 的对象 |
+| `ansylab.web(port=8080, token="", fps=15.0, quality=70)` | 启动网页控制台，返回带 `.url`、`.ip`、`.stop()`、`.publish(frame)` 的对象。`token` 仅为兼容旧脚本保留，访问密码在应用设置中管理 |
 | `ansylab.probe_model(path)` | 检测 ONNX 模型能否被 QNN 完整接管，返回结果字典 |
 | `ansylab.npu_diag(path)` | 逐档测试 QNN 配置并返回报告文本 |
 | `ansylab.npu_quick()` | 快速检查本机 NPU 环境，不创建推理会话 |
@@ -279,9 +293,9 @@ finally:
 | 输入格式 | BGR ndarray（`cv2` 默认格式），尺寸不需要等于 `imgsz`，内部会做 letterbox |
 | 输出格式 | 每项为 `[x1, y1, x2, y2, cls, score]`，`cls` 为整数类别下标，`score` 为 0–1 浮点 |
 | 类别数 | 由模型输出维度自动推导（`output[1] - 4`），不假定 80 类 |
-| 后端回退 | QNN 初始化失败自动回退 CPU，脚本不中断；实际后端看 `model.info` |
+| 后端回退 | QNN 初始化失败时尝试 CPU。文件缺失、模型损坏或 CPU 也无法加载时，初始化会报错。加载成功后用 `model.info` 查看后端 |
 | 骁龙 888 | 设备识别为 `SM8350` 且内置的原始 `yolov8n.onnx` 校验一致时，NPU 自动改用随包的 `A16W8` 量化图；自定义模型需自行量化（见 3.2） |
-| 模型要求 | NPU 要求整图可被 QNN 接管、无动态维度、BatchNorm 已折叠、opset 17；不满足时只能走 CPU 或启动失败 |
+| 模型要求 | 建议使用静态输入、batch 1、折叠 BatchNorm 和默认 opset 17。整图能否由 QNN 接管，以目标手机上的 `probe_model()` 为准 |
 | 检测头输出 | 官方 YOLOv8/v11/v5u 导出的 `[1, 4+nc, N]` 单输出结构可用；静态形状时会自动走紧凑候选快速路径 |
 
 **模型自检**
@@ -384,28 +398,19 @@ python tools/model_convert/convert.py best.pt --no-verify
 
 **部署与真机自检**
 
-模型放进程序目录（与 `main.py` 同级），或通过 adb 推送：
-
-```bash
-# 程序目录结构
-apps/mydemo/
-  main.py
-  icon.png
-  best.onnx
-
-# 或者用 adb 推送
-adb push best.onnx /data/local/tmp/
-adb shell run-as com.ansylab.vision cp /data/local/tmp/best.onnx files/ansylab/apps/mydemo/
-```
+把自己训练并导出的 `best.onnx` 和下面的 `main.py` 放到同一目录。若模型还有外部权重文件，也按原相对路径放入项目。在手机主页点「+」，导入整个目录或 ZIP，再打开该程序。正式版可以直接这样测试，无需 ADB。
 
 ```python
 import os
 import ansylab
 
-info = ansylab.probe_model(
-    os.path.join(ansylab.data_root(), "apps", "mydemo", "best.onnx"))
-print(info)        # result=ok 表示 NPU 严格会话试跑通过
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "best.onnx")
+if not os.path.isfile(path):
+    raise FileNotFoundError(f"请将模型和 main.py 一起导入，缺少 {path}")
+print(ansylab.probe_model(path))  # result=ok 表示严格 NPU 试跑通过
 ```
+
+运行实时检测时，在 3.1 的示例中把 `"yolov8n.onnx"` 换成实际文件名。文件名大小写要一致，模型输入尺寸和类别名要与训练结果匹配。
 
 **常见问题**
 
@@ -415,14 +420,15 @@ print(info)        # result=ok 表示 NPU 严格会话试跑通过
 | `BatchNorm 74` | 导出时未折叠 BN | 使用 Ultralytics 官方导出链路重新导出 |
 | `存在动态维度` | 导出带了 `dynamic=True` | 脚本已固定 `dynamic=False`，不要手动改导出参数 |
 | `执行失败` | 模型结构异常 | 尝试 `--no-simplify` 后重试 |
-| 首次导出很慢 | 加载 torch | 正常，后续导出只需几百毫秒 |
+| `ORT_NO_SUCHFILE` | 手机项目里缺少指定模型或外部权重 | 核对文件名、大小写及相对路径，重新导入完整项目 |
+| 首次导出很慢 | 加载 torch、导出和校验模型 | 耗时取决于模型和电脑性能，请等待校验结束 |
 | 手机帧率偏低 | `imgsz` 或模型过大 | 换 `yolov8n/s` 或降低 `imgsz` |
 
 #### 3.2.2 骁龙 888 模型量化（A16W8）
 
 SM8350（骁龙 888，Hexagon V68）的 HTP 会拒绝随包浮点 YOLOv8n 的第一层卷积。应用识别到 `SM8350` 或 `lahaina` 后，会核对模型文件的长度和 SHA-256：只有与原始内置模型完全一致时，QNN 才改用随包的 `accelerators/yolov8n_sm8350.onnx`（原始文件不变）。自定义模型按原路径加载，如果需要上 NPU，要用 `tools/quantize_v68.py` 重新量化。
 
-量化保留检测头和全部 233 个原始算子，使用 16 位无符号激活和逐通道 8 位有符号卷积权重，输入输出仍为 FLOAT32，形状分别为 `[1, 3, 640, 640]` 和 `[1, 84, 8400]`。实机建会话时禁用 CPU 算子回退，并先执行一次试推理。
+内置 YOLOv8n 的量化版本保留检测头和全部 233 个原始算子，使用 16 位无符号激活和逐通道 8 位有符号卷积权重。输入输出仍为 FLOAT32，形状分别为 `[1, 3, 640, 640]` 和 `[1, 84, 8400]`。自训模型的形状取决于导出尺寸和类别数。量化后请让脚本加载输出文件，例如下面的 `best_a16w8.onnx`，并用自己的样本对比精度。
 
 ```bash
 python tools/quantize_v68.py --model best.onnx --calib calibration_images --out best_a16w8.onnx
@@ -447,7 +453,7 @@ python tools/quantize_v68.py --model best.onnx --calib calibration_images --out 
 | `tools/validate_quant.py` | fp32 / int8 精度对比 |
 | `tools/diag_quant.py` | 量化异常定位（输出分布、可疑节点） |
 | `tools/ndjson_to_yolo.py` | Ultralytics Platform NDJSON → YOLO 数据集（下载图片、写标签、生成 `data.yaml`） |
-| `tools/npu_diag.py` | 命令行版 NPU 配置排障，逐档输出建会话结果 |
+| `tools/npu_diag.py` | 在 AnsyLab 中运行的 NPU 诊断脚本，逐档输出建会话结果 |
 | `tools/demo_npu/` | 界面版 NPU 诊断程序（不预装，压成 zip 后在主页「+」导入） |
 
 ## 4. 硬件API
@@ -486,7 +492,7 @@ AnsyLab 把手机外设封装成少量 Python 对象，统一通过 `ansylab` �
 | 打开 | `cam.open()`，拿到首帧才返回 `True`（默认最多等 8 秒） |
 | 读帧 | `cam.read()` / `cam.read_into(buf)` / `cam.frame()` |
 | 选档状态 | `cam.capture_mode`、`cam.fps`、`cam.actual_fps`、`cam.target_fps` |
-| 闪光灯 | `cam.torch`（只读，是否支持）、`cam.set_torch(True/False)`、`cam.torch = True` |
+| 闪光灯 | 读取 `cam.torch` 判断是否支持，写入 `cam.torch = True` 请求开启。用 `cam.set_torch(True/False)` 可获取错误信息 |
 | 运行状态 | `cam.current_id`、`cam.frame_counts()` |
 | 释放 | `cam.release()`；脚本结束时也会自动释放 |
 
@@ -535,7 +541,7 @@ finally:
 
 ##### 调用方式 2：`read_into(buf)` 复用缓冲区
 
-循环里每帧都 `read()` 会持续分配内存；尺寸不变时用 `read_into()` 写入同一个 ndarray，实现零分配：
+循环里每次调用 `read()` 都会创建 BGR 数组。用 `read_into()` 可以复用兼容的输出缓冲区，减少分配。
 
 ```python
 import ansylab
@@ -549,15 +555,16 @@ if not cam.open():
 buf = None
 try:
     while ansylab.running():
-        buf = cam.read_into(buf)             # 第一帧创建，之后复用同一块内存
-        if buf is None:
+        frame = cam.read_into(buf)
+        if frame is None:
             continue
+        buf = frame                         # 尺寸变化时保留新缓冲，超时则继续复用旧缓冲
         view.show(buf)
 finally:
     cam.release()
 ```
 
-`read_into(dst=None, timeout_ms=2000)`：`dst` 为空或形状与当前帧不一致时会新建 BGR 数组，否则直接覆盖其内容并返回它。
+`read_into(dst=None, timeout_ms=2000)` 和 `frame.bgr(dst)` 都要使用返回值。可复用的 `dst` 需要可写，类型为 `uint8`，形状为转正后的 `(高, 宽, 3)`，像素和通道连续。尺寸不符、只读或跳列切片时会返回新数组。
 
 ##### 调用方式 3：`frame()` 读取受管帧（RGBA 零拷贝 / 多格式）
 
@@ -581,7 +588,7 @@ finally:
     cam.release()
 ```
 
-连续处理每帧时也可以不用 `with`，但必须在 `finally` 里 `close()`，否则该帧不会还给帧池：
+下面是已打开相机并创建 `view` 后的循环片段。用 `finally` 归还每一帧，外层仍需释放相机。
 
 ```python
 buf = None
@@ -600,7 +607,7 @@ while ansylab.running():
 
 | 成员 | 说明 |
 |---|---|
-| `frame.rgba` | RGBA ndarray 视图（零拷贝）；离开 `with` 或调用 `close()` 后失效 |
+| `frame.rgba` | 原方向的 RGBA 零拷贝视图。离开 `with` 或调用 `close()` 后失效，需要保留时请提前 `.copy()` |
 | `frame.width` / `frame.height` | 转正后的帧尺寸（旋转 90°/270° 时宽高互换） |
 | `frame.bgr(dst=None)` | 转为 BGR 数组，可传入已有 `dst` 复用内存 |
 | `frame.close()` | 归还帧池槽位；必须调用 |
@@ -681,15 +688,24 @@ try:
             print("打开闪光灯失败:", err)
         # 也可以直接写属性（失败只记日志）：cam.torch = True
 
+    view = ansylab.VideoWidget()
+    buf = None
     cap0, view0 = cam.frame_counts()
-    time.sleep(1.0)
+    start = time.monotonic()
+    while ansylab.running() and time.monotonic() - start < 3.0:
+        frame = cam.read_into(buf, timeout_ms=200)
+        if frame is not None:
+            buf = frame
+            view.show(buf)
     cap1, view1 = cam.frame_counts()
-    print("CAP %.1f FPS / VIEW %.1f FPS" % (cap1 - cap0, view1 - view0))
+    elapsed = time.monotonic() - start
+    print("CAP %.1f FPS / VIEW %.1f FPS" %
+          ((cap1 - cap0) / elapsed, (view1 - view0) / elapsed))
 finally:
     cam.release()
 ```
 
-- `cam.frame_counts()` 返回 `(Camera2 完成采集数, 本机预览绘制新帧数)`，重开相机后重新取基线；两者之差除以时间即实时帧率
+- `cam.frame_counts()` 返回 `(Camera2 完成采集数, 本机绘制新帧数)`。分别将两个计数器的增量除以实测秒数。重开相机后重新取基线，未送图时绘制帧率可能为零。
 - `cam.current_id` 在未打开或已释放时为空字符串
 - 预览 / 高速档会禁用闪光灯，设置无效
 
@@ -706,7 +722,7 @@ finally:
 | 要点 | 说明 |
 |---|---|
 | 权限 | 未授予相机权限时 `open()` 返回 `False`，不抛异常；首次启动会请求权限 |
-| 首帧耗时 | 通常 1–2 秒；`open()` 默认最多等 8 秒（`cam.open_timeout_ms` 可调） |
+| 首帧耗时 | 每次尝试的首帧等待上限默认为 8 秒，可调 `cam.open_timeout_ms`。高帧率自动选档可能尝试多次并额外测速，总耗时可能超过 8 秒 |
 | 独占 | 同一时刻只能被一个脚本占用；切页会停止脚本并释放相机 |
 | 超时 | `read()` / `read_into()` / `frame()` 的 `timeout_ms` 默认 2000ms，超时返回 `None` |
 | 释放 | 必须调用 `cam.release()`，建议放在 `finally`；脚本结束框架也会兜底释放 |
@@ -715,7 +731,7 @@ finally:
 
 #### 4.1.2 Speaker 扬声器
 
-`ansylab.Speaker` 是脚本级单通道播放器：播放提示音或本地音频文件，默认异步，新声音会替换上一段，脚本结束时自动停止并释放。相对路径从入口脚本所在目录解析。
+[`ansylab.Speaker`](docs/speaker.md) 是脚本级单通道播放器。默认异步播放提示音或本地音频文件，新声音会替换上一段，脚本结束时自动停止并释放。相对路径从入口脚本所在目录解析。
 
 ```python
 import ansylab
@@ -730,7 +746,7 @@ with ansylab.Speaker(volume=0.3) as speaker:
     print("正在播放:", speaker.is_playing())
     speaker.stop()
 
-    # 播完再继续，超时返回 False；解码失败抛 RuntimeError
+    # 播完再继续。播放被停止或替换时返回 False，解码失败抛 RuntimeError
     ok = speaker.play("sounds/ok.wav", wait=True)
     if not ok:
         print("未完成:", speaker.last_error)
@@ -740,7 +756,7 @@ with ansylab.Speaker(volume=0.3) as speaker:
 |---|---|
 | `ansylab.Speaker(volume=0.5)` | 创建播放器，音量 0–1，只影响本播放器，不改系统音量；支持 `with` |
 | `speaker.volume` / `speaker.volume = 0.3` | 读取 / 设置当前音量，超出 0–1 抛 `ValueError` |
-| `speaker.beep(frequency=880, duration_ms=150, wait=False)` | 正弦提示音，频率 20–20000 Hz，时长 1–10000 整数毫秒 |
+| `speaker.beep(frequency=880, duration_ms=150, *, wait=False)` | 正弦提示音，频率 20–20000 Hz，时长 1–10000 整数毫秒 |
 | `speaker.play(path, *, loop=False, wait=False)` | 播放本地音频文件，不接受网址；文件不存在立刻抛 `FileNotFoundError` |
 | `speaker.is_playing()` | 正在准备或播放时返回 `True` |
 | `speaker.wait(timeout=None)` | 等待当前片段结束；正常结束或尚无片段返回 `True`，超时 / 被停止 / 被替换返回 `False`，播放失败抛 `RuntimeError` |
@@ -803,7 +819,7 @@ finally:
 | `imu.angular_velocity` | `(x, y, z)` 角速度，rad/s |
 | `imu.magnetic_field` | `(x, y, z)` 地磁，μT |
 | `imu.gravity` / `imu.linear_acceleration` | 重力分量 / 线性加速度，m/s² |
-| `imu.rotation_vector` / `imu.game_rotation_vector` | `(x, y, z, w)` 旋转矢量原始值 |
+| `imu.rotation_vector` / `imu.game_rotation_vector` | 传感器返回的原始旋转矢量。需要统一的 `(w, x, y, z)` 顺序时读取 `imu.quaternion` 并检查是否为空 |
 | `imu.quaternion` | `(w, x, y, z)` 四元数，优先取含地磁的 `rotation` |
 | `imu.euler` | `(方位, 俯仰, 横滚)`，单位度 |
 | `imu.euler_rad` | 同上，单位弧度 |
@@ -849,11 +865,11 @@ finally:
 | `mag.start(rate_hz=50)` / `mag.enable(rate_hz=50)` | 开始采集，返回空串表示成功 |
 | `mag.running` / `mag.rate_hz` | 是否在采集 / 请求采样率 |
 | `mag.field` | `(x, y, z)` 校准后的磁场，μT |
-| `mag.raw` | 未校准的传感器原始读数 `(x, y, z)` |
+| `mag.raw` | 原始磁场 `(x, y, z)`。设备缺少未校准通道时返回系统校准值 |
 | `mag.strength`（别名 `mag.magnitude`） | 磁场总强度 `\|B\|`，μT；地表约 25–65 |
 | `mag.heading`（别名 `mag.azimuth`） | 磁航向角 0–360°，正北为 0、顺时针增大；需加速度计，拿不到为 `nan` |
 | `mag.inclination` | 磁倾角（°），向下为正 |
-| `mag.bias` | 系统估计的硬铁偏置 `(x, y, z)` |
+| `mag.bias` | 系统估计的硬铁偏置 `(x, y, z)`，不可用时返回 `()` |
 | `mag.accuracy` | 0–3（0 不可信，3 高） |
 | `mag.read()` | 一次取全部：`dict(field, raw, strength, heading, inclination, accuracy)` |
 | `mag.set_calibration(offset, scale)` | 应用自定义校准：`field = (raw - offset) * scale` |
@@ -931,6 +947,8 @@ finally:
 
 **按行读取与整包读取**
 
+以下两个片段在 `ser.open()` 成功后使用。可放到上例的 `try` 内，替换原有读写循环。
+
 ```python
 ser.write("GET DATA\n")
 line = ser.read_line(timeout_ms=1000, max_bytes=4096)   # 到首个换行、超时或上限为止，含换行
@@ -960,7 +978,7 @@ tail = ser.close_and_drain()       # 关闭并取回尚未读取的字节（含 
 |---|---|
 | `ansylab.Serial.list()` / `describe()` | 设备列表（`name`、`vendorId`、`productId`、`deviceName`、`ports`、`hasPermission`）/ 多行文本 |
 | `ansylab.Serial(baud=115200, index=0, data_bits=8, stop_bits=1, parity=0, flow=0)` | 构造参数；`parity`：0 无 / 1 奇 / 2 偶 / 3 标记 / 4 空格；`flow`：0 无 / 1 RTS-CTS / 2 DSR-DTR / 4 XON-XOFF |
-| `ser.open(index=None)` | 打开串口，返回空串表示成功，否则返回错误信息；`index` 可临时覆盖构造时的端口序号 |
+| `ser.open(index=None)` | 打开指定 USB 设备的第一个串口，成功返回空串，失败返回错误信息。传入 `index` 会更新对象保存的设备序号 |
 | `ser.is_open` / `ser.name` | 是否已打开 / 当前串口名（如 `"CH34x 1a86:7523"`） |
 | `ser.write(data)` | 写入 str（UTF-8）或 bytes，返回写入字节数，失败返回 -1 |
 | `ser.write_line(text, ending="\n")` | 写一行并追加结尾 |
@@ -985,7 +1003,7 @@ tail = ser.close_and_drain()       # 关闭并取回尚未读取的字节（含 
 
 ## 5. GUI API
 
-界面是一棵以 `ansylab.root` 为根的布局树。**所有控件（包括 `VideoWidget`）都通过 `addWidget()` / `addLayout()` 放进布局**，位置和大小由布局与拉伸权重 `stretch` 决定；控件不挂在任何布局上就不会显示（创建时传 `parent` 可立即挂入）。
+界面是一棵以 `ansylab.root` 为根的布局树。用 `addWidget()` 放入控件，用 `addLayout()` 嵌套布局。位置和大小由布局和伸缩权重 `stretch` 决定。首次创建 `VideoWidget()` 时，若未指定 `parent`，它会自动挂到根布局。随后可以把它移入其他布局。
 
 ```python
 import ansylab
@@ -1001,10 +1019,13 @@ row.addWidget(slider, 1)
 page.addLayout(row)
 
 page.addWidget(PushButton("确定"))
-ansylab.root.addLayout(page)              # 根布局本身就是 VBoxLayout
+ansylab.root.addLayout(page, 1)           # 根布局本身就是 VBoxLayout
+ansylab.exec_()
 ```
 
-构造布局或容器时可以直接传 `parent`（父布局或容器控件）：`VBoxLayout(box)` 等价于 `box.setLayout(VBoxLayout())`，`Label("x", parent=row)` 创建后立即加入 `row`。
+本章示例可分别放入 `main.py`。只演示控件创建或读写的片段省略了事件循环。要让界面持续响应，在脚本末尾调用一次 `ansylab.exec_()`。已有 `while ansylab.running()` 循环的程序无需再调用。
+
+构造布局或控件时可以直接传 `parent`。例如 `VBoxLayout(box)` 等价于 `box.setLayout(VBoxLayout())`，`Label("x", parent=row)` 创建后立即加入 `row`。网格和表单需要指定行列或字段，请显式使用 `grid.addWidget()` 或 `form.addRow()`。
 
 **方向与对齐常量**
 
@@ -1032,16 +1053,16 @@ ansylab.root.addLayout(page)              # 根布局本身就是 VBoxLayout
 | `VBoxLayout(parent=None, spacing=None, margins=None)` | 布局 | 垂直排列，页面根布局 `ansylab.root` 也是它 | `addWidget(w, stretch=0)`、`addLayout(l, stretch=0)`、`addStretch(k)`、`insertWidget(i, w, stretch=0)`、`removeWidget(w)`、`setStretch(i, k)`、`setSpacing(px)`、`setContentsMargins(l, t, r, b)` |
 | `HBoxLayout(parent=None, spacing=None, margins=None)` | 布局 | 水平排列 | 同上，方向为水平 |
 | `GridLayout(parent=None, spacing=None, margins=None)` | 布局 | 按行列网格摆放 | `addWidget(w, row, col, rowSpan=1, colSpan=1)`、`addLayout(l, row, col, ...)`、`addStretch(row, col, ...)`、`setColumnStretch(col, k)`、`setRowStretch(row, k)`、`removeWidget(w)` |
-| `FormLayout(parent=None, spacing=None, margins=None)` | 布局 | 表单：每行「标签 \| 字段」 | `addRow(label, field)`、`addRow(widget)` 整行铺满、`insertRow(i, label, field)`、`removeRow(i)`、`setRowWrapPolicy(policy)` |
+| `FormLayout(parent=None, spacing=None, margins=None)` | 布局 | 表单：每行「标签 \| 字段」 | `addRow(label, field)`、`addRow(widget)` 整行铺满、`insertRow(i, label, field)`、`removeRow(i)` |
 | `StackedLayout(parent=None, spacing=None, margins=None)` | 布局 | 堆叠布局，一次只显示一页 | `addWidget(w)`、`addLayout(l)`、`removeWidget(w)`、`setCurrentIndex(i)`、`currentIndex()`、`setCurrentWidget(w)` |
 | `Widget(parent=None, label="")` | 容器 | 通用容器控件，可 `setLayout()` 放入子布局；也是所有控件的基类 | `setLayout(layout)`、`layout()`、`remove()` / `deleteLater()`，以及全部通用控件方法 |
-| `GroupBox(title="", parent=None)` | 容器 | 带标题边框的分组框，可设为可勾选 | `setTitle(s)`、`title()`、`setCheckable(b)`、`setChecked(b)`、`isChecked()`、`toggled` 信号 |
+| `GroupBox(title="", parent=None)` | 容器 | 带标题的分组，可设为可勾选 | `setTitle(s)`、`title()`、`setCheckable(b)`、`setChecked(b)`、`isChecked()`、`toggled` 信号 |
 | `ScrollArea(parent=None, height=None)` | 容器 | 可滚动区域；不设高度时按内容自然撑开 | `setWidget(layout或控件)`、`widget()`、`takeWidget()` |
 | `TabWidget(parent=None)` | 容器 | 标签页容器 | `addTab(page, title)`、`insertTab(i, page, title)`、`removeTab(i)`、`clear()`、`setCurrentIndex(i)`、`currentIndex()`、`setTabText(i, text)`、`count()`、`currentChanged` 信号 |
 | `StackedWidget(parent=None)` | 容器 | 堆叠容器，一次只显示一个页面 | `addWidget(page)`、`insertWidget(i, page)`、`removeWidget(w)`、`setCurrentIndex(i)`、`currentIndex()`、`count()`、`currentChanged` 信号 |
 | `Splitter(orientation=Horizontal, parent=None)` | 容器 | 可伸缩分割容器，子控件按 `stretch` 比例分配 | `addWidget(w, stretch=0)`、`insertWidget(i, w, stretch=0)`、`setStretchFactor(i, k)`、`setOrientation(o)`、`orientation()`、`count()` |
 
-说明：`TabWidget` 的每个标签页、`StackedWidget` 的每个页面、`StackedLayout` 的每一页都可以直接传布局（会自动包成页面控件），也可以传 `Widget` / 容器控件。`GroupBox`、`ScrollArea`、`TabWidget`、`StackedWidget`、`Splitter` 都是控件，加入父布局时用 `addWidget()`；布局嵌套用 `addLayout()`。
+`TabWidget` 和 `StackedWidget` 的页面可以传控件或布局。传入布局时会自动包成页面控件。`StackedLayout` 直接通过 `addLayout()` 放布局，通过 `addWidget()` 放控件。`GroupBox`、`ScrollArea`、`TabWidget`、`StackedWidget`、`Splitter` 都是控件，加入父布局时用 `addWidget()`；布局嵌套用 `addLayout()`。
 
 #### 5.1.1 逐个 API 使用方法
 
@@ -1051,12 +1072,12 @@ ansylab.root.addLayout(page)              # 根布局本身就是 VBoxLayout
 
 ```python
 import ansylab
-from ansylab import VBoxLayout, Label, PushButton, GroupBox
+from ansylab import VBoxLayout, Label, PushButton
 
 page = VBoxLayout(spacing=10, margins=(12, 12, 12, 12))
 page.addWidget(Label("标题"))
 page.addWidget(Label("内容 A"))
-page.addWidget(Label("内容 B"), 1)      # 占满剩余高度
+page.addWidget(Label("内容 B"), 1)      # 和下方弹簧分配剩余高度
 page.addStretch(1)                       # 弹簧
 page.addWidget(PushButton("确定"))
 ansylab.root.addLayout(page)
@@ -1099,7 +1120,7 @@ ansylab.root.addLayout(sticks, 1)
 
 ```python
 import ansylab
-from ansylab import GridLayout, Label, LineEdit, SpinBox
+from ansylab import GridLayout, Label, LineEdit
 
 grid = GridLayout(spacing=6)
 grid.addWidget(Label("通道"), 0, 0)
@@ -1124,7 +1145,7 @@ grid.addWidget(title, 3, 0, 1, 2)       # row=3, col=0, rowSpan=1, colSpan=2
 
 ##### FormLayout 表单布局
 
-每行左侧是标签文字、右侧是字段控件；也可以只传一个控件让该行整行铺满。标签既可以传字符串，也可以传 `Label`（只取文字）。
+每行左侧是标签文字、右侧是字段控件；也可以只传一个控件让该行整行铺满。标签可传字符串或临时 `Label`。传入 `Label` 时只取文字，随后会移除该控件。
 
 ```python
 import ansylab
@@ -1150,7 +1171,7 @@ form.addRow(ansylab.Label("备注"), LineEdit())
 
 ##### StackedLayout 堆叠布局
 
-同一个位置叠放多页，只显示 `currentIndex` 指向的那一页；页面可以是控件或布局（用 `addLayout()`）。与 `TabWidget` / `StackedWidget` 不同，它本身不提供切换控件，由脚本自己换页。
+同一个位置叠放多页，只显示 `currentIndex` 指向的那一页；页面可以是控件或布局（用 `addLayout()`）。它和 `StackedWidget` 一样没有标签栏，需要脚本控制换页。
 
 ```python
 import ansylab
@@ -1171,6 +1192,7 @@ next_btn.clicked.connect(lambda: stack.setCurrentIndex((stack.currentIndex() + 1
 
 ansylab.root.addLayout(stack, 1)
 ansylab.root.addWidget(next_btn)
+ansylab.exec_()
 ```
 
 ##### Widget 通用容器
@@ -1188,7 +1210,7 @@ inner.setSpacing(8)
 inner.addWidget(Label("传感器组合"))
 inner.addWidget(Switch("启用", checked=True))
 
-box.setLabel("外部容器")                  # 控件上方可选标题（所有控件通用）
+print(box.layout() is inner)             # True
 ansylab.root.addWidget(box)
 ansylab.root.addStretch(1)
 
@@ -1197,7 +1219,7 @@ ansylab.root.addStretch(1)
 
 ##### GroupBox 分组框
 
-带标题边框的分组框，内部用 `setLayout()` 或把 `GroupBox` 传给布局构造函数来放内容。调用 `setCheckable(True)` 后会显示勾选框：未勾选时内部子控件全部不可用，并发出 `toggled(bool)` 信号。
+带标题的分组框，内部用 `setLayout()` 或把 `GroupBox` 传给布局构造函数来放内容。调用 `setCheckable(True)` 后会显示勾选框：未勾选时内部子控件全部不可用，并发出 `toggled(bool)` 信号。
 
 ```python
 import ansylab
@@ -1214,18 +1236,19 @@ box.setCheckable(True)
 box.setChecked(True)
 box.toggled.connect(lambda on: print("分组启用" if on else "分组禁用"))
 print(box.title())                       # "串口参数"
+ansylab.exec_()
 ```
 
 | 方法 | 说明 |
 |---|---|
-| `setTitle(s)` / `title()` | 读取 / 设置标题 |
+| `setTitle(s)` / `title()` | 设置 / 读取标题 |
 | `setCheckable(b)` / `isCheckable()` | 是否显示勾选框 |
 | `setChecked(b)` / `isChecked()` | 勾选状态；未勾选时内部控件不可用 |
 | `box.toggled` | 信号：状态变化时回调 `bool` |
 
 ##### ScrollArea 滚动区域
 
-内容高度超过可视区域时出现滚动。用 `setWidget()` 放入一个子布局（推荐 `VBoxLayout(scroll)`），不设置 `height` 时滚动区按内容自然撑开（不会滚动），设置 `height=数字` 后限制最大高度并启用滚动。
+用 `setWidget()` 放入一个控件或布局，也可用 `VBoxLayout(scroll)` 直接挂入布局。手机端默认按内容撑开，网页端默认最大高度为 220 px。显式设置 `height` 后，内容超过可视区域时可在区域内部滚动。
 
 ```python
 import ansylab
@@ -1242,7 +1265,7 @@ ansylab.root.addWidget(scroll)
 
 | 方法 | 说明 |
 |---|---|
-| `ScrollArea(parent=None, height=None)` | 构造；`height` 限制最大高度，不传则按内容撑开 |
+| `ScrollArea(parent=None, height=None)` | `height` 指定滚动区域高度，手机端单位为 dp |
 | `setWidget(layout或控件)` | 设置唯一内容，旧内容会被移除 |
 | `widget()` | 读取当前内容 |
 | `takeWidget()` | 取出内容并解除挂接 |
@@ -1268,6 +1291,7 @@ tabs.addTab(Joystick(), "摇杆")
 tabs.currentChanged.connect(lambda i: print("切换到第 %d 页" % i))
 tabs.setCurrentIndex(0)
 ansylab.root.addWidget(tabs, 1)
+ansylab.exec_()
 ```
 
 | 方法 | 说明 |
@@ -1309,15 +1333,16 @@ row.addWidget(prev_btn)
 row.addWidget(next_btn)
 ansylab.root.addWidget(stack, 1)
 ansylab.root.addLayout(row)
+ansylab.exec_()
 ```
 
 ##### Splitter 分割容器
 
-把两个或多个控件按 `stretch` 比例放在一起，中间有可拖动的分隔条。默认水平排列（左右分布），`setOrientation(Vertical)` 改为上下分布；子控件是普通控件，用 `addWidget()` 加入。
+把两个或多个控件按 `stretch` 比例排在一起。用 `setStretchFactor()` 调整比例，目前没有可拖动的分隔条。默认水平排列（左右分布），`setOrientation(Vertical)` 改为上下分布；子控件是普通控件，用 `addWidget()` 加入。
 
 ```python
 import ansylab
-from ansylab import Splitter, Label, Plot, Joystick
+from ansylab import Splitter, Label
 
 split = Splitter(ansylab.Horizontal)
 split.addWidget(Label("左侧：曲线"), 1)
@@ -1332,7 +1357,7 @@ split.setStretchFactor(0, 1)              # 修改第 0 个子项的权重
 
 ### 5.2 控件
 
-所有控件都继承自 `Widget`，通过 `addWidget()` 或构造参数 `parent` 放入布局后才会显示。控件值是实时状态：脚本里读取到的就是用户在界面上操作后的最新值，不需要额外同步。
+可显示的控件都继承自 `Widget`，`Pixmap` 是图片数据对象。控件值由界面同步，脚本可直接读取。各类的 `parent` 参数位置不同，建议用关键字传入初值和标题。
 
 | 类 | 说明 | 主要读取 | 主要写入 / 方法 | 信号 |
 |---|---|---|---|---|
@@ -1340,35 +1365,35 @@ split.setStretchFactor(0, 1)              # 修改第 0 个子项的权重
 | `Header(text="")` | 加粗小标题 | `.text()` | `.set(s)` / `.setText(s)` | — |
 | `Divider()` | 分隔线 | — | — | — |
 | `PushButton(text="")` | 按钮，可设为可勾选 | `.text()`、`.isChecked()`、`.isCheckable()` | `.setText(s)`、`.setCheckable(b)`、`.setChecked(b)`、`.toggle()`、`.click()` | `clicked`、`toggled(bool)` |
-| `CheckBox(text="", checked=False)` | 复选框 | `.isChecked()`、`.checkState()` | `.setChecked(b)`、`.setCheckState(0/2)`、`.click()` | `toggled(bool)`、`stateChanged(int)` |
-| `RadioButton(text="", checked=False)` | 单选框，同容器内自动互斥 | `.isChecked()` | `.setChecked(b)`、`.setGroup("名字")` | `toggled(bool)` |
+| `CheckBox(text="", parent=None, checked=False)` | 复选框 | `.isChecked()`、`.checkState()` | `.setChecked(b)`、`.setCheckState(0/2)`、`.click()` | `toggled(bool)`、`stateChanged(int)` |
+| `RadioButton(text="", parent=None, checked=False)` | 单选框，同容器内自动互斥 | `.isChecked()` | `.setChecked(b)`、`.setGroup("名字")` | `toggled(bool)` |
 | `Switch(text="", checked=False)` | 滑动开关 | `.isChecked()` | `.setChecked(b)` | `toggled(bool)` |
-| `Slider(orientation=Horizontal, minimum=0, maximum=100, value=0, step=1)` | 滑块（水平 / 垂直，可反向） | `.value()`、`.minimum()`、`.maximum()`、`.singleStep()`、`.invertedAppearance()` | `.setValue(v)`、`.setRange(a,b)`、`.setSingleStep(s)`、`.setInvertedAppearance(b)`、`.setOrientation(o)` | `valueChanged(float)`、`sliderMoved(float)` |
-| `SpinBox(minimum=0, maximum=99, value=0, step=1)` | 整数步进框（− / +） | `.value()`、`.prefix()`、`.suffix()`、`.wrapping()` | `.setValue(v)`、`.setRange`、`.setPrefix(s)`、`.setSuffix(s)`、`.setWrapping(b)` | `valueChanged(float)` |
-| `DoubleSpinBox(minimum=0.0, maximum=99.99, value=0.0, step=0.1, decimals=2)` | 浮点步进框 | `.value()`、`.decimals()` | `.setValue(v)`、`.setDecimals(n)`、`.setRange`、`.setPrefix`、`.setSuffix` | `valueChanged(float)` |
-| `Dial(minimum=0, maximum=100, value=0, step=1)` | 圆形旋钮（相对角度拖动） | `.value()`、`.wrapping()`、`.notchesVisible()` | `.setValue(v)`、`.setNotchesVisible(b)`、`.setWrapping(b)`、`.setRange` | `valueChanged(float)` |
+| `Slider(orientation=Horizontal, parent=None, minimum=0, maximum=100, value=0, step=1)` | 滑块（水平 / 垂直，可反向） | `.value()`、`.minimum()`、`.maximum()`、`.singleStep()`、`.invertedAppearance()` | `.setValue(v)`、`.setRange(a,b)`、`.setSingleStep(s)`、`.setInvertedAppearance(b)`、`.setOrientation(o)` | `valueChanged(float)`、`sliderMoved(float)` |
+| `SpinBox(parent=None, minimum=0, maximum=99, value=0, step=1, decimals=-1)` | 整数步进框（− / +） | `.value()`、`.prefix()`、`.suffix()`、`.wrapping()` | `.setValue(v)`、`.setRange`、`.setPrefix(s)`、`.setSuffix(s)`、`.setWrapping(b)` | `valueChanged(int)` |
+| `DoubleSpinBox(parent=None, minimum=0.0, maximum=99.99, value=0.0, step=0.1, decimals=2)` | 浮点步进框 | `.value()`、`.decimals()` | `.setValue(v)`、`.setDecimals(n)`、`.setRange`、`.setPrefix`、`.setSuffix` | `valueChanged(float)` |
+| `Dial(parent=None, minimum=0, maximum=100, value=0, step=1)` | 圆形旋钮（相对角度拖动） | `.value()`、`.wrapping()`、`.notchesVisible()` | `.setValue(v)`、`.setNotchesVisible(b)`、`.setWrapping(b)`、`.setRange` | `valueChanged(float)` |
 | `LCDNumber(digits=4)` | 数码管数字（10/16/8/2 进制） | `.value()`、`.intValue()`、`.digitCount()`、`.mode()` | `.display(v)` / `.setValue(v)`、`.setDigitCount(n)`、`.setMode(k)` / `.setHexMode()` 等 | — |
 | `Gauge(title="", minimum=0, maximum=100, value=0, unit="", decimals=1)` | 半圆仪表盘 | `.value()`、`.minimum()`、`.maximum()`、`.unit()`、`.decimals()` | `.setValue(v)`、`.setRange(lo,hi)`、`.setUnit(s)`、`.setDecimals(n)` | 只读 |
 | `Sparkline(title="", minimum=0, maximum=100, value=0, unit="", decimals=1)` | 最近 60 点的趋势线，参数同 `Gauge` | 同上 + `.points()` | 同上 + `.clear()` 清历史保留当前读数 | 只读 |
-| `ProgressBar(minimum=0, maximum=100, value=0)` | 进度条，可显示百分比 / 忙状态 | `.value()`、`.format()`、`.isIndeterminate()` | `.setValue(v)`、`.setRange`、`.setFormat("%p"/"%v"/"%m")`、`.setTextVisible(b)`、`.setIndeterminate(b)`、`.reset()` | — |
-| `ComboBox(items=None, index=0)` | 下拉框 | `.currentIndex()`、`.currentText()`、`.items()`、`.count()` | `.addItem(s)`、`.addItems(l)`、`.insertItem(i,s)`、`.removeItem(i)`、`.setCurrentText(s)`、`.clear()` | `currentIndexChanged(int)`、`currentTextChanged(str)`、`activated(int)` |
-| `ListWidget()` | 列表（不设高度时按内容撑开） | `.currentRow()`、`.currentItem()`、`.items()`、`.count()` | `.addItem(s)`、`.addItems(l)`、`.insertItem(i,s)`、`.takeItem(i)`、`.removeItem(i)`、`.setCurrentRow(i)`、`.clear()` | `currentRowChanged(int)`、`itemClicked(int)` |
-| `TableWidget(rows=0, cols=0)` | 表格 | `.rowCount()`、`.columnCount()`、`.item(r,c)` | `.setItem(r,c,text)`、`.setCellText(r,c,text)`、`.insertRow/removeRow`、`.insertColumn/removeColumn`、`.takeItem(r,c)`、`.setHorizontalHeaderLabels(l)`、`.setRowCount`、`.setColumnCount`、`.clear()` | — |
-| `LineEdit(text="", placeholder="")` | 单行输入 | `.text()`、`.placeholderText()`、`.maxLength()`、`.isReadOnly()`、`.submitted` | `.setText(s)`、`.setPlaceholderText(s)`、`.setMaxLength(n)`、`.setEchoMode(LineEdit.Normal/Password/NoEcho/PasswordEchoOnEdit)`、`.setReadOnly(b)`、`.clear()` | `textChanged(str)`、`textEdited(str)`、`returnPressed` |
-| `TextEdit(text="")` / `PlainTextEdit` | 多行输入，带「确定」按钮 | `.toPlainText()`、`.submitted` | `.setPlainText(s)`、`.setPlaceholderText(s)`、`.setReadOnly(b)`、`.append(s)`、`.clear()` | `editingFinished` |
-| `TextBrowser(text="")` | 只读多行输出 | `.toPlainText()` | `.setText(s)` / `.setPlainText(s)`、`.append(s)`、`.clear()` | — |
-| `Plot(points=200, channels=1, y_min=None, y_max=None, window=0.0, title="")` | 折线图，1–5 条曲线 | `.window_points()`、`.points()` | `.push(*values)`、`.setPoints(seq)`、`.setYRange(lo,hi)`、`.setWindow(sec)`、`.clear()`、`.export_csv(path=None)` | — |
-| `ImageWidget(height=None, title="")` | 静态图片 | `.pixmap()` | `.setImage(ndarray/PNG字节/Pixmap)`、`.setPixmap(p)`、`.clear()` | — |
+| `ProgressBar(parent=None, minimum=0, maximum=100, value=0)` | 进度条，可显示百分比 / 忙状态 | `.value()`、`.format()`、`.isIndeterminate()` | `.setValue(v)`、`.setRange`、`.setFormat("%p"/"%v"/"%m")`、`.setTextVisible(b)`、`.setIndeterminate(b)`、`.reset()` | — |
+| `ComboBox(parent=None, items=None, index=0)` | 下拉框 | `.currentIndex()`、`.currentText()`、`.items()`、`.count()` | `.addItem(s)`、`.addItems(l)`、`.insertItem(i,s)`、`.removeItem(i)`、`.setCurrentText(s)`、`.clear()` | `currentIndexChanged(int)`、`currentTextChanged(str)`、`activated(int)` |
+| `ListWidget(parent=None, max_height=None)` | 列表（不设高度时按内容撑开） | `.currentRow()`、`.currentItem()`、`.items()`、`.count()` | `.addItem(s)`、`.addItems(l)`、`.insertItem(i,s)`、`.takeItem(i)`、`.removeItem(i)`、`.setCurrentRow(i)`、`.clear()` | `currentRowChanged(int)`、`itemClicked(int)` |
+| `TableWidget(rows=0, cols=0, parent=None, max_height=None)` | 表格 | `.rowCount()`、`.columnCount()`、`.item(r,c)` | `.setItem(r,c,text)`、`.setCellText(r,c,text)`、`.insertRow/removeRow`、`.insertColumn/removeColumn`、`.takeItem(r,c)`、`.setHorizontalHeaderLabels(l)`、`.setRowCount`、`.setColumnCount`、`.clear()` | — |
+| `LineEdit(text="", parent=None, placeholder="")` | 单行输入 | `.text()`、`.placeholderText()`、`.maxLength()`、`.isReadOnly()`、`.submitted` | `.setText(s)`、`.setPlaceholderText(s)`、`.setMaxLength(n)`、`.setEchoMode(LineEdit.Normal/Password/NoEcho/PasswordEchoOnEdit)`、`.setReadOnly(b)`、`.clear()` | `textChanged(str)`、`textEdited(str)`、`returnPressed` |
+| `TextEdit(text="", parent=None, max_height=None, placeholder="")` / `PlainTextEdit` | 多行输入，带「确定」按钮 | `.toPlainText()`、`.submitted` | `.setPlainText(s)`、`.setPlaceholderText(s)`、`.setReadOnly(b)`、`.append(s)`、`.clear()` | `editingFinished` |
+| `TextBrowser(text="", parent=None, max_height=None)` | 只读多行输出 | `.toPlainText()` | `.setText(s)` / `.setPlainText(s)`、`.append(s)`、`.clear()` | — |
+| `Plot(points=200, channels=1, y_min=None, y_max=None, window=0.0, title="")` | 折线图，1–5 条曲线 | `.window_points()`、`.points()` | `.push(*values)`、`.setPoints(n)`、`.setYRange(lo,hi)`、`.setWindow(sec)`、`.clear()`、`.export_csv(path=None)` | — |
+| `ImageWidget(parent=None, height=None, title="")` | 静态图片 | `.pixmap()` | `.setImage(ndarray/PNG字节/Pixmap)`、`.setPixmap(p)`、`.clear()` | — |
 | `VideoWidget()` | 视频显示（默认完整显示不裁剪，高度跟随画面比例） | `.scaleMode()` | `.show(frame)`、`.setScaleMode(ScaleFit/ScaleCrop/ScaleStretch)` | — |
-| `Joystick(label="")` | 单摇杆，返回归一化坐标 | `.x()`、`.y()`、`.value()` | `.set(x, y)` | — |
+| `Joystick(parent=None, label="")` | 单摇杆，返回归一化坐标 | `.x()`、`.y()`、`.value()` | `.set(x, y)` | — |
 | `Pixmap(source=None)` | 图片对象，用于 `setPixmap` / `setImage` | `.width()`、`.height()`、`.isNull()` | `.load(source)`、`Pixmap.fromFile(path)`、`.to_png()`、`.save(path)` | — |
 
 说明：
 
 - 类名沿用 PyQt 的命名习惯但**不带 `Q` 前缀**（`QLabel` → `Label`、`QSlider` → `Slider`、`QVBoxLayout` → `VBoxLayout`），方便对照 PyQt 文档
 - 所有控件通用的显隐、禁用、尺寸、标题、删除方法见 5.3
-- 信号都支持 `.connect(slot)` / `.disconnect(slot)`，没有 `connect` 时也可以当作「读取一次即清零」的布尔量使用
-- 单位说明：`Slider` / `SpinBox` / `Dial` 的 `valueChanged` 参数是 `float`；`PushButton.clicked`、`LineEdit.returnPressed`、`TextEdit.editingFinished` 不带参数
+- 信号支持 `.connect(slot)` / `.disconnect(slot)`。点击和提交事件可轮询读取，数值变化信号则比较相邻两次轮询的状态
+- `SpinBox` 的 `valueChanged` 默认传 `int`，`Slider`、`DoubleSpinBox` 和 `Dial` 传 `float`。`PushButton.clicked`、`LineEdit.returnPressed`、`TextEdit.editingFinished` 不带参数
 
 #### 5.2.1 逐个 API 使用方法
 
@@ -1395,9 +1420,10 @@ print(title.text())                      # "运行中 42%"
 
 ##### Header 小标题
 
-加粗的分组标题文字，适合在页面里划分小节。`set()` 与 `setText()` 等价，返回自身可链式调用。
+加粗的分组标题文字，适合在页面里划分小节。`set()` 和 `setText()` 都能修改标题，其中 `set()` 返回自身，支持链式调用。
 
 ```python
+import ansylab
 from ansylab import Header
 
 title = Header("参数设置")
@@ -1421,7 +1447,7 @@ ansylab.root.addWidget(Label("输出"))
 
 ##### PushButton 按钮
 
-普通按钮或可勾选按钮。`clicked` 是信号：连接槽函数时每次点击触发一次；不连接时 `if btn.clicked:` 表示「本次是否被点击过」，读一次后清零。可勾选按钮用 `setCheckable(True)`，点击会翻转 `isChecked()` 并发出 `toggled(bool)`。
+普通按钮或可勾选按钮。`clicked` 记录两次轮询之间是否点过，连续点击可能合并。可以连接槽函数，也可用 `if btn.clicked:` 读取一次并清零。可勾选按钮用 `setCheckable(True)`，点击会翻转 `isChecked()` 并发出 `toggled(bool)`。
 
 ```python
 import ansylab
@@ -1444,8 +1470,9 @@ mode.setChecked(True)
 mode.toggled.connect(lambda on: print("连续采集:", on))
 ansylab.root.addWidget(mode)
 
-mode.click()       # 程序模拟一次点击 -> 变为未选中
+mode.click()       # 程序模拟一次点击，变为未选中
 btn.click()
+ansylab.exec_()
 ```
 
 ##### CheckBox 复选框
@@ -1462,8 +1489,10 @@ cb.stateChanged.connect(lambda state: print("stateChanged:", state))
 ansylab.root.addWidget(cb)
 
 print(cb.isChecked(), cb.checkState())   # True 2
-cb.click()                                # 程序切换为未勾选
+cb.click()                               # 程序切换为未勾选
+ansylab.process_events()                 # 先派发此次变化，再恢复勾选
 cb.setChecked(True)
+ansylab.exec_()
 ```
 
 ##### RadioButton 单选按钮
@@ -1488,8 +1517,11 @@ ansylab.root.addWidget(box)
 
 # 手动分组（两组互不影响）
 r1, r2 = RadioButton("A"), RadioButton("B")
-r1.setGroup("group1"); r2.setGroup("group1")
+for r in (r1, r2):
+    r.setGroup("group1")                 # 传空字符串恢复自动分组
+    col.addWidget(r)
 r1.setChecked(True)
+ansylab.exec_()
 ```
 
 ##### Switch 滑动开关
@@ -1505,15 +1537,16 @@ sw.toggled.connect(lambda on: print("自动重连:", on))
 ansylab.root.addWidget(sw)
 
 sw.setChecked(False)
+ansylab.exec_()
 ```
 
 ##### Slider 滑块
 
-数值滑块，方向为 `Horizontal` / `Vertical`，支持小数范围与步长。`valueChanged(float)` 在值变化时触发；`setInvertedAppearance(True)` 让值越大滑块越靠左（垂直时越靠上）。`setValue()` 会自动夹到量程内。
+数值滑块，方向为 `Horizontal` / `Vertical`，支持小数范围与步长。`valueChanged(float)` 在值变化时触发；`setInvertedAppearance(True)` 让值越大滑块越靠左（手机端垂直时越靠下）。`setValue()` 会自动夹到量程内。
 
 ```python
 import ansylab
-from ansylab import Slider, Horizontal, Vertical, Label
+from ansylab import Slider, Horizontal, Vertical
 
 slider = Slider(Horizontal, minimum=0, maximum=100, value=30, step=1)
 slider.valueChanged.connect(lambda v: print("水平:", v))
@@ -1525,11 +1558,12 @@ ansylab.root.addWidget(vert)
 slider.setRange(0, 255)
 slider.setValue(128)
 slider.setInvertedAppearance(True)      # 值越小越靠右
+ansylab.exec_()
 ```
 
 ##### SpinBox 整数步进框
 
-带 − / + 按钮的整数输入框，支持 `setRange`、`setSingleStep`、`setPrefix`、`setSuffix`、`setWrapping`（到达边界后循环回另一端）。`valueChanged(float)` 参数为浮点形式的值。
+带 − / + 按钮的整数输入框，支持 `setRange`、`setSingleStep`、`setPrefix`、`setSuffix`、`setWrapping`（到达边界后循环回另一端）。默认 `valueChanged` 回调参数为整数。
 
 ```python
 import ansylab
@@ -1544,6 +1578,7 @@ ansylab.root.addWidget(spin)
 
 spin.setValue(95)        # 显示 "阈值 95 %"
 print(spin.value())      # 95
+ansylab.exec_()
 ```
 
 ##### DoubleSpinBox 浮点步进框
@@ -1561,6 +1596,7 @@ spin.valueChanged.connect(lambda v: print("电压: %.3f" % v))
 ansylab.root.addWidget(spin)
 
 print(spin.value(), spin.decimals())     # 1.5 3
+ansylab.exec_()
 ```
 
 ##### Dial 圆形旋钮
@@ -1577,6 +1613,7 @@ dial.setWrapping(False)
 dial.valueChanged.connect(lambda v: print("旋钮:", v))
 ansylab.root.addWidget(dial)
 dial.setValue(65)
+ansylab.exec_()
 ```
 
 ##### LCDNumber 数码管数字
@@ -1619,11 +1656,12 @@ ansylab.root.addWidget(slider)
 gauge.setRange(-40, 120)
 gauge.setUnit("℃")
 gauge.setDecimals(0)
+ansylab.exec_()
 ```
 
 ##### Sparkline 趋势线
 
-显示最近 60 个点的迷你折线图，构造参数和 `Gauge` 相同（标题、量程、初始值、单位、小数位）。每次 `setValue(v)` 在保留初始值的基础上追加一个点；`points()` 返回历史列表，`clear()` 清空历史但保留当前读数。
+显示最近 60 个点的迷你折线图，构造参数和 `Gauge` 相同（标题、量程、初始值、单位、小数位）。初始值为第一个点，每次 `setValue(v)` 追加一个点，超过 60 个时移除最旧的点；`points()` 返回历史列表，`clear()` 清空历史但保留当前读数。
 
 ```python
 import ansylab
@@ -1641,11 +1679,12 @@ ansylab.root.addWidget(slider)
 ansylab.root.addWidget(reset)
 
 print(len(trend.points()), trend.points()[-1])
+ansylab.exec_()
 ```
 
 ##### ProgressBar 进度条
 
-显示进度的横条，`setFormat()` 支持 `%p`（百分比）、`%v`（当前值）、`%m`（最大值）三个占位符，也可写成 `%(p)` 形式；`setTextVisible(False)` 隐藏文字，`setIndeterminate(True)` 切换为忙碌动画，`reset()` 把值设回最小值。
+显示进度的横条，`setFormat()` 支持 `%p`（百分比）、`%v`（当前值）、`%m`（最大值）三个占位符。`setTextVisible(False)` 隐藏文字，`setIndeterminate(True)` 切换为忙碌动画，`reset()` 把值设回最小值。
 
 ```python
 import ansylab
@@ -1684,12 +1723,13 @@ combo.addItem("自定义")
 combo.setCurrentText("高速")
 print(combo.currentIndex(), combo.currentText(), combo.count())   # 2 "高速" 4
 combo.removeItem(combo.findText("自定义"))
-combo.clear()
+# combo.clear()                     # 需要清空时再调用
+ansylab.exec_()
 ```
 
 ##### ListWidget 列表
 
-可点击的单列列表，点击某行更新 `currentRow()` 并发出 `currentRowChanged(int)`，同时每次点击还会触发 `itemClicked(int)`。不设 `max_height` 时高度随条目数自然撑开；条目多时设置 `max_height` 限制高度。
+可点击的单列列表，点击某行更新 `currentRow()` 并发出 `currentRowChanged(int)`，点击已选中的行时仍可触发 `itemClicked(int)`。不设 `max_height` 时高度随条目数自然撑开；条目多时设置 `max_height` 限制高度。
 
 ```python
 import ansylab
@@ -1706,6 +1746,7 @@ ansylab.root.addWidget(lst)
 print(lst.count(), lst.items(), lst.findText("条目 3"))
 lst.takeItem(0)                     # 移除并返回该行文字
 # lst.clear()
+ansylab.exec_()
 ```
 
 ##### TableWidget 表格
@@ -1733,11 +1774,11 @@ table.setCellText(1, 1, "-0.52")
 
 ##### LineEdit 单行输入
 
-单行文本输入框，支持占位提示、最大长度、回显模式（明文 / 密码 / 不回显）和只读。按回车或点输入法确认会触发 `returnPressed`（不带参数）；`submitted` 是读一次清零的布尔量，适合轮询写法。
+单行文本输入框，支持占位提示、最大长度、回显模式和只读。当前手机与网页均将 `NoEcho`、`Password`、`PasswordEchoOnEdit` 按密码样式显示。按回车或点输入法确认会触发 `returnPressed`（不带参数）；`submitted` 是读一次清零的布尔量，适合轮询写法。
 
 ```python
 import ansylab
-from ansylab import LineEdit, PushButton
+from ansylab import LineEdit
 
 name = LineEdit(placeholder="请输入账号")
 name.setMaxLength(12)
@@ -1754,13 +1795,12 @@ ro = LineEdit("只读内容")
 ro.setReadOnly(True)
 ansylab.root.addWidget(ro)
 
-# 轮询写法（在循环里）
-# if name.submitted: print("提交", name.text())
+ansylab.exec_()
 ```
 
 ##### TextEdit 多行输入
 
-多行文本输入框（`PlainTextEdit` 是其等价别名），自带一个「确定」按钮，最小高度约 3 行，不设 `max_height` 时按内容自然撑开。点击确定或按输入法的完成键触发 `editingFinished`（不带参数），`submitted` 属性读一次清零。
+多行文本输入框（`PlainTextEdit` 继承其接口），自带一个「确定」按钮，最小高度约 3 行，不设 `max_height` 时按内容自然撑开。点击「确定」触发 `editingFinished`（不带参数），`submitted` 属性读一次清零。
 
 ```python
 import ansylab
@@ -1779,6 +1819,7 @@ send.clicked.connect(lambda: print("当前内容:", editor.toPlainText()))
 ansylab.root.addWidget(send)
 
 # editor.setReadOnly(True)
+ansylab.exec_()
 ```
 
 ##### TextBrowser 只读输出
@@ -1791,17 +1832,19 @@ from ansylab import TextBrowser, PushButton
 
 log = TextBrowser("启动完成", max_height=120)
 ansylab.root.addWidget(log)
-ansylab.root.addWidget(PushButton("追加日志", parent=ansylab.root))
+append_btn = PushButton("追加日志", parent=ansylab.root)
+append_btn.clicked.connect(lambda: log.append("收到新数据"))
 
 log.append("已连接相机")
 log.append("帧率 30 FPS")
 print(log.toPlainText())
 # log.clear()
+ansylab.exec_()
 ```
 
 ##### Plot 折线图
 
-实时折线图，最多 5 条曲线，自动缩放 Y 轴（也可固定范围）。`push()` 一次推入一个点，参数个数决定同时画几条线；`points` 是最多保留的点数，`window` 大于 0 时按时间窗口裁剪。
+实时折线图，最多 5 条曲线，自动缩放 Y 轴（也可固定范围）。`channels` 指定通道数，每次 `push()` 按通道顺序传入一组数值。`points` 控制缓存容量，`window` 大于 0 时显示最近一段时间内的数据。
 
 ```python
 import math
@@ -1822,13 +1865,13 @@ while ansylab.running():
 # plot.setYRange(None, None)               # 恢复自动缩放
 # plot.setWindow(5.0)                      # 按最近 5 秒裁剪
 # path = plot.export_csv()                 # 导出到 captures/，返回路径
-# path = plot.export_csv("/sdcard/my.csv") # 指定路径
+# path = plot.export_csv("my.csv")         # 指定有写权限的路径
 # plot.clear()
 ```
 
 | 参数 / 方法 | 说明 |
 |---|---|
-| `points=200` | 最多保留的点数（2–5000），超出丢弃最旧的点；可用 `setPoints()` 修改 |
+| `points=200` | 最多保留的点数，超出丢弃最旧的点。`setPoints(n)` 可将容量调整为 2–5000 |
 | `channels=1` | 曲线条数 1–5，`push(*values)` 的参数个数应与之一致 |
 | `y_min` / `y_max` | 固定 Y 轴范围；传 `None` 恢复自动缩放，也可用 `setYRange()` |
 | `window=0.0` | 时间窗口（秒）；大于 0 时按时间裁剪，0 表示按点数；可用 `setWindow()` |
@@ -1836,11 +1879,11 @@ while ansylab.running():
 | `push(*values)` | 推入一个点；非有限值会被忽略，返回自身 |
 | `window_points()` / `points()` | 当前窗口内的点 / 最大点数设置 |
 | `clear()` | 清空曲线与缓存 |
-| `export_csv(path=None)` | 导出 CSV（第一列序号，后面每列一条线）；不传路径时写入 `captures/plot_*.csv`，返回路径；无数据时抛 `RuntimeError` |
+| `export_csv(path=None)` | 导出缓存中的全部点，包含显示窗口外仍保留的点（第一列序号，后面每列一条线）。不传路径时写入 `captures/plot_*.csv`，返回路径；无数据时抛 `RuntimeError` |
 
 ##### ImageWidget 静态图片
 
-显示静态图片，支持 ndarray（BGR / 灰度）、PNG / JPEG 字节流和 `Pixmap`。图片按比例缩放；不设置 `height` 时按图片比例自然撑开，设置 `height` 则限制最大高度。与 `VideoWidget` 不同，它不接受逐帧刷新，适合显示图标、截图或结果图。
+显示静态图片，支持 ndarray（BGR / 灰度）、PNG / JPEG 字节流和 `Pixmap`。图片按比例缩放；不设置 `height` 时按图片比例自然撑开，设置 `height` 则限制最大高度。适合显示图标、截图或结果图。传入 ndarray 时需要编码为 PNG，实时视频建议用 `VideoWidget`。
 
 ```python
 import cv2
@@ -1869,9 +1912,8 @@ ansylab.root.addWidget(widget)
 import ansylab
 from ansylab import VideoWidget, ScaleFit, ScaleCrop, ScaleStretch
 
-view = VideoWidget()
+view = VideoWidget()               # 首次创建已挂到根布局，默认 stretch=1
 view.setScaleMode(ScaleFit)        # 0 完整显示（默认）/ 1 裁切填满 / 2 拉伸填满
-ansylab.root.addWidget(view, 1)    # stretch=1 占满剩余高度
 
 cam = ansylab.Camera(1280, 720)
 if cam.open():
@@ -1889,7 +1931,7 @@ if cam.open():
 
 | 方法 / 常量 | 说明 |
 |---|---|
-| `VideoWidget(parent=None)` | 创建或取回唯一的视频控件；不传 `parent` 时自动挂到 `root` 并设置 `stretch=1` |
+| `VideoWidget(parent=None)` | 创建或取回唯一的视频控件。首次创建且不传 `parent` 时自动挂到 `root` 并设置 `stretch=1` |
 | `view.show(frame)` | 输出一帧（BGR / 灰度 / RGBA ndarray）；开启网页控制时自动推流到浏览器 |
 | `view.setScaleMode(mode)` / `view.scaleMode()` | `ScaleFit` 完整显示 / `ScaleCrop` 裁切填满 / `ScaleStretch` 拉伸填满 |
 | 显示高度 | 跟随画面宽高比；相同宽高比的不同分辨率显示区域一致；需要固定时 `setFixedHeight()` |
@@ -1902,7 +1944,7 @@ if cam.open():
 import ansylab
 from ansylab import Joystick, HBoxLayout
 
-stick = Joystick("方向")
+stick = Joystick(label="方向")
 ansylab.root.addWidget(stick, 1)
 
 while ansylab.running():
@@ -1911,10 +1953,12 @@ while ansylab.running():
         print("摇杆 X %+.2f  Y %+.2f" % (x, y))
     ansylab.sleep(0.05)
 
-# 双摇杆
+# 双摇杆（替换上面单摇杆的创建与布局）
 # row = HBoxLayout()
-# row.addWidget(Joystick("左"), 1)
-# row.addWidget(Joystick("右"), 1)
+# stick = Joystick(label="左")
+# right = Joystick(label="右")
+# row.addWidget(stick, 1)
+# row.addWidget(right, 1)
 # ansylab.root.addLayout(row)
 
 # 脚本侧回中 / 设定坐标
@@ -1923,7 +1967,7 @@ while ansylab.running():
 
 ##### Pixmap 图片对象
 
-轻量的图片对象，可与 `Label.setPixmap()`、`ImageWidget.setPixmap()` 配合使用。可以由 PNG / JPEG 字节、文件路径、ndarray 创建；`to_png()` 输出 PNG 字节，`save()` 写入文件，`width()` / `height()` / `isNull()` 查看状态。
+轻量的图片对象，可与 `Label.setPixmap()`、`ImageWidget.setPixmap()` 配合使用。可以由 PNG / JPEG 字节、文件路径、ndarray 创建；ndarray 会编码为 PNG，传入文件或字节时保留原始编码。`to_png()` 返回保存的字节，`save()` 原样写入文件，`width()` / `height()` / `isNull()` 查看状态。
 
 ```python
 import os
@@ -1934,14 +1978,15 @@ from ansylab import Pixmap, ImageWidget, Label
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# 从文件创建
-pm = Pixmap(os.path.join(HERE, "icon.png"))
+# 从文件创建（项目可不带图标）
+icon = os.path.join(HERE, "icon.png")
+pm = Pixmap.fromFile(icon) if os.path.isfile(icon) else Pixmap()
 print(pm.width(), pm.height(), pm.isNull())
 
 # 从 ndarray 或 PNG 字节创建
 img = np.full((120, 280, 3), 200, dtype=np.uint8)
 pm2 = Pixmap(img)
-pm2.save(os.path.join(ansylab.data_root(), "out.png"))   # 写出 PNG
+# pm2.save(os.path.join(ansylab.data_root(), "out.png"))  # 可选，写出 PNG
 data = pm2.to_png()                 # PNG bytes，可塞进 ImageWidget / Label
 
 widget = ImageWidget(height=140)
@@ -1949,7 +1994,7 @@ widget.setPixmap(pm2)
 ansylab.root.addWidget(widget)
 
 label = Label("图标")
-label.setPixmap(Pixmap.fromFile(os.path.join(HERE, "icon.png")))
+label.setPixmap(pm2 if pm.isNull() else pm)
 ansylab.root.addWidget(label)
 ```
 
@@ -1961,9 +2006,9 @@ ansylab.root.addWidget(label)
 
 | 方法 | 说明 |
 |---|---|
-| `setVisible(True/False)`、`show()`、`hide()`、`isVisible()` | 显示 / 隐藏 |
+| `setVisible(True/False)`、`show()`、`hide()`、`isVisible()` | 显示 / 隐藏。`VideoWidget` 和 `ImageWidget` 用 `show(img)` 传图，用无参数的 `show()` 恢复显示 |
 | `setEnabled(True/False)`、`enable()`、`disable()`、`isEnabled()` | 启用 / 禁用（禁用后不响应操作） |
-| `setLabel(text)`、`label()` | 控件上方的可选标题；构造时传 `label=` 也可 |
+| `setLabel(text)`、`widget.label` | 设置 / 读取控件标题。`label` 是属性，标题的显示位置取决于控件类型 |
 | `setFixedWidth(w)`、`setFixedHeight(h)` | 固定宽 / 高 |
 | `setMinimumWidth(w)`、`setMaximumWidth(w)`、`setMinimumHeight(h)`、`setMaximumHeight(h)` | 分别设置最小 / 最大尺寸 |
 | `setFixedSize(w, h)`、`setMinimumSize(w, h)`、`setMaximumSize(w, h)` | 一次设置宽高 |
@@ -1975,14 +2020,14 @@ ansylab.root.addWidget(label)
 
 | 方法 | 说明 |
 |---|---|
-| `setSpacing(px)` | 子项间距，默认 6 |
+| `setSpacing(px)` | 子项间距，手机端单位为 dp。常规箱式布局默认 6 dp |
 | `setContentsMargins(left, top, right, bottom)` | 四边内边距 |
 | `count()` | 子项数量 |
 | `addStretch(k)`（VBox/HBox）或 `addStretch(row, col, ...)`（Grid） | 插入空白弹簧 |
 
 #### 5.3.2 信号与事件循环
 
-信号仿照 PyQt：`.connect(slot)` 注册槽函数，`.disconnect(slot)` 或 `.disconnect()` 取消。信号采用**轮询式派发**：`ansylab.sleep()`、`ansylab.running()`、`ansylab.exec_()`、`ansylab.process_events()` 会自动检查并调用槽函数。
+信号仿照 PyQt：`.connect(slot)` 注册槽函数，`.disconnect(slot)` 或 `.disconnect()` 取消。信号采用**轮询式派发**：`ansylab.sleep()`、`ansylab.running()`、`ansylab.exec_()`、`ansylab.process_events()` 会检查并调用槽函数。两次轮询之间的多次更新可能合并。同一控件的提交信号与 `submitted` 共用一个事件标记，建议选一种方式处理。
 
 ```python
 import ansylab
@@ -2031,7 +2076,7 @@ ansylab.exec_()        # 阻塞在这里自动派发信号；切页 / 返回时�
 | `Switch` | `toggled` | `(bool,)` |
 | `GroupBox`（可勾选） | `toggled` | `(bool,)` |
 | `Slider` | `valueChanged`、`sliderMoved` | `(float,)` |
-| `SpinBox` / `DoubleSpinBox` | `valueChanged` | `(float,)` |
+| `SpinBox` / `DoubleSpinBox` | `valueChanged` | 默认分别为 `(int,)` / `(float,)` |
 | `Dial` | `valueChanged` | `(float,)` |
 | `ComboBox` | `currentIndexChanged`、`currentTextChanged`、`activated` | `(int,)` / `(str,)` / `(int,)` |
 | `ListWidget` | `currentRowChanged`、`itemClicked` | `(int,)` / `(int,)` |
@@ -2052,9 +2097,21 @@ ansylab.exec_()        # 阻塞在这里自动派发信号；切页 / 返回时�
 | `VideoWidget` 只有一个 | 重复 `VideoWidget()` 返回同一实例；视频放进布局，用 `stretch=1` 占满剩余高度 |
 | 双摇杆 | 用 `HBoxLayout` 并排两个 `Joystick`，没有单独的 `DualJoystick` 控件 |
 | `RadioButton` 分组 | 同一容器（`GroupBox` / `Widget` / 根）内自动互斥；跨容器需要手动 `setGroup("组名")` |
-| `TabWidget` 页面 | `addTab()` 可直接传布局或控件；删除当前页会自动切到最后一个可用页 |
+| `TabWidget` 页面 | `addTab()` 可直接传布局或控件。删除当前页优先显示后续页，删除末页则回到前一页 |
 | `Plot` 与 `Sparkline` | `Plot` 最多 5 条曲线；`Sparkline` 固定只保留最近 60 点且只读 |
-| `TextEdit` / `TextBrowser` | 不设高度时按内容撑开；`max_height` 或 `setFixedHeight()` 限制高度并启用内部滚动 |
+| `TextEdit` / `TextBrowser` | 默认按内容撑开，使用 `max_height` 限制内容区高度并启用内部滚动 |
 | 异常退出提示 | 脚本异常会在界面上显示红色错误条和出错行，完整堆栈见 `logs/last_run.log` |
 | 网页控制 | 设置里开启「网页控制」后，同一套布局会自动在浏览器中渲染并可远程操作，脚本无需改代码 |
+
+## 6. 源码构建
+
+只写 Python 项目可直接下载 APK。修改 Android 宿主时，准备 JDK 17、Python 3.10、Android SDK 35、NDK `27.2.12479018` 和 CMake `3.22.1`。在 Android Studio 中指定 SDK，或设置 `ANDROID_HOME`。保留仓库的 [wheels](wheels/) 目录。首次构建需要下载 Gradle 和 Android 依赖。
+
+在项目根目录用 Windows PowerShell 运行
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
+
+macOS / Linux 使用 `./gradlew`。调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。调试签名无法直接覆盖正式版，建议使用独立测试设备。正式构建的本地签名配置见 [app/build.gradle.kts](app/build.gradle.kts)，仓库不包含发布密钥。
 

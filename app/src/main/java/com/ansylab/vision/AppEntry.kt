@@ -2,8 +2,11 @@ package com.ansylab.vision
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.io.IOException
 
 /**
  * 一个「程序」= files/apps/ 下的一个文件夹。
@@ -73,7 +76,7 @@ object AppRepository {
 
     /** 只编译入口检查语法，导入期间不会执行脚本中的设备操作。 */
     private fun validateEntry(file: File) {
-        val source = file.readBytes().decodeToString(throwOnInvalidSequence = true)
+        val source = file.readBytes().decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
         val builtins = com.chaquo.python.Python.getInstance().builtins
         builtins.callAttr("compile", source, file.name, "exec")?.close()
     }
@@ -129,25 +132,37 @@ object AppRepository {
         val doc = DocumentFile.fromTreeUri(context, uri) ?: return null
         val name = targetName ?: (doc.name ?: "app").trim().ifBlank { "app" }
         val dir = AppInstaller.install(root(context), sanitize(name), ::validateEntry) { staging ->
-            for (child in doc.listFiles()) {
-                if (!child.isFile) continue
-                val fileName = child.name ?: throw java.io.IOException("Cannot read document name")
-                // 只收程序需要的东西，避免把杂七杂八的图片/视频拷进来
-                val keep = fileName.equals("icon.png", true) ||
-                    fileName.endsWith(".py", true) ||
-                    fileName.endsWith(".onnx", true)
-                if (!keep) continue
-                val target = AppInstaller.child(staging, fileName)?.takeUnless { it.exists() }
-                    ?: throw java.io.IOException("Invalid or duplicate file")
-                val input = context.contentResolver.openInputStream(child.uri)
-                    ?: throw java.io.IOException("Cannot open $fileName")
-                val bytes = input.use { src -> target.outputStream().use { src.copyTo(it) } }
-                val length = child.length()
-                if (length > 0 && bytes != length) throw java.io.IOException("Incomplete file: $fileName")
-            }
+            val resolver = context.contentResolver
+            ProjectFolder.copyInto(staging, DocumentsContract.getTreeDocumentId(uri),
+                list = { id -> projectChildren(context, uri, id) },
+                open = { id -> resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(uri, id)) })
         } ?: return null
         Storage.markImported(context, dir.name)
         return toEntry(dir.name, dir)
+    }
+
+    // 一次查询取得每个子项的名称、类型和长度。读取失败时中止暂存，避免用不完整的项目覆盖旧版。
+    private fun projectChildren(ctx: Context, tree: Uri, parent: String): List<ProjectFolder.Entry> {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE)
+        return ctx.contentResolver.query(uri, columns, null, null, null)?.use { rows ->
+            if (rows.extras.getString(DocumentsContract.EXTRA_ERROR) != null) {
+                throw IOException("Cannot read project folder")
+            }
+            if (rows.extras.getBoolean(DocumentsContract.EXTRA_LOADING)) {
+                throw IOException("Project folder is still loading")
+            }
+            buildList {
+                while (rows.moveToNext()) {
+                    val id = rows.getString(0) ?: throw IOException("Missing document ID")
+                    val name = rows.getString(1) ?: throw IOException("Missing document name")
+                    val type = rows.getString(2) ?: throw IOException("Missing document type")
+                    add(ProjectFolder.Entry(id, name, type == Document.MIME_TYPE_DIR,
+                        if (rows.isNull(3)) null else rows.getLong(3)))
+                }
+            }
+        } ?: throw IOException("Cannot list project folder")
     }
 
     /** 从 content:// 里取文件名（压缩包名会拿它当程序名）。 */

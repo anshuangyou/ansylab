@@ -275,6 +275,14 @@ def _child_json(entry, bridge):
     return out
 
 
+def _widget_type(node):
+    """让用户自定义控件沿用最近的内置控件的网页渲染与操作。"""
+    for cls in type(node).__mro__:
+        if cls.__module__ == "ansylab":
+            return cls.__name__
+    return type(node).__name__
+
+
 def _describe(node, bridge=None):
     """把一个控件/布局对象连同子树转成网页要的 JSON（PyQt 布局树）。"""
     a = _app()
@@ -291,7 +299,7 @@ def _describe(node, bridge=None):
             "rowStretch": {str(k): int(v) for k, v in getattr(node, "_row_stretch", {}).items()},
             "children": [_child_json(c, bridge) for c in getattr(node, "children", [])],
         }
-    t = type(node).__name__
+    t = _widget_type(node)
     d = {"kind": "widget", "id": str(node.id), "type": t}
     try:
         d["label"] = str(bridge.widgetLabelOf(node.id)) if bridge is not None else ""
@@ -679,7 +687,7 @@ class WebServer:
         w = self.find(widget_id)
         if w is None:
             return False, "控件不存在"
-        t = type(w).__name__
+        t = _widget_type(w)
         try:
             if action == "set_joystick" and t == "Joystick":
                 return self._move_axis(w, value, control)

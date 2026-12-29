@@ -240,15 +240,18 @@ class Frame:
         return self._rgba
 
     def bgr(self, dst=None):
-        """转成 OpenCV 习惯的 BGR；传 dst 则零分配写入（dst 尺寸按转正后算）。"""
+        """转成 BGR。兼容的可写 uint8 数组可复用，尺寸按转正后算。"""
         with self._lock:
             src = self.rgba
             if self.rotation:
                 src = _rotate(src, self.rotation)
-            if dst is None:
-                return cv2.cvtColor(src, cv2.COLOR_RGBA2BGR)
-            cv2.cvtColor(src, cv2.COLOR_RGBA2BGR, dst=dst)
-            return dst
+            # OpenCV 遇到尺寸或类型不匹配时可能另分配输出，不能直接返回旧 dst。
+            # 支持行尾带填充的 ROI，跳列、负步长和只读数组改用新缓冲。
+            if (dst is not None and (dst.shape != (self.height, self.width, 3)
+                    or dst.dtype != np.uint8 or not dst.flags.writeable
+                    or dst.strides[1:] != (3, 1) or dst.strides[0] < self.width * 3)):
+                dst = None
+            return cv2.cvtColor(src, cv2.COLOR_RGBA2BGR, dst=dst)
 
     def close(self):
         with self._lock:
@@ -599,14 +602,11 @@ class Camera:
             frame.close()
 
     def read_into(self, dst=None, timeout_ms=2000):
-        """把下一帧 BGR 写进 dst（零分配）；dst 为 None 或尺寸不符时新建。"""
+        """把下一帧 BGR 写进 dst，缓冲不兼容时返回新数组。"""
         frame = self.frame(timeout_ms)
         if frame is None:
             return None
         try:
-            if (dst is None or dst.shape[0] != frame.height
-                    or dst.shape[1] != frame.width or dst.shape[2] != 3):
-                dst = np.empty((frame.height, frame.width, 3), dtype=np.uint8)
             return frame.bgr(dst)
         finally:
             frame.close()
@@ -736,27 +736,35 @@ _RESOURCES = {}
 _FRAMES = set()
 
 
+def _resource_key(obj):
+    # 派生的串口类仍共用 Android 的同一个连接。
+    return Serial if isinstance(obj, Serial) else type(obj)
+
+
 def _track(obj):
     """登记已打开的设备，同一类型只允许当前所有者关闭后端。"""
     obj._generation = _bound_generation()
-    _RESOURCES[type(obj)] = obj
+    _RESOURCES[_resource_key(obj)] = obj
 
 
 def _check_owner(obj):
     """已打开的旧对象不能读写被下一个会话接手的设备或推理缓冲。"""
     generation = getattr(obj, "_generation", None)
     if generation is None:
+        if isinstance(obj, Serial) and Serial in _RESOURCES:
+            raise RuntimeError("串口未打开，当前连接由其他对象持有")
         return
-    if generation != int(_Bridge.sessionGen()) or _RESOURCES.get(type(obj)) is not obj:
+    if generation != int(_Bridge.sessionGen()) or _RESOURCES.get(_resource_key(obj)) is not obj:
         raise RuntimeError("设备已关闭或已切换到其他会话")
 
 
 def _untrack(obj):
-    if _RESOURCES.get(type(obj)) is not obj:
+    key = _resource_key(obj)
+    if _RESOURCES.get(key) is not obj:
         return False
     if obj._generation != int(_Bridge.sessionGen()):
         return False
-    del _RESOURCES[type(obj)]
+    del _RESOURCES[key]
     return True
 
 
@@ -944,11 +952,24 @@ class _Node:
 
     # ---- 镜像树 ----
 
-    def _detach_mirror(self):
+    def _refresh_radio_groups(self):
+        # 整个布局可能在按钮创建后才挂到页面。遇到容器控件时停止，
+        # 里面的单选按钮仍归该容器所有，不随外层布局移动。
+        if isinstance(self, RadioButton):
+            self._apply_group()
+        elif isinstance(self, Layout):
+            for child in self.children:
+                node = child["node"]
+                if isinstance(node, (RadioButton, Layout)):
+                    node._refresh_radio_groups()
+
+    def _detach_mirror(self, *, regroup=True):
         p = self.parent
         if p is not None:
             p.children[:] = [c for c in p.children if c["node"] is not self]
             self.parent = None
+            if regroup:
+                self._refresh_radio_groups()
 
     def _attach_to(self, parent, stretch=0, row=-1, col=-1, rowSpan=1, colSpan=1, title="", index=None):
         if not isinstance(parent, _Node):
@@ -977,12 +998,13 @@ class _Node:
         if not ok:
             return False
         # Keep the existing mirror intact if Android refuses the move.
-        self._detach_mirror()
+        self._detach_mirror(regroup=False)
         if idx is None:
             parent.children.append(entry)
         else:
             parent.children.insert(idx, entry)
         self.parent = parent
+        self._refresh_radio_groups()
         return True
 
     def deleteLater(self):
@@ -994,7 +1016,7 @@ class _Node:
 
     def remove(self):
         _Bridge.widgetRemove(self.id)
-        self._detach_mirror()
+        self._detach_mirror(regroup=False)
         _forget_subtree(self)
 
     def _collect_subtree(self):
@@ -1035,7 +1057,7 @@ def _forget_subtree(node):
         for n in nodes:
             wid = getattr(n, "id", None)
             if wid:
-                web.forget_widget(wid, display=(type(n).__name__ == "VideoWidget"))
+                web.forget_widget(wid, display=isinstance(n, VideoWidget))
 
 
 # 兼容旧名
@@ -2005,31 +2027,32 @@ class RadioButton(Widget):
         if parent is not None:
             self._attach_initial(parent)
 
-    def _attach_to(self, parent, stretch=0, row=-1, col=-1, rowSpan=1, colSpan=1, title="", index=None):
-        ok = super()._attach_to(parent, stretch, row, col, rowSpan, colSpan, title, index)
-        if ok:
-            self._apply_group()
-        return ok
-
     def _owner_container(self):
         node = self.parent
-        while isinstance(node, Layout):
+        # 尚未挂入容器的布局各自成组，避免不同页面在构建时互相取消选中。
+        while isinstance(node, Layout) and node.parent is not None:
             node = node.parent
         return node
+
+    def _set_group_id(self, gid):
+        _Bridge.widgetSetStr(self.id, "group", gid)
+        if gid and self.isChecked():
+            # 初始选中或带着选中状态移入新组时，同样执行组内互斥。
+            _Bridge.widgetRadioCheck(self.id, True)
 
     def _apply_group(self):
         if not getattr(self, "_auto_group", True):
             return
         owner = self._owner_container()
-        gid = owner.id if owner is not None else "root"
-        _Bridge.widgetSetStr(self.id, "group", gid)
+        self._set_group_id(owner.id if owner is not None else "")
 
     def setGroup(self, group):
         """手动指定互斥组名；传空字符串恢复按容器自动分组。"""
         self._auto_group = not group
-        _Bridge.widgetSetStr(self.id, "group", "" if self._auto_group else str(group))
         if self._auto_group:
             self._apply_group()
+        else:
+            self._set_group_id(str(group))
 
     def isChecked(self):
         return bool(_Bridge.widgetBool(self.id))
@@ -3301,8 +3324,10 @@ class ImageWidget(Widget):
         self._imageBytes(b"")
         return self
 
-    # 旧 API 名字
-    show = setImage
+    def show(self, img=_UNSET):
+        if img is _UNSET:
+            return super().show()
+        return self.setImage(img)
 
 
 class Joystick(Widget):
@@ -3360,7 +3385,9 @@ class VideoWidget(Widget):
             elif isinstance(parent, Widget):
                 self._attach_to(parent)
 
-    def show(self, img):
+    def show(self, img=_UNSET):
+        if img is _UNSET:
+            return super().show()
         if img is not None and self is _display_widget:
             _present_frame(img)
 
@@ -3970,7 +3997,7 @@ def web(port=8080, token="", fps=15.0, quality=70):
     """启动网页服务：浏览器看画面 + 远程操作控件。
 
     返回的对象有：
-        .url     访问地址（含 ?t=token）
+        .url     访问地址。token 仅为兼容旧脚本保留，密码由应用设置管理。
         .ip      本机在局域网里的地址
         .stop()  关闭
         .publish(frame)  手动推一帧（一般不用，display.show() 会自动推）
@@ -4474,9 +4501,14 @@ class Serial:
             log("[ansylab] 串口打开失败: " + err)
         return err
 
+    def _owns_port(self):
+        # Android 只持有一个串口，旧对象不能误操作另一个设备的复位线。
+        return (self._opened and _RESOURCES.get(Serial) is self
+                and self._generation == int(_Bridge.sessionGen()))
+
     @property
     def is_open(self):
-        return bool(_Bridge.serialIsOpen())
+        return self._owns_port() and bool(_Bridge.serialIsOpen())
 
     @property
     def name(self):
@@ -4587,15 +4619,21 @@ class Serial:
     # ------------------------------------------------------- 控制线 / 流控
     def set_dtr(self, on):
         """设置 DTR 电平（不少开发板用它做复位）。返回空串表示成功。"""
+        if not self._owns_port():
+            return "串口没打开"
         return str(_Bridge.serialSetDtr(bool(on)))
 
     def set_rts(self, on):
         """设置 RTS 电平。"""
+        if not self._owns_port():
+            return "串口没打开"
         return str(_Bridge.serialSetRts(bool(on)))
 
     @property
     def ctrl_lines(self):
         """(dtr, rts) 当前电平；读不到返回 ()。"""
+        if not self._owns_port():
+            return ()
         raw = str(_Bridge.serialCtrlLines())
         if not raw:
             return ()

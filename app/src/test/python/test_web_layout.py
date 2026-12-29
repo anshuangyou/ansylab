@@ -15,6 +15,48 @@ class WebLayoutTest(unittest.TestCase):
         self.app, self.bridge, self.web = fx.app, fx.bridge, fx.web
         self.srv = self.web.WebServer(self.app._widget_registry, self.bridge)
 
+    def test_subclasses_have_native_widget_types_and_live_web_actions(self):
+        a = self.app
+
+        class Panel(a.Widget):
+            pass
+
+        class ActionButton(a.PushButton):
+            pass
+
+        class FineTuning(a.DoubleSpinBox):
+            pass
+
+        panel = Panel()
+        layout = a.VBoxLayout(panel)
+        button = ActionButton("Start", parent=layout)
+        value = FineTuning(parent=layout, value=1.25)
+        a.root.addWidget(panel)
+        state = self.srv.widgets_json()["tree"]["children"][0]["node"]
+        self.assertEqual(state["type"], "Widget")
+        children = state["children"][0]["node"]["children"]
+        self.assertEqual(children[0]["node"]["type"], "PushButton")
+        self.assertEqual(children[0]["node"]["text"], "Start")
+        self.assertEqual(children[1]["node"]["type"], "DoubleSpinBox")
+        self.assertTrue(self.srv.apply(button.id, "click", 0)[0])
+        self.assertTrue(button.clicked)
+        self.assertTrue(self.srv.apply(value.id, "set_value", 2.5)[0])
+        self.assertEqual(value.value(), 2.5)
+        panel.disable()
+        self.assertFalse(self.srv.apply(button.id, "click", 0)[0])
+
+    def test_removing_video_subclass_clears_last_web_frame(self):
+        class Monitor(self.app.VideoWidget):
+            pass
+
+        self.app._web = self.srv
+        video = Monitor()
+        self.assertEqual(self.web._describe(video, self.bridge)["type"], "VideoWidget")
+        self.srv.bus._jpeg = b"previous frame"
+        video.remove()
+        self.assertIsNone(self.srv.bus._jpeg)
+        self.assertIsNone(self.app._display_widget)
+
     def test_inherited_state_and_hidden_pages(self):
         a = self.app
         tabs = a.TabWidget()
