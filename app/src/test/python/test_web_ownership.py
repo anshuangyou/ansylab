@@ -15,7 +15,7 @@ class ControlLifetimeTest(unittest.TestCase):
         self.module = self.fx.web
         self.bridge = self.fx.bridge
         self.bridge.widgetNew.side_effect = lambda kind: "pad"
-        self.pad = self.app.Joystick()
+        self.pad = self.app.Joystick(parent=self.app.root)
         self.server = self.app.web(port=0)
 
     def move(self, client, seq, phase, right=False):

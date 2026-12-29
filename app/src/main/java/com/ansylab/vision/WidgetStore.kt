@@ -202,9 +202,10 @@ object WidgetStore {
 
         // 左、右摇杆分别计时。零表示没有需要续期的远程输入。
         val remoteUntil = LongArray(2)
+        var inputEpoch = 0L
     }
 
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
     private val lock = Any()
     private val nodes = LinkedHashMap<String, Node>()
     private val seq = AtomicInteger(0)
@@ -240,18 +241,18 @@ object WidgetStore {
 
     private fun structuralChanged() {
         bump()
-        main.post { onChanged?.invoke() }
+        if (onChanged != null) main.post { onChanged?.invoke() }
     }
 
     private fun liveChanged(id: String) {
         bump()
-        main.post { onLiveChanged?.invoke(id) }
+        if (onLiveChanged != null) main.post { onLiveChanged?.invoke(id) }
     }
 
     private fun liveChangedMany(ids: Collection<String>) {
         if (ids.isEmpty()) return
         bump()
-        main.post { for (id in ids) onLiveChanged?.invoke(id) }
+        if (onLiveChanged != null) main.post { for (id in ids) onLiveChanged?.invoke(id) }
     }
 
     private fun nextId(prefix: String): String = prefix + seq.incrementAndGet()
@@ -346,11 +347,77 @@ object WidgetStore {
         return false
     }
 
+    // 按实际布局判断触摸和一次性事件。脚本仍可给暂未显示的控件设置属性。
+    private fun acceptsInputLocked(model: Model): Boolean {
+        var child: Node = model
+        while (child !== root) {
+            if (child is Model && (!child.visible || !child.enabled)) return false
+            val parent = nodes[child.parentId] ?: return false
+            if (parent is Model && parent.type == TYPE_GROUPBOX && parent.checkable && !parent.flag)
+                return false
+            val page = pageIndex(parent)
+            if (page != null && parent.children.getOrNull(page)?.id != child.id) return false
+            child = parent
+        }
+        return true
+    }
+
+    // 页面被移走或切到后台时，丢弃尚未被脚本消费的输入。再次显示也不能恢复旧方向。
+    private fun clearInputLocked(node: Node) {
+        if (node is Model) {
+            node.clicked = false
+            node.submitted = false
+            node.itemClicked = false
+            if (node.type == TYPE_JOYSTICK_1) {
+                node.inputEpoch++
+                writeAxis(node, 0f, 0f, false, false)
+                writeAxis(node, 0f, 0f, true, false)
+            }
+        }
+        for (child in node.children) nodes[child.id]?.let { clearInputLocked(it) }
+    }
+
+    private fun pageIndex(node: Node): Int? = when (node) {
+        is LayoutModel -> node.currentIndex.takeIf { node.type == LAYOUT_STACK }
+        is Model -> node.index.takeIf { node.type == TYPE_TABS || node.type == TYPE_STACKED }
+    }
+
+    private fun updatePageLocked(node: Node, index: Int) {
+        val current = pageIndex(node) ?: return
+        val safe = index.coerceIn(0, (node.children.size - 1).coerceAtLeast(0))
+        if (safe == current) return
+        node.children.getOrNull(current)?.let { nodes[it.id]?.let(::clearInputLocked) }
+        when (node) {
+            is LayoutModel -> node.currentIndex = safe
+            is Model -> node.index = safe
+        }
+    }
+
+    private fun unlinkLocked(parent: Node, childId: String): Boolean {
+        val at = parent.children.indexOfFirst { it.id == childId }
+        if (at < 0) return false
+        val page = pageIndex(parent)
+        parent.children.removeAt(at)
+        nodes[childId]?.let {
+            it.parentId = null
+            clearInputLocked(it)
+        }
+        if (page != null) {
+            // 当前页之前的页面被删除，仍显示原内容，避免把输入交给另一页。
+            val next = (if (at < page) page - 1 else page).coerceAtMost(parent.children.lastIndex)
+                .coerceAtLeast(0)
+            when (parent) {
+                is LayoutModel -> parent.currentIndex = next
+                is Model -> parent.index = next
+            }
+        }
+        return true
+    }
+
     /** 把节点从原父节点摘下（不删节点）。 */
     private fun detachLocked(node: Node) {
         val pid = node.parentId ?: return
-        nodes[pid]?.children?.removeAll { it.id == node.id && it.kind == node.kind }
-        node.parentId = null
+        nodes[pid]?.let { unlinkLocked(it, node.id) }
     }
 
     private fun makeChild(child: Node, stretch: Int, row: Int, col: Int, rowSpan: Int, colSpan: Int, title: String) =
@@ -388,7 +455,14 @@ object WidgetStore {
             if (isAncestor(child, parentId)) return false
             detachLocked(child)
             val at = index.coerceIn(0, parent.children.size)
+            val selected = pageIndex(parent)?.takeIf { parent.children.isNotEmpty() && at <= it }
             parent.children.add(at, makeChild(child, stretch, row, col, rowSpan, colSpan, title))
+            if (selected != null) {
+                when (parent) {
+                    is LayoutModel -> parent.currentIndex = selected + 1
+                    is Model -> parent.index = selected + 1
+                }
+            }
             child.parentId = parentId
         }
         structuralChanged()
@@ -435,11 +509,7 @@ object WidgetStore {
         var removed = false
         synchronized(lock) {
             val parent = nodes[parentId] ?: return false
-            val n = parent.children.size
-            parent.children.removeAll { it.id == childId }
-            removed = parent.children.size != n
-            val child = nodes[childId]
-            if (removed && child != null && child.parentId == parentId) child.parentId = null
+            removed = unlinkLocked(parent, childId)
         }
         if (removed) structuralChanged()
         return removed
@@ -480,6 +550,7 @@ object WidgetStore {
             }
             bumpLocked()
         }
+        if (onChanged == null) return
         if (Looper.myLooper() == Looper.getMainLooper()) onChanged?.invoke()
         else main.post { onChanged?.invoke() }
     }
@@ -510,13 +581,7 @@ object WidgetStore {
     fun setStackIndex(id: String, index: Int) {
         synchronized(lock) {
             val node = nodes[id] ?: return
-            val count = node.children.size
-            val safe = if (count <= 0) 0 else index.coerceIn(0, count - 1)
-            when (node) {
-                is LayoutModel -> node.currentIndex = safe
-                is Model -> node.index = safe
-            }
-            bumpLocked()
+            updatePageLocked(node, index)
         }
         liveChanged(id)
     }
@@ -580,6 +645,7 @@ object WidgetStore {
         synchronized(lock) {
             if (m.flag == v) return
             m.flag = v
+            if (m.type == TYPE_GROUPBOX && m.checkable && !v) clearInputLocked(m)
         }
         liveChanged(id)
     }
@@ -710,6 +776,7 @@ object WidgetStore {
                     if (m.checkable == value) return
                     m.checkable = value
                     if (!value) m.flag = false
+                    if (value && m.type == TYPE_GROUPBOX && !m.flag) clearInputLocked(m)
                 }
                 "readOnly" -> { if (m.readOnly == value) return; m.readOnly = value }
                 "inverted" -> { if (m.inverted == value) return; m.inverted = value }
@@ -738,6 +805,7 @@ object WidgetStore {
     fun setInputText(id: String, text: String) {
         val m = find(id) ?: return
         synchronized(lock) {
+            if (!acceptsInputLocked(m)) return
             if (m.text == text) return
             m.text = text
         }
@@ -748,6 +816,7 @@ object WidgetStore {
     fun setComboIndex(id: String, index: Int) {
         val m = find(id) ?: return
         synchronized(lock) {
+            if (!acceptsInputLocked(m)) return
             val list = m.items
             val clamped = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
             val text = list.getOrNull(clamped) ?: ""
@@ -761,13 +830,13 @@ object WidgetStore {
     fun markItemClicked(id: String) {
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
-            if (m.enabled && m.visible && m.type == TYPE_LIST) m.itemClicked = true
+            if (acceptsInputLocked(m) && m.type == TYPE_LIST) m.itemClicked = true
         }
     }
 
     fun takeItemClick(id: String): Boolean = synchronized(lock) {
         val m = nodes[id] as? Model ?: return false
-        val received = m.enabled && m.visible && m.type == TYPE_LIST && m.itemClicked
+        val received = acceptsInputLocked(m) && m.type == TYPE_LIST && m.itemClicked
         m.itemClicked = false
         received
     }
@@ -869,13 +938,7 @@ object WidgetStore {
                     if (nv == node.visible && ne == node.enabled) return
                     node.visible = nv
                     node.enabled = ne
-                    if (!node.enabled || !node.visible) {
-                        node.clicked = false
-                        node.submitted = false
-                        node.itemClicked = false
-                        writeAxis(node, 0f, 0f, false, false)
-                        writeAxis(node, 0f, 0f, true, false)
-                    }
+                    if (!node.enabled || !node.visible) clearInputLocked(node)
                     changed = true
                 }
                 is LayoutModel -> {
@@ -905,7 +968,7 @@ object WidgetStore {
     /** 按钮：读一次就把「被点过」标记清掉。 */
     fun takeClick(id: String): Boolean = synchronized(lock) {
         val m = nodes[id] as? Model ?: return false
-        val received = m.enabled && m.visible && m.clicked && m.type == TYPE_BUTTON
+        val received = acceptsInputLocked(m) && m.clicked && m.type == TYPE_BUTTON
         m.clicked = false
         received
     }
@@ -913,7 +976,7 @@ object WidgetStore {
     /** 输入框：读一次就把「点过确定」标记清掉。 */
     fun takeSubmit(id: String): Boolean = synchronized(lock) {
         val m = nodes[id] as? Model ?: return false
-        val received = m.enabled && m.visible && m.submitted
+        val received = acceptsInputLocked(m) && m.submitted
         m.submitted = false
         received
     }
@@ -969,6 +1032,7 @@ object WidgetStore {
     fun setNumber(id: String, v: Double) {
         val m = find(id) ?: return
         synchronized(lock) {
+            if (!acceptsInputLocked(m)) return
             if (m.number == v) return
             m.number = v
             bumpLocked()
@@ -978,8 +1042,10 @@ object WidgetStore {
     fun setFlag(id: String, v: Boolean) {
         val m = find(id) ?: return
         synchronized(lock) {
+            if (!acceptsInputLocked(m)) return
             if (m.flag == v) return
             m.flag = v
+            if (m.type == TYPE_GROUPBOX && m.checkable && !v) clearInputLocked(m)
             bumpLocked()
         }
     }
@@ -988,7 +1054,7 @@ object WidgetStore {
         var toggle = false
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
-            if (m.enabled && m.visible && m.type == TYPE_BUTTON) {
+            if (acceptsInputLocked(m) && m.type == TYPE_BUTTON) {
                 m.clicked = true
                 // 可勾选按钮：每点一次翻转选中状态
                 if (m.checkable) {
@@ -1004,7 +1070,7 @@ object WidgetStore {
     fun markSubmitted(id: String) {
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
-            if (m.enabled && m.visible) m.submitted = true
+            if (acceptsInputLocked(m)) m.submitted = true
         }
     }
 
@@ -1031,6 +1097,11 @@ object WidgetStore {
             }
         }
         if (changed) notifyAxis(m.id)
+    }
+
+    /** 即使切走又切回时没有收到网页请求，旧的按住事件也不能恢复摇杆方向。 */
+    fun joystickEpoch(id: String): Long = synchronized(lock) {
+        (nodes[id] as? Model)?.inputEpoch ?: -1L
     }
 
     fun expireJoystick(id: String) {
@@ -1065,7 +1136,7 @@ object WidgetStore {
     fun setJoystick(id: String, x: Float, y: Float, second: Boolean) {
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
-            if (!m.enabled || !m.visible) return
+            if (!acceptsInputLocked(m)) return
             writeAxis(m, x, y, second, false)
             bumpLocked()
         }
@@ -1073,14 +1144,14 @@ object WidgetStore {
 
     private fun notifyAxis(id: String) {
         bump()
-        main.post { onLiveChanged?.invoke(id) }
+        if (onLiveChanged != null) main.post { onLiveChanged?.invoke(id) }
     }
 
     /** 只有远程输入需要保活。脚本设置的坐标保持原有语义。 */
     fun setJoystickLive(id: String, x: Float, y: Float, second: Boolean, remote: Boolean = true) {
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
-            if (remote && (!m.enabled || !m.visible)) return
+            if (remote && !acceptsInputLocked(m)) return
             if (!x.isFinite() || !y.isFinite()) return
             writeAxis(m, x.coerceIn(-1f, 1f), y.coerceIn(-1f, 1f), second, remote)
         }

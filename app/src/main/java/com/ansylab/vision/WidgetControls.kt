@@ -13,7 +13,43 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
+import kotlin.math.round
 import kotlin.math.sin
+
+/** 垂直轨道从底部指向顶部，start 可以大于 end。 */
+internal fun sliderRatio(pos: Float, start: Float, end: Float, inverted: Boolean): Double? {
+    if (start == end || !pos.isFinite()) return null
+    val ratio = ((pos - start).toDouble() / (end - start)).coerceIn(0.0, 1.0)
+    return if (inverted) 1.0 - ratio else ratio
+}
+
+/** 保留每次拖动未满一个步长的余量。只在输出时吸附到步长。 */
+internal class DialDrag {
+    private var raw = 0.0
+
+    fun start(value: Double) { raw = value }
+
+    fun move(deltaDegrees: Double, min: Double, max: Double, step: Double, wrapping: Boolean): Double {
+        val span = max - min
+        if (span <= 0.0 || !span.isFinite() || !deltaDegrees.isFinite()) return min
+        raw += deltaDegrees / 270.0 * span
+        if (!wrapping) raw = raw.coerceIn(min, max)
+        if (step <= 0.0 || !step.isFinite()) {
+            if (wrapping && raw !in min..max) raw = min + ((raw - min) % span + span) % span
+            return raw
+        }
+        // 端点也可选。超过最后一格才环绕，避免最大值直接跳回最小值。
+        val steps = round(span / step).coerceAtLeast(1.0)
+        var index = ((raw - min) / step).roundToLong().toDouble()
+        if (wrapping) {
+            val count = steps + 1
+            val normalized = (index % count + count) % count
+            raw += (normalized - index) * step
+            index = normalized
+        }
+        return (min + index * step).coerceIn(min, max)
+    }
+}
 
 /**
  * 自绘滑块（水平 / 垂直）。替代系统 SeekBar：支持浮点范围、步进和两种方向。
@@ -29,6 +65,7 @@ class FastSliderView @JvmOverloads constructor(
     var stepValue: Double = 1.0
     var vertical: Boolean = false
         set(value) {
+            if (field == value) return
             field = value
             requestLayout()
             invalidate()
@@ -42,7 +79,7 @@ class FastSliderView @JvmOverloads constructor(
 
     var value: Double = 0.0
         set(v) {
-            val c = v.coerceIn(minValue, maxValue.coerceAtMost(maxValue))
+            val c = v.coerceIn(minValue, maxValue.coerceAtLeast(minValue))
             if (field == c) return
             field = c
             invalidate()
@@ -131,10 +168,8 @@ class FastSliderView @JvmOverloads constructor(
         if (!isEnabled) return
         val s = trackStart()
         val e = trackEnd()
-        val span = e - s
-        if (span <= 0f) return
-        val t0 = ((pos - s) / span).coerceIn(0f, 1f)
-        val t = if (inverted) 1f - t0 else t0
+        if ((if (vertical) s <= e else e <= s) || maxValue <= minValue) return
+        val t = sliderRatio(pos, s, e, inverted) ?: return
         var v = minValue + t * (maxValue - minValue)
         if (stepValue > 0) {
             v = minValue + ((v - minValue) / stepValue).roundToLong() * stepValue
@@ -198,7 +233,7 @@ class DialView @JvmOverloads constructor(
         }
     var value: Double = 0.0
         set(v) {
-            val c = v.coerceIn(minValue, maxValue)
+            val c = v.coerceIn(minValue, maxValue.coerceAtLeast(minValue))
             if (field == c) return
             field = c
             invalidate()
@@ -239,6 +274,7 @@ class DialView @JvmOverloads constructor(
     /** 拖动中：记录上一次的原始角度（屏幕坐标系，0°=右，顺时针增大）。 */
     private var dragging = false
     private var lastAngle = 0f
+    private val drag = DialDrag()
 
     private fun dp(v: Float) = v * density
 
@@ -308,19 +344,8 @@ class DialView @JvmOverloads constructor(
     }
 
     /** 找出距离当前值最近的等效角度（把当前值换算成 135°~405°）。 */
-    private fun applySnapped(v: Double) {
-        if (!v.isFinite()) return
-        val span = maxValue - minValue
-        if (span <= 0.0) return
-        var next = v
-        if (stepValue > 0) next = minValue + ((next - minValue) / stepValue).roundToLong() * stepValue
-        if (wrapping) {
-            var rel = (next - minValue) % span
-            if (rel < 0) rel += span
-            next = minValue + rel
-        } else {
-            next = next.coerceIn(minValue, maxValue)
-        }
+    private fun applyAngle(delta: Double) {
+        val next = drag.move(delta, minValue, maxValue, stepValue, wrapping)
         if (next != value) {
             value = next
             onValueChanged?.invoke(next)
@@ -332,10 +357,11 @@ class DialView @JvmOverloads constructor(
         lastAngle = deg
         dragging = true
         // 按在底部缺口（45°~135°）里：不改变当前值，只作为后续相对拖动的起点
-        if (deg in 45f..135f) return
-        val mapped = if (deg < 45f) deg + 360f else deg
+        if (deg > 45f && deg < 135f) return
+        val mapped = if (deg <= 45f) deg + 360f else deg
         val ratio = ((mapped - 135f) / 270f).coerceIn(0f, 1f)
-        applySnapped(minValue + ratio * (maxValue - minValue))
+        drag.start(minValue + ratio * (maxValue - minValue))
+        applyAngle(0.0)
     }
 
     private fun setFromMove(x: Float, y: Float) {
@@ -346,10 +372,7 @@ class DialView @JvmOverloads constructor(
         while (delta > 180f) delta -= 360f
         while (delta < -180f) delta += 360f
         lastAngle = deg
-        if (kotlin.math.abs(delta) < 0.05f) return
-        val span = maxValue - minValue
-        if (span <= 0.0) return
-        applySnapped(value + delta / 270.0 * span)
+        applyAngle(delta.toDouble())
     }
 
     private fun setFromTouch(x: Float, y: Float) {
@@ -369,9 +392,10 @@ class DialView @JvmOverloads constructor(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                drag.start(value)
                 val dx = event.x - rect.centerX()
                 val dy = event.y - rect.centerY()
-                if (hypot(dx.toDouble(), dy.toDouble()) < min(width, height) * 0.03) {
+                if (hypot(dx.toDouble(), dy.toDouble()) < min(width, height) * 0.06) {
                     // 按在圆心上：等价于按住当前值开始相对拖动
                     dragging = true
                     lastAngle = angleFor(ratio())

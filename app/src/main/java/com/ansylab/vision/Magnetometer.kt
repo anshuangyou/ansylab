@@ -19,6 +19,27 @@ import kotlin.math.hypot
  */
 object Magnetometer {
 
+    /** 加速度计只负责倾斜补偿，不能单独构成磁力计。 */
+    internal class Channels<T : Any>(calibrated: T?, raw: T?, private val accel: T?) {
+        private val fields = listOfNotNull(calibrated, raw)
+
+        fun available(): List<T> = if (fields.isEmpty()) emptyList() else fields + listOfNotNull(accel)
+
+        fun register(subscribe: (T) -> Boolean): Boolean {
+            var registered = false
+            // 两个磁场通道均应尝试注册，原始值与系统校准值各有用途。
+            for (field in fields) if (subscribe(field)) registered = true
+            if (registered && accel != null) subscribe(accel)
+            return registered
+        }
+    }
+
+    private fun channels(sm: SensorManager) = Channels(
+        sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD),
+        sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED),
+        sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    )
+
     private var manager: SensorManager? = null
     private var listener: SensorEventListener? = null
 
@@ -52,12 +73,12 @@ object Magnetometer {
         val sm = ctx.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
             ?: return fail("没有 SensorManager")
 
-        val calSensor = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
-        val rawSensor = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED)
-        val accSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        if (calSensor == null && rawSensor == null) {
-            return fail("本机没有磁力计")
+        val sensors = try {
+            channels(sm)
+        } catch (e: RuntimeException) {
+            return fail("磁力计查询失败: ${e.message ?: e.javaClass.simpleName}")
         }
+        if (sensors.available().isEmpty()) return fail("本机没有磁力计")
 
         val l = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
@@ -66,9 +87,10 @@ object Magnetometer {
                     when (event.sensor.type) {
                         Sensor.TYPE_MAGNETIC_FIELD -> {
                             calMag = event.values.copyOf(3)
-                            accuracy = maxOf(accuracy, event.accuracy)
+                            accuracy = event.accuracy
                         }
                         Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED -> {
+                            if (calMag == null) accuracy = event.accuracy
                             if (event.values.size >= 6) {
                                 rawMag = floatArrayOf(event.values[0], event.values[1], event.values[2])
                                 magBias = floatArrayOf(event.values[3], event.values[4], event.values[5])
@@ -100,15 +122,14 @@ object Magnetometer {
             accel = null
             accuracy = 0
         }
-        var registered = false
-        try {
-            if (calSensor != null) registered = sm.registerListener(l, calSensor, periodUs) || registered
-            if (rawSensor != null) registered = sm.registerListener(l, rawSensor, periodUs) || registered
-            if (accSensor != null) registered = sm.registerListener(l, accSensor, periodUs) || registered
+        val registered = try {
+            sensors.register { sm.registerListener(l, it, periodUs) }
         } catch (e: RuntimeException) {
             return fail("注册失败: ${e.message ?: e.javaClass.simpleName}")
         }
-        if (!registered) return fail("磁力计注册失败")
+        if (!registered) {
+            return fail("磁力计注册失败")
+        }
 
         lastError = ""
         running = true
@@ -142,7 +163,7 @@ object Magnetometer {
     }
 
     /** 写入硬铁偏移和软铁比例；只影响对外读数（原始值不受影响）。 */
-    fun setCalibration(ox: Float, oy: Float, oz: Float, sx: Float, sy: Float, sz: Float) {
+    fun setCalibration(ox: Float, oy: Float, oz: Float, sx: Float, sy: Float, sz: Float) = synchronized(lock) {
         offX = ox; offY = oy; offZ = oz
         scaleX = if (sx > 0f) sx else 1f
         scaleY = if (sy > 0f) sy else 1f
@@ -150,7 +171,7 @@ object Magnetometer {
         customCalibration = true
     }
 
-    fun resetCalibration() {
+    fun resetCalibration() = synchronized(lock) {
         offX = 0f; offY = 0f; offZ = 0f
         scaleX = 1f; scaleY = 1f; scaleZ = 1f
         customCalibration = false
@@ -227,16 +248,15 @@ object Magnetometer {
     /** 本机磁力计情况，设置页/自检用。 */
     fun available(ctx: Context): String {
         val sm = ctx.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-            ?: return "没有 SensorManager"
-        val parts = ArrayList<String>()
-        for (type in listOf(
-            Sensor.TYPE_MAGNETIC_FIELD, Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED,
-            Sensor.TYPE_ACCELEROMETER
-        )) {
-            val s = sm.getDefaultSensor(type) ?: continue
-            val hz = if (s.minDelay > 0) 1_000_000 / s.minDelay else 0
-            parts.add("${s.name}@${hz}Hz")
+            ?: return ""
+        val sensors = try {
+            channels(sm).available()
+        } catch (_: RuntimeException) {
+            return ""
         }
-        return if (parts.isEmpty()) "" else parts.joinToString("\n")
+        return sensors.joinToString("\n") { s ->
+            val hz = if (s.minDelay > 0) 1_000_000 / s.minDelay else 0
+            "${s.name}@${hz}Hz"
+        }
     }
 }

@@ -11,6 +11,8 @@ import java.security.MessageDigest
 internal object BundledScript {
     // 首次支持升级前的 v1.7 内置入口。后续版本在成功安装时记录新的指纹。
     val original = mapOf(
+        // widget 在 v1.7 到 v1.9 使用相同的入口，之前未参与自动升级。
+        "widget" to "39fb4a28c58d9136bbccf50e44eb1455049a53c6f06b24643e17aabaa2a41ce4",
         "yolo" to "86372452f236160d98b3dda6291ecd18f414545db48834add590763f230a90ed",
         "serial" to "c095e96cb3193c080209f37430961eeb0a879711a57365652a16798ef3898cb6",
         "imu" to "29baaa37e7b41155ecd62d4cb6cd2176309a2d3cd76bf85196e543bc15310bc7"

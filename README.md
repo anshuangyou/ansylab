@@ -4,7 +4,14 @@
 
 [下载正式签名 APK](https://github.com/anshuangyou/ansylab/releases/latest) · [快速开始](#3-快速开始) · [Python API](#7-python-api) · [模型要求](#8-模型要求)
 
-**[v1.9 正式版](https://github.com/anshuangyou/ansylab/releases/tag/v1.9) · 相机自动选档与 YOLO 帧率设置**
+**[v1.10 正式版](https://github.com/anshuangyou/ansylab/releases/tag/v1.10) · 自定义界面布局和磁力计**
+
+- 打开内置 `widget` 示例，查看布局、标签页和控件回调。新脚本可用 `VBoxLayout`、`GridLayout` 等组织界面。旧工厂函数仍可使用，`region` 参数不再决定分区。画面缩放改由 `VideoWidget.setScaleMode()` 设置。
+- 手机和网页切换标签页、禁用分组或隐藏控件时，摇杆回中，已失效的点击不会带到下一页。重新操作摇杆时请松开后再按。
+- 通过 `ansylab.magnetometer_available()` 检查磁力计。设备支持时可读取三轴磁场和强度，磁航向角和磁倾角还需要加速度计数据。参见 [磁力计 API](#761-磁力计独立接口)。
+- 修复垂直滑块无法拖动、旋钮慢拖不响应、串口同秒保存覆盖文件等问题。版本号为 27，使用与 v1.9 相同的正式签名。
+
+**[v1.9](https://github.com/anshuangyou/ansylab/releases/tag/v1.9) · 相机自动选档与 YOLO 帧率设置**
 
 内置 `yolo` 把分辨率和帧率分开设置。先选后置主摄和取景分辨率（如 1920×1080），再选目标帧率（如 60）。切换帧率不会改分辨率。切换镜头或尺寸时优先保留仍可用的目标。帧率列表只显示当前尺寸可选的数值和适用的「系统默认」。普通分析、预览、高速会话由相机自动选择。
 
@@ -774,7 +781,7 @@ if not err:
     mag.strength       # |B| 磁场总强度，μT（地表约 25~65）
     mag.heading        # 磁航向角 0~360°，正北为 0、顺时针增大（需加速度计，拿不到为 nan）
     mag.inclination    # 磁倾角（°），向下为正
-    mag.raw            # 未校准原始磁场 (x, y, z)
+    mag.raw            # 优先返回未校准读数，缺少对应通道时返回系统校准值
     mag.bias           # 系统估计的硬铁偏置 (x, y, z)
     mag.accuracy       # 0~3（0=不可信 3=高）
     mag.read()         # 一次取全部：dict(field/raw/strength/heading/inclination/accuracy)
@@ -783,14 +790,23 @@ mag.close()            # 或 mag.stop() / mag.disable()
 ansylab.magnetometer_available()   # 本机磁力计/加速度计名称与最大采样率，没有时返回空串
 ```
 
-校准（在远离铁磁物体处绕 8 字或各方向转一圈，收集样本）：
+校准时请远离铁磁物体，绕三个轴转动手机，使每个轴都有变化。单轴无变化或样本包含非有限值时，`compute_calibration()` 会抛出 `ValueError`。
 
 ```python
-samples = []
-# ...循环里收集 samples.append(mag.raw)...
-offset, scale = ansylab.Magnetometer.compute_calibration(samples)
-mag.set_calibration(offset, scale)    # 硬铁偏移 + 软铁比例，立即生效
-mag.reset_calibration()               # 清除自定义校准
+with ansylab.Magnetometer() as mag:
+    err = mag.start(rate_hz=50)
+    if err:
+        raise RuntimeError(err)
+    samples = []
+    for _ in range(500):
+        field = mag.raw
+        if field:
+            samples.append(field)
+        ansylab.sleep(0.02)
+    offset, scale = mag.compute_calibration(samples)
+    mag.set_calibration(offset, scale)
+    print(mag.read())
+    # 如需恢复系统校准，可调用 mag.reset_calibration()
 ```
 
 | 要点 | 说明 |
@@ -799,7 +815,7 @@ mag.reset_calibration()               # 清除自定义校准
 | 航向角 | 用加速度计做倾斜补偿，手机不必绝对水平；需要加速度计可用 |
 | `raw` 与 `field` | `raw` 是未校准传感器原始值；默认 `field` 取系统校准后的磁场，调用 `set_calibration()` 后 `field` 改为「`raw` 叠加用户校准参数」，`reset_calibration()` 恢复默认 |
 | 校准样本 | `Magnetometer.compute_calibration(samples)` 的样本取自 `mag.raw`，与 `set_calibration` 配套 |
-| 自动释放 | 退出程序页时运行时统一调用 `magStop()`，不会残留占用 |
+| 自动释放 | 脚本结束时停止采集并重置自定义校准，下一个脚本从系统校准开始 |
 
 ### 7.7 串口
 
@@ -1238,7 +1254,7 @@ python tools/model_convert/convert.py runs/detect/train/weights/best.pt \
 | `apps/widget` | 全部布局、控件与信号演示（4 个标签页） |
 | `apps/imu` | 姿态曲线：加速度 / 角速度 / 欧拉角，固定量程 + 10 秒窗口，可调采样率、暂停清零、导出 CSV |
 
-四个内置程序来自 `assets/demo/`。`mouse` 需要自行导入。升级时会检查 `serial`、`yolo` 和 `imu` 的入口文件指纹。只有仍与已知原版一致的 `main.py` 才会自动更新，现有模型、命令和设置保持原样。
+四个内置程序来自 `assets/demo/`。`mouse` 需要自行导入。升级时会检查 `serial`、`yolo`、`imu` 和 `widget` 的入口文件指纹。只有仍与已知原版一致的 `main.py` 才会自动更新，现有模型、命令和设置保持原样。
 
 旧版首次复制曾中断的 `yolo` 示例可能缺少模型。升级时会检查安装记录、入口及其余文件。符合原版特征且缺少 `yolov8n.onnx` 时会补齐一次。旧版没有单独记录模型删除操作，因此手动只删过原版模型的目录也可能触发此次补齐。删除整个示例或其入口后不会自动恢复。
 
@@ -1299,7 +1315,7 @@ python -m unittest discover -s app/src/test/python -p "test_serial_demo.py" -v
 | NPU 性能模式固定 burst | 不提供降频选项 |
 | 模型须整图可接管 | 见第 8 节；分段会导致 HTP 执行失败 |
 | 无 context 缓存 | 每次启动重新编译图，1.5–6 秒 |
-| APK 体积 | v1.9 正式版约 142 MiB，包含 Python 环境、QNN 运行库及内置模型 |
+| APK 体积 | v1.10 正式版约 142 MiB，包含 Python 环境、QNN 运行库及内置模型 |
 | NPU 机型覆盖 | SM8350（V68）、SM8550（V73）、SM8650（V75）和 SM8750（V79）的实测记录见页首。其他机型和自定义模型需单独验证 |
 
 ---

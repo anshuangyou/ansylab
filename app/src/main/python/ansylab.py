@@ -146,9 +146,13 @@ def running():
     循环里若有 connect 过槽函数的信号，会顺带派发已触发的信号。
     """
     try:
+        if _Bridge.shouldStop() or int(_Bridge.sessionGen()) != _bound_generation():
+            return False
         if _poll_owners:
             process_events()
-        return not _Bridge.shouldStop() and int(_Bridge.sessionGen()) == _bound_generation()
+            # A slot may itself request a stop or launch another program.
+            return not _Bridge.shouldStop() and int(_Bridge.sessionGen()) == _bound_generation()
+        return True
     except Exception:
         return False
 
@@ -893,6 +897,8 @@ class _Signal:
             self._slots.clear()
         elif slot in self._slots:
             self._slots.remove(slot)
+        if not any(sig._slots for sig in self._owner._signals.values()):
+            _poll_owners.discard(self._owner)
 
     def emit(self, *args):
         for slot in list(self._slots):
@@ -949,21 +955,24 @@ class _Node:
         rs = max(1, int(rowSpan))
         cs = max(1, int(colSpan))
         title_s = str(title or "")
-        self._detach_mirror()
         entry = {
             "node": self, "stretch": stretch_i, "row": row_i, "col": col_i,
             "rowSpan": rs, "colSpan": cs, "title": title_s,
         }
         if index is None:
-            parent.children.append(entry)
+            idx = None
             ok = _Bridge.nodeAdd(parent.id, self.id, stretch_i, row_i, col_i, rs, cs, title_s)
         else:
             idx = max(0, min(int(index), len(parent.children)))
-            parent.children.insert(idx, entry)
             ok = _Bridge.nodeInsert(parent.id, idx, self.id, stretch_i, row_i, col_i, rs, cs, title_s)
         if not ok:
-            parent.children[:] = [c for c in parent.children if c["node"] is not self]
             return False
+        # Keep the existing mirror intact if Android refuses the move.
+        self._detach_mirror()
+        if idx is None:
+            parent.children.append(entry)
+        else:
+            parent.children.insert(idx, entry)
         self.parent = parent
         return True
 
@@ -1040,7 +1049,7 @@ class Widget(_Node):
         if isinstance(parent, Layout):
             parent.addWidget(self)
         elif isinstance(parent, Widget):
-            parent._attach_to(self)
+            self._attach_to(parent)
         else:
             raise TypeError("parent 必须是布局或容器控件")
 
@@ -1380,8 +1389,7 @@ class FormLayout(Layout):
         if isinstance(label, Label):
             title = label.text()
             # 取出文字即可，临时 Label 节点不再挂到界面
-            _Bridge.widgetRemove(label.id)
-            label._detach_mirror()
+            label.remove()
         else:
             title = str(label)
         if not isinstance(field, _Node):
@@ -1395,8 +1403,7 @@ class FormLayout(Layout):
         else:
             if isinstance(label, Label):
                 title = label.text()
-                _Bridge.widgetRemove(label.id)
-                label._detach_mirror()
+                label.remove()
             else:
                 title = str(label)
             item = field
@@ -1577,7 +1584,6 @@ class TabWidget(Widget):
         page = self.children[idx]["node"]
         _Bridge.nodeRemove(self.id, page.id)
         page._detach_mirror()
-        _forget_subtree(page)
         if self.currentIndex() >= len(self.children) and self.children:
             self.setCurrentIndex(len(self.children) - 1)
 
@@ -1668,7 +1674,6 @@ class StackedWidget(Widget):
             if c["node"] is widget:
                 _Bridge.nodeRemove(self.id, widget.id)
                 widget._detach_mirror()
-                _forget_subtree(widget)
                 if self.currentIndex() >= len(self.children) and self.children:
                     self.setCurrentIndex(len(self.children) - 1)
                 return
@@ -4178,7 +4183,7 @@ class Magnetometer:
 
     @property
     def raw(self):
-        """未校准的原始磁场 (x, y, z)，单位 μT。"""
+        """原始磁场 (x, y, z)，单位 μT。无原始通道时退回系统校准值。"""
         return tuple(float(v) for v in _Bridge.magRaw())
 
     @property
@@ -4214,10 +4219,11 @@ class Magnetometer:
 
     def read(self):
         """一次取全部读数，返回 dict（字段：field/raw/strength/heading/inclination/accuracy）。"""
+        field = self.field
         return {
-            "field": self.field,
+            "field": field,
             "raw": self.raw,
-            "strength": self.strength,
+            "strength": math.hypot(*field) if len(field) == 3 else 0.0,
             "heading": self.heading,
             "inclination": self.inclination,
             "accuracy": self.accuracy,
@@ -4228,7 +4234,10 @@ class Magnetometer:
         off = list(offset) + [0.0, 0.0, 0.0]
         sc = list(scale) + [1.0, 1.0, 1.0]
         ox, oy, oz = (float(x) for x in off[:3])
-        sx, sy, sz = (float(x) if float(x) > 0 else 1.0 for x in sc[:3])
+        sx, sy, sz = (float(x) for x in sc[:3])
+        if not all(math.isfinite(v) and abs(v) <= 3.4028234663852886e38
+                   for v in (ox, oy, oz, sx, sy, sz)) or min(sx, sy, sz) <= 0:
+            raise ValueError("磁力计校准参数必须为有限数，比例必须大于 0")
         _Bridge.magSetCalibration(ox, oy, oz, sx, sy, sz)
         self._off = (ox, oy, oz)
         self._sc = (sx, sy, sz)
@@ -4250,20 +4259,19 @@ class Magnetometer:
         """根据一圈旋转收集到的磁场样本计算硬铁偏移与软铁比例。
 
         samples: [(x, y, z), ...]
-        返回 (offset, scale)，可直接传给 set_calibration()。
+        三个轴都需要有变化。返回 (offset, scale)，可直接传给 set_calibration()。
         """
         pts = [tuple(float(v) for v in s[:3]) for s in samples if len(s) >= 3]
         if len(pts) < 2:
             raise ValueError("至少需要两个样本")
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        zs = [p[2] for p in pts]
-        off = ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, (min(zs) + max(zs)) / 2.0)
-        rx = max(1e-6, (max(xs) - min(xs)) / 2.0)
-        ry = max(1e-6, (max(ys) - min(ys)) / 2.0)
-        rz = max(1e-6, (max(zs) - min(zs)) / 2.0)
-        avg = (rx + ry + rz) / 3.0
-        return off, (avg / rx, avg / ry, avg / rz)
+        if not all(math.isfinite(v) for point in pts for v in point):
+            raise ValueError("磁力计校准样本含非有限数")
+        bounds = [(min(axis), max(axis)) for axis in zip(*pts)]
+        radii = [(hi - lo) / 2.0 for lo, hi in bounds]
+        if not all(math.isfinite(r) and r > 1e-6 for r in radii):
+            raise ValueError("请绕三个轴充分转动手机，重新采集磁力计样本")
+        avg = sum(radii) / 3.0
+        return tuple(lo + r for (lo, _), r in zip(bounds, radii)), tuple(avg / r for r in radii)
 
     def close(self):
         if _untrack(self):

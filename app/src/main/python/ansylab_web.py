@@ -212,7 +212,8 @@ def _widget_props(node, t, bridge, a):
         return dict(index=int(node.currentIndex()), items=list(node.items()),
                     text=str(node.currentText()))
     if t == "ListWidget":
-        return dict(index=int(node.currentRow()), items=list(node.items()))
+        return dict(index=int(node.currentRow()), items=list(node.items()),
+                    maxHeight=int(bridge.widgetInt(wid, "maxHeight")))
     if t == "TableWidget":
         return dict(rows=int(node.rowCount()), cols=int(node.columnCount()),
                     header=list(node.horizontalHeaderLabels()),
@@ -299,6 +300,27 @@ def _describe(node, bridge=None):
     if t in ("TabWidget", "StackedWidget"):
         d["currentIndex"] = _as_int(bridge.nodeIndex(node.id)) if bridge is not None else 0
     return d
+
+
+def _available(node):
+    """Check live state again when an event arrives after a page change."""
+    while node is not None:
+        if getattr(node, "_kind", "widget") != "layout" and not (node.enabled and node.visible):
+            return False
+        parent = getattr(node, "parent", None)
+        if parent is None:
+            # Detached pages retain their controls for re-use, but cannot take input.
+            return not hasattr(node, "parent") or node.id == "root"
+        kind = getattr(parent, "NODE_TYPE", None)
+        if kind == "groupbox" and not parent.isChecked():
+            return False
+        if kind in ("tabs", "stack", "stacked"):
+            idx = parent.currentIndex()
+            children = parent.children
+            if not (0 <= idx < len(children) and children[idx]["node"] is node):
+                return False
+        node = parent
+    return True
 
 
 def _downsample(rows, limit):
@@ -590,10 +612,20 @@ class WebServer:
             if self._stop.is_set() or self.find(w.id) is not w:
                 return False, "控件不可用"
             key = (w.id, second)
-            owner, seen = self._axes.get(key, (None, None))
-            available = w.enabled and w.visible
+            epoch_reader = getattr(self.bridge, "widgetJoystickEpoch", None)
+            epoch = epoch_reader(w.id) if epoch_reader else 0
+            owner, seen, previous_epoch = self._axes.get(key, (None, None, None))
+            if epoch != previous_epoch:
+                self._axes.pop(key, None)
+                owner = seen = None
+            available = _available(w)
             now = time.monotonic()
             held = seen is not None and now - seen < 1.0
+            if not available and held:
+                # A hidden ancestor doesn't clear the pad's own enabled flag.
+                # Retire the hold, keeping its sequence watermark.
+                self._axes.pop(key, None)
+                self.bridge.widgetSetJoystick(w.id, 0.0, 0.0, second)
             if control is None:
                 # 兼容使用原有三字段协议的客户端，手机端同样对无刷新坐标归零。
                 if not available:
@@ -628,7 +660,7 @@ class WebServer:
                     if owner != client or not held:
                         return True, ""
                     x = y = 0.0
-                self._axes[key] = (client, None if phase == "end" else now)
+                self._axes[key] = (client, None if phase == "end" else now, epoch)
             self.bridge.widgetSetJoystick(w.id, x, y, second)
             return True, ""
 
@@ -642,7 +674,7 @@ class WebServer:
         try:
             if action == "set_joystick" and t == "Joystick":
                 return self._move_axis(w, value, control)
-            if not w.enabled or not w.visible:
+            if not _available(w):
                 return False, "控件不可用"
             if action == "set_value" and t in ("Slider", "SpinBox", "DoubleSpinBox",
                                                "Dial", "ProgressBar", "LCDNumber"):
@@ -653,11 +685,17 @@ class WebServer:
                 if w.isCheckable():
                     w.setChecked(bool(value))
             elif action == "set_index" and t == "ListWidget":
-                w.setCurrentRow(int(value))
+                row = int(value)
+                if not 0 <= row < w.count():
+                    return False, "列表项已不存在"
+                w.setCurrentRow(row)
+                self.bridge.widgetMarkItemClicked(w.id)
             elif action == "set_index" and t in ("ComboBox", "TabWidget", "StackedWidget"):
                 w.setCurrentIndex(int(value))
             elif action == "set_text" and t in ("LineEdit", "TextEdit", "PlainTextEdit"):
                 # 网页上的「确定」= 写内容 + 标记提交，否则脚本读不到 submitted
+                if w.isReadOnly():
+                    return False, "输入框为只读"
                 self.bridge.widgetSubmitText(w.id, str(value))
             elif action == "click" and t == "PushButton":
                 self.bridge.widgetClick(w.id)
@@ -1337,7 +1375,11 @@ function buildSlider(w) {
     update(n) {
       nm.textContent = n.label || '';
       nm.style.display = n.label ? '' : 'none';
-      r.style.direction = n.inverted ? 'rtl' : '';
+      const vertical = Number(n.orientation) === 1;
+      r.style.writingMode = vertical ? 'vertical-lr' : '';
+      r.style.direction = vertical !== !!n.inverted ? 'rtl' : '';
+      r.style.width = vertical ? 'auto' : '';
+      r.style.height = vertical ? '140px' : '';
       if (document.activeElement === r) return;
       r.min = n.min; r.max = n.max; r.step = n.step; r.value = n.value;
       val.textContent = Number(n.value).toFixed(2);
@@ -1450,7 +1492,7 @@ function buildText(w) {
   if (w.maxLength > 0) inp.maxLength = w.maxLength;
   inp.readOnly = !!w.readOnly;
   const btn = el('button', '', '确定');
-  const submit = () => send(w.id, 'set_text', inp.value);
+  const submit = () => { if (!inp.readOnly) send(w.id, 'set_text', inp.value); };
   btn.addEventListener('click', submit);
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
   row.appendChild(inp); row.appendChild(btn);
@@ -1461,6 +1503,8 @@ function buildText(w) {
       inp.type = (n.echoMode && n.echoMode !== 0) ? 'password' : 'text';
       if (n.maxLength > 0) inp.maxLength = n.maxLength; else inp.removeAttribute('maxlength');
       inp.readOnly = !!n.readOnly;
+      inp.placeholder = n.placeholder || '输入内容';
+      btn.hidden = inp.readOnly;
       if (document.activeElement !== inp) inp.value = n.text || '';
     }
   };
@@ -1481,6 +1525,8 @@ function buildTextArea(w) {
     root: c,
     update(n) {
       ta.readOnly = !!n.readOnly;
+      ta.placeholder = n.placeholder || '';
+      btn.hidden = ta.readOnly;
       if (document.activeElement !== ta) ta.value = n.text || '';
     }
   };
@@ -1781,6 +1827,7 @@ function buildList(w) {
   return {
     root: c,
     update(n) {
+      box.style.maxHeight = n.maxHeight > 0 ? n.maxHeight + 'px' : '';
       const s = JSON.stringify(n.items || []) + '#' + n.index;
       if (s !== sig) { sig = s; fill(n.items || [], n.index); }
     }
@@ -1879,14 +1926,16 @@ function updateCommon(n, w) {
   if (!n || !w) return;
   applyDisplay(n.root, w);
   n.root.title = w.tooltip || '';
-  const disabled = w.enabled === false;
+  const disabled = w._inactive || w.enabled === false;
   if (disabled !== n.disabled) {
     if (disabled && n.dispose) n.dispose();
     n.disabled = disabled;
     n.root.inert = disabled;
     n.root.setAttribute('aria-disabled', String(disabled));
     if ('disabled' in n.root) n.root.disabled = disabled;
-    n.root.querySelectorAll('button,input,select,textarea').forEach(e => e.disabled = disabled);
+    n.root.querySelectorAll('button,input,select,textarea').forEach(e => {
+      if (e.closest('[data-nid]') === n.root) e.disabled = disabled;
+    });
   }
   if (n.update) n.update(w);
 }
@@ -1935,7 +1984,8 @@ function renderChild(c, parentType, parentNode) {
 
 function padCss(margins) {
   if (!margins) return '';
-  return margins.map(m => Math.max(0, Number(m) || 0) + 'px').join(' ');
+  const [left, top, right, bottom] = margins;
+  return [top, right, bottom, left].map(m => Math.max(0, Number(m) || 0) + 'px').join(' ');
 }
 
 function renderLayoutChildren(container, node, cls, dir) {
@@ -2025,8 +2075,7 @@ function renderLayout(node) {
 }
 
 function renderChildrenVbox(container, node, gap) {
-  container.style.display = 'flex';
-  container.style.flexDirection = 'column';
+  container.classList.add('lay', 'vbox');
   container.style.gap = (gap == null ? 6 : gap) + 'px';
   container.style.minWidth = '0';
   for (const c of node.children || []) container.appendChild(renderChild(c, 'vbox', node));
@@ -2125,9 +2174,8 @@ function renderContainerWidget(node) {
   }
   if (t === 'ScrollArea') {
     const box = el('div', 'scrollbox');
-    box.style.maxHeight = (Number(node.maxHeight) || 220) + 'px';
     for (const c of node.children || []) box.appendChild(renderChild(c, 'vbox', node));
-    return {root: box, update() {}};
+    return {root: box, update(n) { box.style.maxHeight = (Number(n.maxHeight) || 220) + 'px'; }};
   }
   if (t === 'TabWidget') return renderTabs(node);
   if (t === 'StackedWidget') return renderStacked(node);
@@ -2152,10 +2200,10 @@ function renderNode(node) {
   if (['Widget', 'GroupBox', 'ScrollArea', 'TabWidget', 'StackedWidget', 'Splitter'].indexOf(t) >= 0) {
     const n = renderContainerWidget(node);
     n.type = t;
+    n.root.dataset.nid = node.id;
     updateCommon(n, node);
     nodes.set(node.id, n);
     nodeEls.set(node.id, n.root);
-    n.root.dataset.nid = node.id;
     return n.root;
   }
   const builder = BUILDERS[t];
@@ -2173,19 +2221,21 @@ function renderNode(node) {
   return n.root;
 }
 
-function hasVisibleDisplay(node) {
+// Each state message is a fresh snapshot. Traverse hidden branches too so
+// held joysticks are released when a parent is hidden or a tab changes.
+function syncAvailability(node, visible = true, enabled = true) {
   if (!node) return false;
-  if (node.kind === 'widget') {
-    if (node.type === 'VideoWidget' && node.visible !== false) return true;
-    for (const c of node.children || []) {
-      if (c.node && hasVisibleDisplay(c.node)) return true;
-    }
-    return false;
-  }
-  for (const c of node.children || []) {
-    if (c.node && hasVisibleDisplay(c.node)) return true;
-  }
-  return false;
+  visible = visible && node.visible !== false;
+  enabled = enabled && node.enabled !== false;
+  node._inactive = !visible || !enabled;
+  if (node.type === 'GroupBox' && node.checkable && !node.checked) enabled = false;
+  const stack = ['TabWidget', 'StackedWidget', 'stack'].includes(node.type);
+  const index = Number(node.currentIndex) || 0;
+  let video = visible && node.type === 'VideoWidget';
+  (node.children || []).forEach((c, i) => {
+    if (syncAvailability(c.node, visible && (!stack || i === index), enabled)) video = true;
+  });
+  return video;
 }
 
 function childKey(c) {
@@ -2201,6 +2251,7 @@ function treeKey(node) {
            '[' + (node.children || []).map(childKey).join(',') + ']';
   }
   let k = node.id + ':' + node.type;
+  if (node.type === 'Splitter') k += ':' + node.orientation;
   if (node.children) k += '[' + node.children.map(childKey).join(',') + ']';
   return k;
 }
@@ -2231,7 +2282,7 @@ function rebuild(tree) {
 function applyTree(msg) {
   const tree = msg && msg.tree;
   if (!tree) return;
-  wantsStream = hasVisibleDisplay(tree);
+  wantsStream = syncAvailability(tree);
   view.style.display = wantsStream ? 'block' : 'none';
   updateStream();
   if (window.__acSetVideoTools) window.__acSetVideoTools(wantsStream);

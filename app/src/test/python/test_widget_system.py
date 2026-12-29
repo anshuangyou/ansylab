@@ -634,6 +634,17 @@ class WidgetSystemTest(unittest.TestCase):
         self.assertEqual(calls, [1])
         self.assertFalse(self.app.running())
 
+    def test_stopped_session_does_not_dispatch_old_actions(self):
+        btn = self.app.PushButton("run")
+        seen = []
+        btn.clicked.connect(lambda: seen.append(True))
+        self.bridge.widgetClick(btn.id)
+        self.bridge.stopped = True
+        self.assertFalse(self.app.running())
+        self.assertEqual(seen, [])
+        btn.clicked.disconnect()
+        self.assertNotIn(btn, self.app._poll_owners)
+
     def test_remove_and_clear(self):
         box = self.app.VBoxLayout()
         label = self.app.Label("x")
@@ -666,6 +677,60 @@ class WidgetSystemTest(unittest.TestCase):
         srv.stop()
 
     # ---------------------------------------------------------- 磁力计
+    def test_widget_parent_and_failed_reparent_keep_tree_consistent(self):
+        a = self.app
+        page = a.Widget(parent=a.root)
+        first = a.Label("one", parent=page)
+        second = a.Label("two", parent=page)
+        self.assertIs(page.parent, a.root)
+        self.assertEqual([c["node"] for c in page.children], [first, second])
+        self.assertEqual(self.bridge.nodes[second.id]["parent"], page.id)
+        gone = a.VBoxLayout()
+        gone.remove()
+        self.assertFalse(first._attach_to(gone))
+        self.assertIs(first.parent, page)
+        self.assertEqual([c["node"] for c in page.children], [first, second])
+        self.assertEqual(self.bridge.nodes[first.id]["parent"], page.id)
+
+    def test_detached_pages_can_be_reused_with_children_and_signals(self):
+        a = self.app
+        for container in (a.TabWidget(), a.StackedWidget()):
+            page = a.Widget()
+            button = a.PushButton("test", parent=page)
+            seen = []
+            button.clicked.connect(lambda: seen.append(1))
+            if isinstance(container, a.TabWidget):
+                container.addTab(page, "tab")
+                container.removeTab(0)
+                container.addTab(page, "again")
+            else:
+                container.addWidget(page)
+                container.removeWidget(page)
+                container.addWidget(page)
+            self.assertIs(page.children[0]["node"], button)
+            self.assertIn(button, a._widget_registry)
+            self.bridge.nodes[button.id]["clicked"] = True
+            a.process_events()
+            self.assertEqual(seen, [1])
+
+    def test_magnetometer_snapshot_and_unusable_calibration(self):
+        mag = self.app.Magnetometer()
+        with patch.object(self.bridge, "magValue", side_effect=[(3,4,0), (7,8,9)]) as sample:
+            data = mag.read()
+            self.assertEqual(data["field"], (3,4,0))
+            self.assertEqual(data["strength"], 5.0)
+            sample.assert_called_once()
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.assertRaises(ValueError):
+                mag.compute_calibration([(1,2,3), (2,bad,6)])
+            with self.assertRaises(ValueError):
+                mag.set_calibration((0,0,bad))
+            with self.assertRaises(ValueError):
+                mag.set_calibration(scale=(bad,1,1))
+        with self.assertRaises(ValueError):
+            mag.compute_calibration([(1,2,3), (2,3,3)])
+        self.assertIsNone(self.bridge.mag["cal"])
+
     def test_magnetometer_interface(self):
         mag = self.app.Magnetometer()
         self.assertEqual(mag.start(rate_hz=50), "")

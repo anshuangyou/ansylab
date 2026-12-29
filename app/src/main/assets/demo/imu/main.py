@@ -81,7 +81,7 @@ def _collect(imu):
     last_status = None
     last_info = None
     count = 0
-    t0 = time.time()
+    t0 = time.monotonic()
 
     def set_status(text):
         nonlocal last_status
@@ -109,7 +109,8 @@ def _collect(imu):
             if err:
                 set_status("传感器重新打开失败：%s" % err)
                 return
-            last_sample = time.monotonic()
+            t0 = last_sample = time.monotonic()
+            count = 0
 
         if export_btn.clicked:
             export_csv()
@@ -117,14 +118,17 @@ def _collect(imu):
         if zero_btn.clicked:
             running = False
             run_sw.setChecked(False)
-            set_status("已暂停（曲线保留最后一屏）")
+            for plot in (plot_acc, plot_gyro, plot_euler):
+                plot.clear()
+            set_info("")
+            set_status("已暂停，曲线已清零")
 
         if run_sw.isChecked() != running:
             running = run_sw.isChecked()
             set_status("采样中 ..." if running else "已暂停")
             if running:
                 last_sample = time.monotonic()
-                t0 = time.time()
+                t0 = last_sample
                 count = 0
 
         if not running:
@@ -146,7 +150,7 @@ def _collect(imu):
         plot_euler.push(yaw, pitch, roll)
 
         count += 1
-        now = time.time()
+        now = time.monotonic()
         if now - t0 >= 0.5:
             hz = count / (now - t0)
             count = 0

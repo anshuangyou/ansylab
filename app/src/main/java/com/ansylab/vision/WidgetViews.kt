@@ -21,10 +21,10 @@ import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.content.res.AppCompatResources
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
-import kotlin.math.ceil
-import kotlin.math.log10
+import java.math.BigDecimal
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -57,9 +57,10 @@ object WidgetViews {
     /** 标记「被父容器（标签页 / 堆叠）暂时隐藏」，避免属性刷新时把隐藏页重新显示出来。 */
     private const val TAG_STACK_HIDDEN = "ansylab.stackHidden"
 
-    private fun setStackVisible(view: View, visible: Boolean) {
-        view.tag = if (visible) null else TAG_STACK_HIDDEN
-        view.visibility = if (visible) View.VISIBLE else View.GONE
+    private fun setStackVisible(view: View, selected: Boolean, visible: Boolean) {
+        // 只有页签未选中才由父级隐藏。本页的 hide()/show() 不能永久锁定这个标记。
+        view.tag = if (selected) null else TAG_STACK_HIDDEN
+        view.visibility = if (selected && visible) View.VISIBLE else View.GONE
     }
 
     private val EXPANDING_TYPES = setOf(
@@ -86,7 +87,7 @@ object WidgetViews {
 
     private fun card(ctx: Context): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        background = ctx.getDrawable(R.drawable.bg_widget_row)
+        background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
         setPadding(dp(ctx, 14f), dp(ctx, 10f), dp(ctx, 14f), dp(ctx, 10f))
     }
 
@@ -106,8 +107,9 @@ object WidgetViews {
     }
 
     private fun formatByStep(v: Double, step: Double): String {
-        if (step >= 1.0) return "%.0f".format(v)
-        val d = ceil(-log10(step)).toInt().coerceIn(0, 4)
+        val d = if (step > 0.0 && step.isFinite()) {
+            BigDecimal.valueOf(step).stripTrailingZeros().scale().coerceIn(0, 6)
+        } else 2
         return "%.${d}f".format(v)
     }
 
@@ -204,11 +206,13 @@ object WidgetViews {
             if (child.kind == WidgetStore.KIND_SPACER) {
                 lp.width = 0
                 lp.weight = max(1, stretch).toFloat()
+            } else if (fixedW > 0) {
+                lp.width = fixedW
             } else if (stretch > 0 || isExpandingNode(node)) {
-                lp.width = if (fixedW > 0) fixedW else 0
+                lp.width = 0
                 lp.weight = max(1, stretch).toFloat()
             } else {
-                lp.width = if (fixedW > 0) fixedW else LinearLayout.LayoutParams.WRAP_CONTENT
+                lp.width = LinearLayout.LayoutParams.WRAP_CONTENT
             }
             lp.height = if (fixedH > 0) fixedH else LinearLayout.LayoutParams.WRAP_CONTENT
             if (!isFirst) lp.leftMargin = spacingPx
@@ -323,7 +327,7 @@ object WidgetViews {
             val fixedH = fixedHeightPx(ctx, childNode(c))
             val fw = if (fixedW > 0) fixedW else 0
             val fh = if (fixedH > 0) fixedH else LinearLayout.LayoutParams.WRAP_CONTENT
-            row.addView(view, LinearLayout.LayoutParams(fw, fh, 1f))
+            row.addView(view, LinearLayout.LayoutParams(fw, fh, if (fixedW > 0) 0f else 1f))
             val rowLp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             )
@@ -354,7 +358,7 @@ object WidgetViews {
             pages.forEachIndexed { i, (cid, v) ->
                 val node = WidgetStore.findNode(cid)
                 val vis = node !is WidgetStore.Model || node.visible
-                setStackVisible(v, i == idx && vis)
+                setStackVisible(v, i == idx, vis)
             }
         }
         host.live(layout.id) { refresh() }
@@ -370,7 +374,7 @@ object WidgetViews {
             if (cur is WidgetStore.Model) {
                 if (!cur.enabled) return false
                 // 可勾选的 GroupBox 未勾选时，子控件不可用
-                if (cur.type == WidgetStore.TYPE_GROUPBOX && cur.checkable && !cur.flag) return false
+                if (cur !== node && cur.type == WidgetStore.TYPE_GROUPBOX && cur.checkable && !cur.flag) return false
             }
             val pid = cur.parentId ?: break
             cur = WidgetStore.findNode(pid)
@@ -405,13 +409,29 @@ object WidgetViews {
         v.visibility = if (m.visible && !hiddenByStack) View.VISIBLE else View.GONE
         val curTip = v.tooltipText?.toString() ?: ""
         if (curTip != m.tooltip) v.tooltipText = m.tooltip.takeIf { it.isNotEmpty() }
-        v.minimumWidth = if (m.minWidth > 0) dpI(ctx, m.minWidth) else 0
-        v.minimumHeight = if (m.minHeight > 0) dpI(ctx, m.minHeight) else 0
+        val minW = if (m.minWidth > 0) dpI(ctx, m.minWidth) else 0
+        val minH = when {
+            m.minHeight > 0 -> dpI(ctx, m.minHeight)
+            m.type == WidgetStore.TYPE_TOGGLE -> dp(ctx, 48f)
+            m.type == WidgetStore.TYPE_DISPLAY -> dp(ctx, 120f)
+            m.type == WidgetStore.TYPE_DIVIDER -> dp(ctx, 1f)
+            else -> 0
+        }
+        if (v.minimumWidth != minW) v.minimumWidth = minW
+        if (v.minimumHeight != minH) v.minimumHeight = minH
         val lp = v.layoutParams
         if (lp != null) {
-            if (m.minHeight > 0 && m.minHeight == m.maxHeight) lp.height = dpI(ctx, m.minHeight)
-            if (m.minWidth > 0 && m.minWidth == m.maxWidth) lp.width = dpI(ctx, m.minWidth)
-            v.layoutParams = lp
+            val w = fixedWidthPx(ctx, m)
+            val h = fixedHeightPx(ctx, m)
+            if ((w > 0 && lp.width != w) || (h > 0 && lp.height != h)) {
+                if (w > 0) lp.width = w
+                if (h > 0) lp.height = h
+                if (lp is LinearLayout.LayoutParams) {
+                    val horizontal = (v.parent as? LinearLayout)?.orientation == LinearLayout.HORIZONTAL
+                    if (if (horizontal) w > 0 else h > 0) lp.weight = 0f
+                }
+                v.layoutParams = lp
+            }
         }
         applyEnabledTree(host, m)
     }
@@ -540,7 +560,7 @@ object WidgetViews {
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 14f
             gravity = Gravity.CENTER
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             isClickable = true
             isFocusable = true
             setPadding(dp(ctx, 16f), dp(ctx, 11f), dp(ctx, 16f), dp(ctx, 11f))
@@ -549,7 +569,7 @@ object WidgetViews {
         fun apply() {
             tv.text = m.text
             val checked = m.checkable && m.flag
-            tv.background = if (checked) checkedBg else ctx.getDrawable(R.drawable.bg_clickable_row)
+            tv.background = if (checked) checkedBg else AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             tv.setTextColor(ctx.getColor(if (checked) R.color.paper else R.color.ink))
             applyCommon(ctx, host, m)
         }
@@ -562,7 +582,7 @@ object WidgetViews {
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             isClickable = true
             isFocusable = true
             setPadding(dp(ctx, 14f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
@@ -689,23 +709,25 @@ object WidgetViews {
                 valueTv.text = formatByStep(v, m.step)
             }
         }
-        if (m.orientation == WidgetStore.ORIENT_V) {
-            val lp = LinearLayout.LayoutParams(dp(ctx, 48f), dp(ctx, 160f))
-            lp.gravity = Gravity.CENTER_HORIZONTAL
-            lp.topMargin = dp(ctx, 4f)
-            root.addView(slider, lp)
+        fun sliderParams(vertical: Boolean) = if (vertical) {
+            LinearLayout.LayoutParams(dp(ctx, 48f), dp(ctx, 160f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(ctx, 4f)
+            }
         } else {
-            root.addView(
-                slider,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 40f)).apply {
-                    topMargin = dp(ctx, 2f)
-                }
-            )
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 40f)).apply {
+                topMargin = dp(ctx, 2f)
+            }
         }
+        root.addView(slider, sliderParams(slider.vertical))
         fun apply() {
             title.text = m.label
             title.visibility = if (m.label.isEmpty()) View.GONE else View.VISIBLE
-            slider.vertical = m.orientation == WidgetStore.ORIENT_V
+            val vertical = m.orientation == WidgetStore.ORIENT_V
+            if (slider.vertical != vertical) {
+                slider.vertical = vertical
+                slider.layoutParams = sliderParams(vertical)
+            }
             slider.inverted = m.inverted
             slider.minValue = m.min
             slider.maxValue = m.max
@@ -783,7 +805,7 @@ object WidgetViews {
         val edit = EditText(ctx).apply {
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 15f
-            background = ctx.getDrawable(R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
             setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
             gravity = Gravity.CENTER
             isSingleLine = true
@@ -814,7 +836,7 @@ object WidgetViews {
             textSize = 18f
             setTextColor(ctx.getColor(R.color.ink))
             gravity = Gravity.CENTER
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             isClickable = true
             setPadding(dp(ctx, 12f), dp(ctx, 6f), dp(ctx, 12f), dp(ctx, 6f))
             setOnClickListener {
@@ -829,7 +851,7 @@ object WidgetViews {
             textSize = 18f
             setTextColor(ctx.getColor(R.color.ink))
             gravity = Gravity.CENTER
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             isClickable = true
             setPadding(dp(ctx, 12f), dp(ctx, 6f), dp(ctx, 12f), dp(ctx, 6f))
             setOnClickListener {
@@ -929,7 +951,7 @@ object WidgetViews {
             textSize = 28f
             setTextColor(ctx.getColor(R.color.ink))
             gravity = Gravity.CENTER
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             setPadding(dp(ctx, 8f), dp(ctx, 8f), dp(ctx, 8f), dp(ctx, 8f))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -976,7 +998,7 @@ object WidgetViews {
         var appliedMaxLength = -1
         val edit = EditText(ctx).apply {
             setText(m.text)
-            setSelection(m.text.length)
+            setSelection(text.length)
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 14f
             background = null
@@ -1002,7 +1024,7 @@ object WidgetViews {
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 14f
             gravity = Gravity.CENTER
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             isClickable = true
             isFocusable = false
             val lp = LinearLayout.LayoutParams(
@@ -1039,7 +1061,7 @@ object WidgetViews {
             val t = m.text
             if (edit.text.toString() != t && (!edit.isFocused || t.isEmpty())) {
                 edit.setText(t)
-                edit.setSelection(t.length)
+                edit.setSelection(edit.text.length)
             }
             applyCommon(ctx, host, m)
         }
@@ -1054,12 +1076,12 @@ object WidgetViews {
         root.addView(title)
         val edit = EditText(ctx).apply {
             setText(m.text)
-            setSelection(m.text.length)
+            setSelection(text.length)
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 14f
             hint = m.placeholder.ifEmpty { "多行输入" }
             setHintTextColor(ctx.getColor(R.color.ink_disabled))
-            background = ctx.getDrawable(R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
             setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -1110,7 +1132,7 @@ object WidgetViews {
             val t = m.text
             if (edit.text.toString() != t && (!edit.isFocused || t.isEmpty())) {
                 edit.setText(t)
-                edit.setSelection(t.length)
+                edit.setSelection(edit.text.length)
             }
             applyCommon(ctx, host, m)
         }
@@ -1168,7 +1190,7 @@ object WidgetViews {
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ctx.getDrawable(R.drawable.bg_clickable_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
             isClickable = true
             isFocusable = true
             setPadding(dp(ctx, 12f), dp(ctx, 10f), dp(ctx, 12f), dp(ctx, 10f))
@@ -1248,7 +1270,7 @@ object WidgetViews {
                     foreground = selectableForeground(ctx)
                     setTextColor(ctx.getColor(if (i == current) R.color.ink else R.color.ink_secondary))
                     setTypeface(typeface, if (i == current) Typeface.BOLD else Typeface.NORMAL)
-                    background = if (i == current) ctx.getDrawable(R.drawable.bg_widget_row) else null
+                    background = if (i == current) AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row) else null
                 }
                 tv.setOnClickListener {
                     WidgetStore.setComboIndex(m.id, i)
@@ -1306,7 +1328,7 @@ object WidgetViews {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(ctx, 8f), dp(ctx, 7f), dp(ctx, 8f), dp(ctx, 7f))
-            background = ctx.getDrawable(R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
         }
         fun rebuild() {
             grid.removeAllViews()
@@ -1510,7 +1532,7 @@ object WidgetViews {
     private fun renderGroupBox(ctx: Context, m: WidgetStore.Model, host: Host): View {
         val box = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = ctx.getDrawable(R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
             setPadding(dp(ctx, 12f), dp(ctx, 10f), dp(ctx, 12f), dp(ctx, 12f))
         }
         val head = LinearLayout(ctx).apply {
@@ -1580,7 +1602,7 @@ object WidgetViews {
     private fun renderTabs(ctx: Context, m: WidgetStore.Model, host: Host): View {
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = ctx.getDrawable(R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
             setPadding(dp(ctx, 8f), dp(ctx, 6f), dp(ctx, 8f), dp(ctx, 8f))
         }
         val tabBar = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1628,7 +1650,7 @@ object WidgetViews {
             pageViews.forEachIndexed { i, (v, pid) ->
                 val node = WidgetStore.findNode(pid)
                 val vis = node !is WidgetStore.Model || node.visible
-                setStackVisible(v, i == idx && vis)
+                setStackVisible(v, i == idx, vis)
             }
         }
         fun apply() {
@@ -1657,7 +1679,7 @@ object WidgetViews {
             pageViews.forEachIndexed { i, (v, pid) ->
                 val node = WidgetStore.findNode(pid)
                 val vis = node !is WidgetStore.Model || node.visible
-                setStackVisible(v, i == idx && vis)
+                setStackVisible(v, i == idx, vis)
             }
         }
         fun apply() {

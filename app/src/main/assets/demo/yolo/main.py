@@ -225,6 +225,13 @@ def main():
     default_lens = next((i for i, c in enumerate(cams) if c.get("facing") == "back"), 0)
 
     model = ansylab.YOLO(MODEL, conf=0.25)
+    try:
+        _run(model, cams, labels, default_lens)
+    finally:
+        model.close()
+
+
+def _run(model, cams, labels, default_lens):
     session = model.info
     backend = "NPU" if "ep=QNN/HTP" in session else ("CPU" if "ep=CPU" in session else "YOLO")
     view = ansylab.VideoWidget()
@@ -271,8 +278,8 @@ def main():
     page.addWidget(box)
     ansylab.root.addLayout(page)
 
-    live_widgets = (view, cam_box, torch_sw, res_box, fps_box, conf_slider,
-                    class_box, show_names, reset_btn)
+    # 整组显示/隐藏，避免测速时留下分组标题和表单的静态标签。
+    live_widgets = (view, cam_box, torch_sw, box)
 
     cam = None
     torch_on = False
@@ -326,7 +333,8 @@ def main():
             again.setVisible(True)
 
     if not cams:
-        view.setVisible(False)
+        for widget in live_widgets:
+            widget.setVisible(False)
         info.setText("没有可用相机，可切换至纯 NPU 测速。")
 
     try:
@@ -471,10 +479,7 @@ def main():
             draw(frame, dets, model.names, rates.text(), show_names.isChecked(), backend)
             view.show(frame)
     finally:
-        try:
-            close_camera()
-        finally:
-            model.close()
+        close_camera()
 
 
 if __name__ == "__main__":

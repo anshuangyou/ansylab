@@ -480,6 +480,29 @@ class SerialDemoTest(unittest.TestCase):
         self.assertIn("温度", self.outputs[0].value)
         self.assertNotIn("�", self.outputs[0].value)
 
+    def test_invalid_saved_interval_does_not_start_sending(self):
+        self.assertEqual(self.demo.saved_interval({"auto_ms": "300"}), 300)
+        for value in (None, "broken", "NaN", "inf", -100, 4000):
+            self.assertEqual(self.demo.saved_interval({"auto_ms": value}), 0)
+
+    def test_invalid_measurements_do_not_interrupt_plot(self):
+        points = []
+        plot = Stub()
+        plot.push = lambda *vals: points.append(vals)
+        self.api.Plot = lambda *args, **kwargs: plot
+        self.demo.load_settings = lambda: {"plot": True}
+        self.inbox.extend(b"1,2\nnan,1\ninf,0\n1e60,1\n3,4\n")
+        self.simulate(40)
+        self.assertEqual(points, [(1, 2), (3, 4)])
+
+    def test_export_keeps_same_second_log(self):
+        def export(ms, widgets):
+            widgets["导出日志到文件"].clicked = True
+
+        self.simulate(40, actions=export)
+        logs = self.directory.parents[1] / "logs"
+        self.assertEqual(len(list(logs.glob("serial_*.log"))), 2)
+
     def test_write_error_disables_autosave(self):
         def enable(ms, widgets):
             if ms == 0:

@@ -3,6 +3,7 @@ package com.ansylab.vision
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
 import android.util.AttributeSet
 import android.view.View
 import androidx.appcompat.widget.AppCompatImageView
@@ -33,6 +34,14 @@ class FramePreviewView(context: Context, attrs: AttributeSet?) : AppCompatImageV
         invalidate()
     }
 
+    /** 同一 display 在树重建后接续原帧，已计过的帧不会重复计数。 */
+    internal fun restoreFrame(previous: FramePreviewView) {
+        val frame = (previous.drawable as? BitmapDrawable)?.bitmap ?: return
+        if (frame.isRecycled) return
+        showFrame(frame)
+        pending = previous.pending
+    }
+
     fun clearFrame() {
         pending = false
         setImageDrawable(null)
@@ -40,7 +49,7 @@ class FramePreviewView(context: Context, attrs: AttributeSet?) : AppCompatImageV
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         // 高度由布局（EXACTLY）或画面宽高比决定，绝不用帧的像素分辨率：
-        // 同一路摄像头 640x480 与 1920x1080 宽高比相同，量出的区域完全一致；
+        // 同一路摄像头 1280x720 与 1920x1080 宽高比相同，量出的区域完全一致；
         // 缩放交给 scaleType（默认 FIT_CENTER 完整显示，不裁剪）。
         if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)

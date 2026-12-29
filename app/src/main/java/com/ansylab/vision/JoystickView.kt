@@ -54,7 +54,7 @@ class JoystickView @JvmOverloads constructor(
     var onMove: ((Float, Float) -> Unit)? = null
 
     private val knob = PointF()
-    private var active = false
+    private var activePointer: Int? = null
 
     init {
         isClickable = true
@@ -99,19 +99,48 @@ class JoystickView @JvmOverloads constructor(
         canvas.drawCircle(knob.x, knob.y, knobRadius(), knobPaint)
     }
 
+    private fun release() {
+        if (activePointer == null) return
+        activePointer = null
+        normX = 0f
+        normY = 0f
+        parent?.requestDisallowInterceptTouchEvent(false)
+        onMove?.invoke(0f, 0f)
+    }
+
+    override fun setEnabled(enabled: Boolean) {
+        if (!enabled) release()
+        super.setEnabled(enabled)
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) release()
+    }
+
+    override fun onDetachedFromWindow() {
+        release()
+        super.onDetachedFromWindow()
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                if (!active && event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    active = true
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    activePointer = event.getPointerId(0)
                     parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                val index = event.findPointerIndex(activePointer ?: return false)
+                if (index < 0) {
+                    release()
+                    return true
                 }
                 val cx = width / 2f
                 val cy = height / 2f
                 val maxR = radius() - knobRadius() - dp(2f)
-                var dx = event.x - cx
-                var dy = event.y - cy
+                var dx = event.getX(index) - cx
+                var dy = event.getY(index) - cy
                 val dist = hypot(dx, dy)
                 if (dist > maxR && dist > 0f) {
                     dx = dx / dist * maxR
@@ -124,14 +153,13 @@ class JoystickView @JvmOverloads constructor(
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == activePointer) release()
+                return true
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                active = false
-                normX = 0f
-                normY = 0f
-                updateKnob()
-                onMove?.invoke(0f, 0f)
-                parent?.requestDisallowInterceptTouchEvent(false)
-                performClick()
+                release()
+                if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
                 return true
             }
         }

@@ -613,9 +613,19 @@ class YoloModesTest(unittest.TestCase):
         self.model.benchmark_npu.assert_not_called()
         self.assertIn("不可用", self.labels[0].setText.call_args.args[0])
 
+    def test_layout_failure_closes_model_before_camera_open(self):
+        self.api.VideoWidget.side_effect = RuntimeError("layout unavailable")
+        with self.assertRaisesRegex(RuntimeError, "layout unavailable"):
+            self.demo.main()
+        self.model.close.assert_called_once()
+        self.api.Camera.assert_not_called()
+
     def test_benchmark_available_with_no_cameras(self):
         self.api.Camera.list.return_value = []
         def change(*args):
+            self.assertFalse(self.combos["摄像头"].visible)
+            self.assertFalse(self.toggles["闪光灯"].visible)
+            self.assertFalse(self.display.visible)
             self.combos["运行模式"].index = 1
         self.api.sleep.side_effect = change
         self.model.benchmark_npu.return_value = dict(fps=50, mean_ms=20, p50_ms=19, p95_ms=22)

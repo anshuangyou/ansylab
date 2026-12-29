@@ -99,6 +99,17 @@ class Demo(unittest.TestCase):
         self.imu.sample.assert_not_called()
         self.imu.close.assert_called_once_with()
 
+    def test_pause_and_clear_empties_all_curves(self):
+        clear = types.SimpleNamespace(clicked=False)
+        self.api.PushButton = lambda name: clear if "清零" in name else types.SimpleNamespace(clicked=False)
+        self.imu.sample.return_value = ((1,2,3), (4,5,6), (7,8,9))
+        self.after_step = lambda: setattr(clear, "clicked", self.calls == 2)
+        self.module.main()
+        self.assertFalse(self.switch.isChecked())
+        self.assertEqual(self.plot.push.call_count, 3)
+        self.assertEqual(self.plot.clear.call_count, 3)
+        self.assertIn("清零", self.ui[-1])
+
     def test_first_sample_timeout(self):
         self.module.main()
         self.assertTrue(3 <= self.clock <= 3.05)

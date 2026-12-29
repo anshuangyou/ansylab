@@ -10,8 +10,8 @@
     - 信号：clicked.connect / valueChanged.connect / toggled.connect ...
 """
 
+from collections import deque
 import math
-import time
 
 import ansylab
 import cv2
@@ -31,8 +31,11 @@ def main():
     status = ansylab.Label("就绪")
     log = ansylab.TextBrowser("", max_height=72)
 
+    recent = deque(maxlen=100)
+
     def add_log(text):
-        log.append(text)
+        recent.append(text)
+        log.setPlainText("\n".join(recent))
         print("[widget demo]", text)
 
     # ======================= 页 1：布局 =======================
@@ -183,6 +186,7 @@ def main():
 
     reset_btn.clicked.connect(on_reset)
     slider.valueChanged.connect(on_slider)
+    on_slider(slider.value())
     combo.currentIndexChanged.connect(lambda i: add_log("下拉选中 #%d：%s" % (i, combo.currentText())))
     switch.toggled.connect(lambda on: add_log("滑动开关：%s" % ("开" if on else "关")))
     listw.currentRowChanged.connect(lambda row: add_log("列表选中第 %d 行：%s" % (row, listw.currentItem())))

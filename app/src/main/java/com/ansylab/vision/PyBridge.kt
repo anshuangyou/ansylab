@@ -648,6 +648,9 @@ object PyBridge {
         WidgetStore.markSubmitted(id)
     }
 
+    @JvmStatic
+    fun widgetJoystickEpoch(id: String): Long = WidgetStore.joystickEpoch(id)
+
     private val axisTimer = android.os.Handler(android.os.Looper.getMainLooper())
 
     /** 网页远程控制用。独立定时刷新 UI，脚本取值时也会核对时间。 */

@@ -47,7 +47,19 @@ class AppFragment : Fragment(), DisplaySink, WidgetViews.Host {
 
     // 回调用字段持有，卸载时按身份判断再清空：
     // 否则旧页面 onStop 会清掉新页面刚装上的回调，控件会显示不出来。
-    private val onWidgetsChanged: () -> Unit = { renderAll() }
+    // 同一次脚本建界面会连续添加许多节点，每个显示周期只重建一次。
+    private var renderPending = false
+    private val renderTask = Runnable {
+        renderPending = false
+        if (launchPending) renderAll()
+    }
+    private val onWidgetsChanged: () -> Unit = {
+        val root = _binding?.root
+        if (root != null && !renderPending) {
+            renderPending = true
+            root.postOnAnimation(renderTask)
+        }
+    }
     private val onLiveChanged: (String) -> Unit = { id -> liveUpdaters[id]?.invoke() }
 
     private var rendering = false
@@ -117,6 +129,8 @@ class AppFragment : Fragment(), DisplaySink, WidgetViews.Host {
     override fun onStop() {
         super.onStop()
         launchPending = false
+        _binding?.root?.removeCallbacks(renderTask)
+        renderPending = false
         backCallback?.remove()
         backCallback = null
         if (WidgetStore.onChanged === onWidgetsChanged) WidgetStore.onChanged = null
@@ -140,11 +154,16 @@ class AppFragment : Fragment(), DisplaySink, WidgetViews.Host {
         rendering = true
         try {
             val scrollY = b.contentScroll.scrollY
+            val previous = displayView
+            val previousId = if (previous != null) views.entries.firstOrNull { it.value === previous }?.key else null
             views.clear()
             liveUpdaters.clear()
             displayView = null
             b.contentRoot.removeAllViews()
             val tree = WidgetViews.build(requireContext(), this)
+            if (previous != null && previousId != null && views[previousId] === displayView) {
+                displayView?.restoreFrame(previous)
+            }
             b.contentRoot.addView(
                 tree,
                 android.widget.LinearLayout.LayoutParams(
@@ -188,6 +207,11 @@ class AppFragment : Fragment(), DisplaySink, WidgetViews.Host {
     }
 
     override fun onFrame(bitmap: Bitmap) {
+        // 一次性图像可能先于下一轮布局到达，先兑现已排队的结构更新。
+        if (renderPending) {
+            _binding?.root?.removeCallbacks(renderTask)
+            renderTask.run()
+        }
         displayView?.showFrame(bitmap)
     }
 

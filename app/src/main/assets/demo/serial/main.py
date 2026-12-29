@@ -7,6 +7,7 @@ import codecs
 from collections import deque
 from contextlib import ExitStack
 import json
+import math
 import os
 import time
 
@@ -82,6 +83,15 @@ def pick_index(labels, value, default=0):
         return labels.index(str(value))
     except (ValueError, TypeError):
         return default
+
+
+def saved_interval(settings):
+    """无效或超出范围的历史间隔按自动发送关闭处理。"""
+    try:
+        ms = float(settings.get("auto_ms", 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return ms if 0 <= ms <= 3000 else 0
 
 
 def load_commands():
@@ -161,7 +171,7 @@ def run(cleanup):
     hex_send = ansylab.Switch("HEX 发送", bool(st.get("hex_send", False)))
     stamp = ansylab.Switch("时间戳", bool(st.get("timestamp", True)))
     auto_ms = ansylab.Slider(ansylab.Horizontal, minimum=0, maximum=3000, step=100,
-                             value=float(st.get("auto_ms", 0)))
+                             value=saved_interval(st))
     dtr_sw = ansylab.Switch("DTR", False)
     rts_sw = ansylab.Switch("RTS", False)
 
@@ -383,7 +393,8 @@ def run(cleanup):
                 except ValueError:
                     ok = False
                     break
-            if ok:
+            # 图表在 Android 上以 FloatArray 存储，忽略传感器异常行。
+            if ok and all(math.isfinite(v) and abs(v) <= 3.4028234663852886e38 for v in vals):
                 plot.push(*vals)
 
     def autosave_write(text):
@@ -647,8 +658,18 @@ def run(cleanup):
             log_dir = os.path.join(os.path.dirname(os.path.dirname(app_dir())), "logs")
             try:
                 os.makedirs(log_dir, exist_ok=True)
-                path = os.path.join(log_dir, "serial_%s.log" % time.strftime("%Y%m%d_%H%M%S"))
-                with open(path, "w", encoding="utf-8") as fp:
+                # 同一秒内多次导出也保留之前的记录。
+                name = "serial_" + time.strftime("%Y%m%d_%H%M%S")
+                suffix = 0
+                while True:
+                    tail = "_%d" % suffix if suffix else ""
+                    path = os.path.join(log_dir, name + tail + ".log")
+                    try:
+                        output = open(path, "x", encoding="utf-8")
+                        break
+                    except FileExistsError:
+                        suffix += 1
+                with output as fp:
                     fp.write("=== 文本 ===\n" + "\n".join(rx_lines))
                     fp.write("\n\n=== HEX ===\n" + "\n".join(rx_hex_lines))
                 append_rx_text("[系统] 已导出：%s" % path)
