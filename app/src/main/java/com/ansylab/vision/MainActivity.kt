@@ -364,6 +364,7 @@ class MainActivity : AppCompatActivity() {
         try {
             runCatching { SerialPortManager.close() }.onFailure { log("[serial] $it") }
             runCatching { ImuSensor.stop() }.onFailure { log("[imu] $it") }
+            runCatching { Magnetometer.stop() }.onFailure { log("[mag] $it") }
             runCatching { YoloSession.close() }.onFailure { log("[yolo] $it") }
             camera.stopAndWait()
         } finally {

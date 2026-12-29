@@ -6,8 +6,11 @@
         main.py             入口脚本
         yolov8n.onnx        内置模型（可用自备 yolov8n_int8.onnx 覆盖）
 
-固定区：画面 + 三项实测帧率 + 运行模式 + 摄像头下拉框 + 闪光灯开关
-折叠区：分辨率和帧率、置信度滑块、显示类别名、重置统计
+界面用 PyQt 风格的布局组织：
+    顶部视频（stretch=1 占满剩余高度）
+    状态文字（Label）
+    一行操作：运行模式 / 重试相机 / 摄像头 / 闪光灯（HBoxLayout）
+    参数分组：分辨率、帧率、置信度、类别过滤、显示类别名、重置统计（GroupBox + FormLayout）
 """
 
 import os
@@ -188,31 +191,31 @@ class FrameRates:
 def benchmark(model, mode, info, detail):
     """无摄像头、绘制和 Python 预后处理。只在确认是 NPU 时运行。"""
     if "ep=QNN/HTP" not in model.info:
-        info.set("纯 NPU 测速不可用")
-        detail.set("当前使用 CPU 或后端未就绪，请检查模型和运行日志。")
+        info.setText("纯 NPU 测速不可用")
+        detail.setText("当前使用 CPU 或后端未就绪，请检查模型和运行日志。")
         return
-    info.set("纯 NPU 测速 · 正在预热 5 帧")
-    detail.set("全零输入 · 只计 QNN/HTP 会话推理时间")
+    info.setText("纯 NPU 测速 · 正在预热 5 帧")
+    detail.setText("全零输入 · 只计 QNN/HTP 会话推理时间")
 
     def progress(done, count):
         if mode.index != 1 or not ansylab.running():
             return False
         if done and done % 10 == 0:
-            info.set("纯 NPU 测速 · %d / %d" % (done, count))
+            info.setText("纯 NPU 测速 · %d / %d" % (done, count))
         return True
 
     try:
         result = model.benchmark_npu(frames=100, warmup=5, progress=progress)
     except Exception as error:
-        info.set("纯 NPU 测速失败")
-        detail.set(str(error))
+        info.setText("纯 NPU 测速失败")
+        detail.setText(str(error))
         print("[demo] NPU benchmark error", error)
         return
     if result is not None:
         summary = "纯 NPU  %.1f FPS  ·  平均 %.2f ms" % (result["fps"], result["mean_ms"])
         stats = "100 次推理  ·  P50 %.2f ms  ·  P95 %.2f ms" % (result["p50_ms"], result["p95_ms"])
-        info.set(summary)
-        detail.set(stats + "\n仅计会话推理，未计相机、预后处理和显示。")
+        info.setText(summary)
+        detail.setText(stats + "\n仅计会话推理，未计相机、预后处理和显示。")
         print("[demo]", summary, stats)
 
 
@@ -224,27 +227,50 @@ def main():
     model = ansylab.YOLO(MODEL, conf=0.25)
     session = model.info
     backend = "NPU" if "ep=QNN/HTP" in session else ("CPU" if "ep=CPU" in session else "YOLO")
-    view = ansylab.display()
+    view = ansylab.VideoWidget()
+    view.setScaleMode(ansylab.ScaleFit)       # 完整显示整幅画面，不裁剪
 
-    # ---- 固定区 -----------------------------------------------------------
-    info = ansylab.label("等待第一帧 ...", region="main")
-    detail = ansylab.label("", region="main")
-    mode = ansylab.combo_box("运行模式", ["实时检测", "纯 NPU 测速"], 0, region="main")
-    again = ansylab.button("重试相机", region="main")
-    again.visible = False
-    cam_box = ansylab.combo_box("摄像头", labels, default_lens, region="main")
-    torch_sw = ansylab.toggle("闪光灯", False, region="main")
+    info = ansylab.Label("等待第一帧 ...")
+    detail = ansylab.Label("")
+    mode = ansylab.ComboBox(items=["实时检测", "纯 NPU 测速"])
+    again = ansylab.PushButton("重试相机")
+    again.setVisible(False)
+    cam_box = ansylab.ComboBox(items=labels, index=default_lens)
+    torch_sw = ansylab.Switch("闪光灯", False)
 
-    # ---- 折叠区 -----------------------------------------------------------
-    res_box = ansylab.combo_box("分辨率", list(STANDARD_SIZES), 0)
-    fps_box = ansylab.combo_box("相机帧率 (FPS)", ["系统默认"], 0)
+    res_box = ansylab.ComboBox(items=list(STANDARD_SIZES))
+    fps_box = ansylab.ComboBox(items=["系统默认"])
     options = CameraOptions(cams, cam_box, res_box, fps_box)
-    conf_slider = ansylab.slider("置信度阈值", 0.10, 0.90, 0.05, 0.25)
+    conf_slider = ansylab.Slider(ansylab.Horizontal, minimum=0.10, maximum=0.90,
+                                  value=0.25, step=0.05)
     # 类别下拉：按「模型里有哪些类」初始化，跑起来不重建控件
     names = ["（全部）"] + ["%d %s" % (i, n) for i, n in enumerate(model.names)]
-    class_box = ansylab.combo_box("只看某个类别", names, 0)
-    show_names = ansylab.toggle("显示类别名", True)
-    reset_btn = ansylab.button("重置统计")
+    class_box = ansylab.ComboBox(items=names)
+    show_names = ansylab.Switch("显示类别名", True)
+    reset_btn = ansylab.PushButton("重置统计")
+
+    # ---- 布局 -------------------------------------------------------------
+    page = ansylab.VBoxLayout()
+    page.addWidget(view)                          # 视频高度跟随画面宽高比（完整不裁剪）
+    page.addWidget(info)
+    page.addWidget(detail)
+    bar = ansylab.HBoxLayout()
+    bar.addWidget(mode, 1)
+    bar.addWidget(again)
+    bar.addWidget(torch_sw)
+    page.addLayout(bar)
+    page.addWidget(cam_box)                       # 摄像头名较长，单独占一行
+    box = ansylab.GroupBox("参数")
+    form = ansylab.FormLayout(box)
+    form.addRow("分辨率", res_box)
+    form.addRow("相机帧率 (FPS)", fps_box)
+    form.addRow("置信度阈值", conf_slider)
+    form.addRow("只看某个类别", class_box)
+    form.addRow(show_names)
+    form.addRow(reset_btn)
+    page.addWidget(box)
+    ansylab.root.addLayout(page)
+
     live_widgets = (view, cam_box, torch_sw, res_box, fps_box, conf_slider,
                     class_box, show_names, reset_btn)
 
@@ -265,7 +291,7 @@ def main():
             cam = None
         buf = None
         torch_on = False
-        torch_sw.value = False
+        torch_sw.setChecked(False)
 
     def open_camera(request):
         nonlocal cam
@@ -285,23 +311,23 @@ def main():
         if mode.index != 0 or options.read() != request:
             active = None
             return
-        view.visible = False
+        view.setVisible(False)
         safe = options.fallback(request) if can_fallback else None
         if safe is not None:
             message = "%s 档%s，回退到 %s" % (options.rates[request.fps], reason, options.rates[safe.fps])
             pending_fallback = (safe, message)
             options.select_rate(safe)
-            info.set(message)
+            info.setText(message)
             print("[demo]", message)
         else:
-            info.set("相机%s，请检查镜头和相机权限" % reason)
+            info.setText("相机%s，请检查镜头和相机权限" % reason)
             hint = notice or options.tip
-            detail.set((hint + "\n" if hint else "") + "可换一个档位、重试相机或切换到纯 NPU 测速。")
-            again.visible = True
+            detail.setText((hint + "\n" if hint else "") + "可换一个档位、重试相机或切换到纯 NPU 测速。")
+            again.setVisible(True)
 
     if not cams:
-        view.visible = False
-        info.set("没有可用相机，可切换至纯 NPU 测速。")
+        view.setVisible(False)
+        info.setText("没有可用相机，可切换至纯 NPU 测速。")
 
     try:
         while ansylab.running():
@@ -313,20 +339,20 @@ def main():
                 pending_fallback = None
                 in_benchmark = selected
                 for widget in live_widgets:
-                    widget.visible = bool(cams) and not selected
-                again.label = "重新测速" if selected else "重试相机"
-                again.visible = selected
+                    widget.setVisible(bool(cams) and not selected)
+                again.setText("重新测速" if selected else "重试相机")
+                again.setVisible(selected)
                 if not selected and not cams:
-                    info.set("没有可用相机，可切换至纯 NPU 测速。")
-                    detail.set("")
+                    info.setText("没有可用相机，可切换至纯 NPU 测速。")
+                    detail.setText("")
 
             if in_benchmark:
                 if again.clicked or changed:
-                    again.enabled = False
+                    again.setEnabled(False)
                     try:
                         benchmark(model, mode, info, detail)
                     finally:
-                        again.enabled = True
+                        again.setEnabled(True)
                 ansylab.sleep(0.08)
                 continue
 
@@ -339,17 +365,17 @@ def main():
             retry = cam is None and again.clicked
             if request != active or pending_fallback is not None or retry:
                 close_camera()
-                again.visible = False
+                again.setVisible(False)
                 active = request
                 is_fallback = pending_fallback is not None and pending_fallback[0] == request
                 notice = pending_fallback[1] if is_fallback else ""
                 pending_fallback = None
                 cid, size, target = request
-                torch_sw.enabled = False
+                torch_sw.setEnabled(False)
                 camera = cams[options.lens_index]
                 target_label = options.rates[target] + (" FPS" if target else "")
-                info.set("正在打开 #%s  %s  ·  目标 %s" % (cid, size.replace("x", "×"), target_label))
-                detail.set(notice or ("正在自动选择相机档位…" if target > 30 else options.tip))
+                info.setText("正在打开 #%s  %s  ·  目标 %s" % (cid, size.replace("x", "×"), target_label))
+                detail.setText(notice or ("正在自动选择相机档位…" if target > 30 else options.tip))
                 if not open_camera(request):
                     camera_failed(request, "打开失败", target > 0 and not is_fallback)
                     continue
@@ -359,13 +385,13 @@ def main():
                     active = None
                     continue
                 capture_mode = cam.capture_mode
-                torch_sw.enabled = capture_mode == "analysis"
+                torch_sw.setEnabled(capture_mode == "analysis")
                 source = "%s取景 %s" % (MODE_NAMES[capture_mode], size.replace("x", "×"))
                 if cam.fps != target:
                     source += "（%d 档）" % cam.fps
                 if cam.actual_fps is not None and cam.actual_fps < target - max(1, target * 0.05):
                     notice = "选档时采集 %.1f FPS，未达目标 %d FPS" % (cam.actual_fps, target)
-                view.visible = True
+                view.setVisible(True)
                 actual_id = cam.current_id or cid
                 if actual_id != cid:
                     notice = "镜头 #%s 不可用，已切到 #%s" % (cid, actual_id)
@@ -383,12 +409,12 @@ def main():
                 continue
 
             # ---- 闪光灯
-            if capture_mode == "analysis" and bool(torch_sw.value) != torch_on:
-                torch_on = bool(torch_sw.value)
+            if capture_mode == "analysis" and torch_sw.isChecked() != torch_on:
+                torch_on = torch_sw.isChecked()
                 err = cam.set_torch(torch_on)
                 if err:
                     notice = "闪光灯：" + str(err)
-                    torch_sw.value = False
+                    torch_sw.setChecked(False)
                     torch_on = False
 
             try:
@@ -399,7 +425,7 @@ def main():
                 continue
             if frame is None:
                 timeouts += 1
-                info.set("读帧超时 · 正在等待相机")
+                info.setText("读帧超时 · 正在等待相机")
                 if timeouts >= timeout_limit:
                     camera_failed(request, "没有新帧", target > 30)
                 continue
@@ -411,7 +437,7 @@ def main():
                 total = 0
                 rates = FrameRates(cam, target)
 
-            dets = model.detect(frame, conf=conf_slider.value)
+            dets = model.detect(frame, conf=conf_slider.value())
             now = time.monotonic()
             updated = rates.detected(cam, now)
 
@@ -423,7 +449,7 @@ def main():
 
             if updated or last_status is None or now - last_status >= 0.25:
                 last_status = now
-                info.set("%s  实测采集 %s  推理 %s  本机绘制 %s FPS" % ((backend,) + rates.text()))
+                info.setText("%s  实测采集 %s  推理 %s  本机绘制 %s FPS" % ((backend,) + rates.text()))
                 actual = "%d×%d" % (frame.shape[1], frame.shape[0])
                 scaled = capture_mode != "analysis" and max(frame.shape[:2]) < max(map(int, size.split("x")))
                 status = "#%s  %s  目标 %s\n%s实际帧 %s" % (
@@ -434,7 +460,7 @@ def main():
                     tip = "采集持续偏低，可降低目标帧率或分辨率"
                 if notice or tip:
                     status += "\n" + (notice or tip)
-                detail.set(status)
+                detail.setText(status)
 
             if now - last_report >= 5.0:
                 print("[demo] capture=%s infer=%s display=%s" % rates.text(),
@@ -442,7 +468,7 @@ def main():
                           frames, total, actual_id, capture_mode, size, target, frame.shape[1], frame.shape[0]))
                 last_report = now
 
-            draw(frame, dets, model.names, rates.text(), show_names.value, backend)
+            draw(frame, dets, model.names, rates.text(), show_names.isChecked(), backend)
             view.show(frame)
     finally:
         try:

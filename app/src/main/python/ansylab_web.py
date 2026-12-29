@@ -125,79 +125,179 @@ class FrameBus:
 
 
 # --------------------------------------------------------------------------- #
-# 控件 → JSON
+# 控件树 → JSON
 # --------------------------------------------------------------------------- #
-def _describe(w, bridge=None):
-    """把一个控件对象转成网页要的 JSON。
+def _app():
+    import ansylab as _a
+    return _a
 
-    Python 侧的 `.label` 是只写的（写进 Kotlin 模型），读回来要问 bridge。
-    """
-    t = type(w).__name__
-    d = {"id": w.id, "type": t}
+
+def _as_int(value, default=0):
     try:
-        d["label"] = str(bridge.widgetLabelOf(w.id)) if bridge is not None else ""
-        d["region"] = str(bridge.widgetRegion(w.id)) if bridge is not None else "panel"
-        d["visible"] = bool(w.visible)
-        d["enabled"] = bool(w.enabled)
+        return int(value)
+    except Exception:
+        return default
+
+
+def _range_of(bridge, wid):
+    lo, hi, step = 0.0, 100.0, 1.0
+    try:
+        parts = str(bridge.widgetRange(wid)).split(",")
+        if len(parts) == 3:
+            lo, hi, step = float(parts[0]), float(parts[1]), float(parts[2])
+    except Exception:
+        pass
+    return lo, hi, step
+
+
+def _widget_props(node, t, bridge, a):
+    """控件特有字段。"""
+    wid = node.id
+    if t == "Slider":
+        lo, hi, step = _range_of(bridge, wid)
+        return dict(value=float(node.value()), min=lo, max=hi, step=step,
+                    orientation=int(bridge.widgetInt(wid, "orientation")),
+                    inverted=bool(bridge.widgetBoolProp(wid, "inverted")))
+    if t in ("SpinBox", "DoubleSpinBox"):
+        lo, hi, step = _range_of(bridge, wid)
+        return dict(value=float(node.value()), min=lo, max=hi, step=step,
+                    decimals=int(bridge.widgetInt(wid, "decimals")),
+                    prefix=str(bridge.widgetStr(wid, "prefix")),
+                    suffix=str(bridge.widgetStr(wid, "suffix")),
+                    wrapping=bool(bridge.widgetBoolProp(wid, "wrapping")))
+    if t == "Dial":
+        lo, hi, step = _range_of(bridge, wid)
+        return dict(value=float(node.value()), min=lo, max=hi, step=step,
+                    wrapping=bool(bridge.widgetBoolProp(wid, "wrapping")),
+                    notches=bool(bridge.widgetBoolProp(wid, "notches")))
+    if t == "LCDNumber":
+        return dict(value=float(node.value()), digits=int(bridge.widgetInt(wid, "digits")),
+                    mode=int(bridge.widgetInt(wid, "digitMode")))
+    if t == "ProgressBar":
+        lo, hi, _step = _range_of(bridge, wid)
+        fmt = str(bridge.widgetStr(wid, "format"))
+        show_text = bool(bridge.widgetBoolProp(wid, "showText"))
+        span = hi - lo
+        pct = ((float(node.value()) - lo) / span * 100.0) if span > 0 else 0.0
+        shown = fmt.replace("%p", "%.0f" % pct).replace("%v", "%.0f" % float(node.value())) \
+                   .replace("%m", "%.0f" % hi) if show_text else ""
+        return dict(value=float(node.value()), min=lo, max=hi, format=fmt,
+                    textVisible=show_text, displayText=shown,
+                    indeterminate=bool(bridge.widgetIndeterminate(wid)))
+    if t in ("Switch", "CheckBox"):
+        return dict(value=bool(node.isChecked()), text=str(node.text()))
+    if t == "RadioButton":
+        return dict(value=bool(node.isChecked()), text=str(node.text()),
+                    group=str(bridge.widgetStr(wid, "group")))
+    if t == "PushButton":
+        return dict(text=str(node.text()),
+                    checkable=bool(bridge.widgetBoolProp(wid, "checkable")),
+                    checked=bool(node.isChecked()))
+    if t == "Header":
+        return dict(text=str(node.text()))
+    if t == "Label":
+        return dict(text=str(node.text()), align=int(bridge.widgetInt(wid, "align")),
+                    imgSeq=int(a._image_seq.get(wid, 0)), hasImage=(wid in a._image_store))
+    if t == "LineEdit":
+        return dict(text=str(node.text()),
+                    placeholder=str(bridge.widgetStr(wid, "placeholder")),
+                    readOnly=bool(bridge.widgetBoolProp(wid, "readOnly")),
+                    maxLength=int(bridge.widgetInt(wid, "maxLength")),
+                    echoMode=int(bridge.widgetInt(wid, "echoMode")))
+    if t in ("TextEdit", "PlainTextEdit", "TextBrowser"):
+        return dict(text=str(node.text()),
+                    placeholder=str(bridge.widgetStr(wid, "placeholder")),
+                    readOnly=bool(bridge.widgetBoolProp(wid, "readOnly")))
+    if t == "ComboBox":
+        return dict(index=int(node.currentIndex()), items=list(node.items()),
+                    text=str(node.currentText()))
+    if t == "ListWidget":
+        return dict(index=int(node.currentRow()), items=list(node.items()))
+    if t == "TableWidget":
+        return dict(rows=int(node.rowCount()), cols=int(node.columnCount()),
+                    header=list(node.horizontalHeaderLabels()),
+                    cells=[list(r) for r in getattr(node, "_cells", [])])
+    if t == "Plot":
+        rows = node.window_points() if hasattr(node, "window_points") else []
+        rows = _downsample(rows, 64)
+        y0, y1 = getattr(node, "_y", (None, None))
+        return dict(channels=int(getattr(node, "_ch", 1)),
+                    max=int(getattr(node, "_n", 200)),
+                    window=float(getattr(node, "_win", 0.0) or 0.0),
+                    yMin=(None if y0 is None else float(y0)),
+                    yMax=(None if y1 is None else float(y1)),
+                    points=[list(p) for p in rows])
+    if t == "ImageWidget":
+        return dict(imgSeq=int(a._image_seq.get(wid, 0)), hasImage=(wid in a._image_store))
+    if t == "Joystick":
+        x, y = node.value()
+        return dict(x=float(x), y=float(y))
+    if t == "GroupBox":
+        return dict(text=str(node.title()),
+                    checkable=bool(bridge.widgetBoolProp(wid, "checkable")),
+                    checked=bool(bridge.widgetBool(wid)))
+    if t == "VideoWidget":
+        return dict(scaleMode=int(bridge.widgetInt(wid, "videoScale")))
+    if t == "ScrollArea":
+        return dict(maxHeight=int(bridge.widgetInt(wid, "maxHeight")),
+                    orientation=0)
+    if t == "Splitter":
+        return dict(orientation=int(bridge.widgetInt(wid, "orientation")))
+    return dict()
+
+
+def _child_json(entry, bridge):
+    node = entry.get("node")
+    out = {
+        "stretch": int(entry.get("stretch", 0)),
+        "row": int(entry.get("row", -1)),
+        "col": int(entry.get("col", -1)),
+        "rowSpan": int(entry.get("rowSpan", 1)),
+        "colSpan": int(entry.get("colSpan", 1)),
+        "title": str(entry.get("title", "")),
+    }
+    if node is None or type(node).__name__ == "_SpacerRef" or not hasattr(node, "id"):
+        out["spacer"] = True
+        out["node"] = None
+        return out
+    out["spacer"] = False
+    out["node"] = _describe(node, bridge)
+    return out
+
+
+def _describe(node, bridge=None):
+    """把一个控件/布局对象连同子树转成网页要的 JSON（PyQt 布局树）。"""
+    a = _app()
+    kind = getattr(node, "_kind", "widget")
+    if kind == "layout":
+        t = getattr(node, "NODE_TYPE", "vbox")
+        margins = getattr(node, "_margins", None)
+        return {
+            "kind": "layout", "id": str(node.id), "type": t,
+            "spacing": int(getattr(node, "_spacing", 8 if t == "form" else 6)),
+            "margins": list(margins) if margins else None,
+            "currentIndex": _as_int(bridge.nodeIndex(node.id)) if bridge is not None else 0,
+            "colStretch": {str(k): int(v) for k, v in getattr(node, "_col_stretch", {}).items()},
+            "rowStretch": {str(k): int(v) for k, v in getattr(node, "_row_stretch", {}).items()},
+            "children": [_child_json(c, bridge) for c in getattr(node, "children", [])],
+        }
+    t = type(node).__name__
+    d = {"kind": "widget", "id": str(node.id), "type": t}
+    try:
+        d["label"] = str(bridge.widgetLabelOf(node.id)) if bridge is not None else ""
+        d["visible"] = bool(node.isVisible())
+        d["enabled"] = bool(node.isEnabled())
+        d["tooltip"] = str(bridge.widgetStr(node.id, "tooltip")) if bridge is not None else ""
     except Exception:
         pass
     try:
-        if t == "Slider":
-            lo, hi, step = 0.0, 1.0, 0.01
-            if bridge is not None:
-                parts = str(bridge.widgetRange(w.id)).split(",")
-                if len(parts) == 3:
-                    lo, hi, step = float(parts[0]), float(parts[1]), float(parts[2])
-            d.update(value=float(w.value), min=lo, max=hi, step=step)
-        elif t in ("Toggle", "CheckBox"):
-            d.update(value=bool(w.value))
-        elif t == "Plot":
-            pts = getattr(w, "_plot", None)
-            y0, y1 = getattr(w, "_y", (None, None))
-            win = float(getattr(w, "_win", 0.0) or 0.0)
-            # 时间窗口在这里裁好再发，网页端不用再存时间戳
-            rows = w.window_points() if hasattr(w, "window_points") else (pts or [])
-            # 降采样：画布只有 640px，多于 64 个点肉眼看不出差别，
-            # 但 JSON 体积会随点数线性增长（IMU 三图曾达到 135 KB/次）
-            rows = _downsample(rows, 64)
-            d.update(channels=int(getattr(w, "_ch", 1)),
-                     max=int(getattr(w, "_n", 200)),
-                     window=win,
-                     yMin=(None if y0 is None else float(y0)),
-                     yMax=(None if y1 is None else float(y1)),
-                     points=[list(p) for p in rows])
-        elif t == "ProgressBar":
-            mx = 100.0
-            if bridge is not None:
-                parts = str(bridge.widgetRange(w.id)).split(",")
-                if len(parts) == 3:
-                    mx = float(parts[1])
-            d.update(value=float(w.value), max=mx,
-                     indeterminate=(bool(bridge.widgetIndeterminate(w.id))
-                                    if bridge is not None else False))
-        elif t in ("ComboBox", "RadioGroup"):
-            d.update(index=int(w.index), items=[str(x) for x in (w.items or [])])
-        elif t in ("TextField", "TextInput"):
-            d.update(text=str(w.value))
-        elif t == "TextOutput":
-            d.update(text=str(w.text))
-        elif t == "Button":
-            d.update(value=0)
-        elif t in ("Label", "Header"):
-            d.update(text=str(w.text))
-        elif t == "Image":
-            import ansylab as _a
-            d.update(imgSeq=int(_a._image_seq.get(w.id, 0)),
-                     hasImage=(w.id in _a._image_store))
-        elif t == "Joystick":
-            d.update(x=float(w.x), y=float(w.y), dual=False)
-        elif t == "DoubleJoystick":
-            lx, ly = w.left
-            rx, ry = w.right
-            d.update(x=float(lx), y=float(ly),
-                     x2=float(rx), y2=float(ry), dual=True)
+        d.update(_widget_props(node, t, bridge, a))
     except Exception as e:
         d["error"] = str(e)
+    if t in ("Widget", "GroupBox", "ScrollArea", "TabWidget", "StackedWidget", "Splitter"):
+        d["children"] = [_child_json(c, bridge) for c in getattr(node, "children", [])]
+    if t in ("TabWidget", "StackedWidget"):
+        d["currentIndex"] = _as_int(bridge.nodeIndex(node.id)) if bridge is not None else 0
     return d
 
 
@@ -467,19 +567,22 @@ class WebServer:
         return None
 
     def widgets_json(self):
-        out = []
-        for w in list(self.registry):
-            if getattr(w, "id", None) is None:
-                continue
-            out.append(_describe(w, self.bridge))
-        return out
+        """返回整棵布局树的 JSON：{"revision": n, "tree": root}。"""
+        root = _app()._root
+        rev = 0
+        if self.bridge is not None:
+            try:
+                rev = int(self.bridge.widgetRevision())
+            except Exception:
+                rev = 0
+        return {"revision": rev, "tree": _describe(root, self.bridge)}
 
     def _move_axis(self, w, value, control):
         if not isinstance(value, list) or len(value) not in (2, 3):
             return False, "摇杆需要两个坐标"
         x, y = map(float, value[:2])
         second = value[2] if len(value) == 3 else False
-        if not isinstance(second, bool) or (second and type(w).__name__ != "DoubleJoystick"):
+        if not isinstance(second, bool):
             return False, "摇杆编号无效"
         if not all(math.isfinite(v) and -1 <= v <= 1 for v in (x, y)):
             return False, "摇杆坐标越界"
@@ -537,20 +640,26 @@ class WebServer:
             return False, "控件不存在"
         t = type(w).__name__
         try:
-            if action == "set_joystick" and t in ("Joystick", "DoubleJoystick"):
+            if action == "set_joystick" and t == "Joystick":
                 return self._move_axis(w, value, control)
             if not w.enabled or not w.visible:
                 return False, "控件不可用"
-            if action == "set_value" and t == "Slider":
-                w.value = float(value)
-            elif action == "set_flag" and t in ("Toggle", "CheckBox"):
-                w.value = bool(value)
-            elif action == "set_index" and t in ("ComboBox", "RadioGroup"):
-                w.index = int(value)
-            elif action == "set_text" and t in ("TextField", "TextInput"):
+            if action == "set_value" and t in ("Slider", "SpinBox", "DoubleSpinBox",
+                                               "Dial", "ProgressBar", "LCDNumber"):
+                w.setValue(float(value))
+            elif action == "set_flag" and t in ("Switch", "CheckBox", "RadioButton"):
+                w.setChecked(bool(value))
+            elif action == "set_flag" and t == "GroupBox":
+                if w.isCheckable():
+                    w.setChecked(bool(value))
+            elif action == "set_index" and t == "ListWidget":
+                w.setCurrentRow(int(value))
+            elif action == "set_index" and t in ("ComboBox", "TabWidget", "StackedWidget"):
+                w.setCurrentIndex(int(value))
+            elif action == "set_text" and t in ("LineEdit", "TextEdit", "PlainTextEdit"):
                 # 网页上的「确定」= 写内容 + 标记提交，否则脚本读不到 submitted
                 self.bridge.widgetSubmitText(w.id, str(value))
-            elif action == "click" and t == "Button":
+            elif action == "click" and t == "PushButton":
                 self.bridge.widgetClick(w.id)
             else:
                 return False, "不支持的操作 %s/%s" % (t, action)
@@ -1016,6 +1125,31 @@ input[type=range]{width:100%;accent-color:#111;margin:10px 0 2px}
 .knob{position:absolute;left:50%;top:50%;width:32%;height:32%;border-radius:50%;
  background:#111;transform:translate(-50%,-50%);pointer-events:none;transition:none}
 body.dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
+/* ---- 布局树 ---- */
+.lay{display:flex;flex-direction:column;gap:6px;min-width:0}
+.lay.hrow{flex-direction:row;align-items:center}
+.lay.grid{display:grid;gap:6px}
+.lay.form{display:flex;flex-direction:column;gap:8px}
+.lay.stack{position:relative}
+.formrow{display:flex;align-items:center;gap:10px;min-width:0}
+.flabel{color:#666;font-size:13px;min-width:72px;flex:0 0 auto}
+.spacer{flex:1 1 0;min-width:0;min-height:0}
+.groupbox{border:1px solid #e6e6e6;border-radius:10px;padding:10px 12px;margin:4px 0}
+.gtitle{font-weight:600;font-size:14px;margin-bottom:6px}
+.scrollbox{border:1px solid #e6e6e6;border-radius:10px;padding:8px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.tabs{border:1px solid #e6e6e6;border-radius:10px;padding:8px}
+.tabbar{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}
+.tab{border:0;background:#f4f4f4;border-radius:8px;padding:6px 12px;font-size:13px;color:#666;min-width:0;flex:0 0 auto}
+.tab.on{background:#111;color:#fff}
+.list{display:flex;flex-direction:column;border:1px solid #e6e6e6;border-radius:10px;overflow:auto;max-height:200px}
+.listrow{padding:9px 12px;border-bottom:1px solid #f0f0f0;font-size:14px;cursor:pointer}
+.listrow:last-child{border-bottom:0}
+.listrow.on{background:#f4f4f4;font-weight:600}
+table.tbl{border-collapse:collapse;width:100%;font-size:13px}
+table.tbl td,table.tbl th{border:1px solid #e6e6e6;padding:6px 8px;text-align:left;white-space:nowrap}
+table.tbl th{background:#fafafa;color:#666;font-weight:600}
+.lcd{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:26px;letter-spacing:2px;background:#111;color:#8ef58e;border-radius:8px;padding:8px 12px;text-align:center}
+.videohint{border:1px dashed #ddd;border-radius:10px;padding:10px;color:#aaa;font-size:12px;text-align:center}
 </style></head><body>
 <header><h1>AnsyLab</h1><span id="stat">连接中…</span></header>
 <main>
@@ -1079,7 +1213,8 @@ setInterval(async () => {
   }
 }, 4000);
 
-const nodes = new Map();     // id -> {root, type, update, sig}
+const nodes = new Map();      // 控件 id -> builder 结果
+const nodeEls = new Map();    // 任意节点 id -> 根 DOM 元素
 let layoutKey = '';
 
 function el(tag, cls, text) {
@@ -1125,66 +1260,161 @@ async function send(id, action, value, control) {
 }
 
 // ---------------------------------------------------------------- 控件构建
+// 每种控件返回 {root, update(n), dispose?}。布局/容器由 renderNode 递归构建。
+function titleOf(w, fallback) {
+  const t = w.label || '';
+  return t || fallback || '';
+}
+
 function buildToggle(w) {
   const c = card(), row = el('div', 'row');
-  row.appendChild(el('span', 'name', w.label || '开关'));
+  const name = el('span', 'name', w.text || w.label || '开关');
+  row.appendChild(name);
   const sw = el('div', 'switch' + (w.value ? ' on' : ''));
   sw.appendChild(el('div', 'thumb'));
   row.appendChild(sw);
   c.appendChild(row);
   let val = !!w.value;
-  sw.addEventListener('click', () => { send(w.id, 'set_flag', !val); });
+  row.style.cursor = 'pointer';
+  row.addEventListener('click', () => { send(w.id, 'set_flag', !val); });
   return {
     root: c,
-    update(n) { val = !!n.value; sw.classList.toggle('on', val); }
+    update(n) { val = !!n.value; sw.classList.toggle('on', val); name.textContent = n.text || n.label || '开关'; }
   };
 }
 
 function buildCheckbox(w) {
-  const c = card(), row = el('div', 'opt');
+  const row = el('div', 'opt');
   const box = el('span', 'box' + (w.value ? ' on' : ''));
+  const name = el('span', 'name', w.text || w.label || '勾选');
   row.appendChild(box);
-  row.appendChild(el('span', 'name', w.label || '勾选'));
-  c.appendChild(row);
+  row.appendChild(name);
   let val = !!w.value;
   row.addEventListener('click', () => { send(w.id, 'set_flag', !val); });
-  return {root: c, update(n) { val = !!n.value; box.classList.toggle('on', val); }};
+  return {root: row, update(n) { val = !!n.value; box.classList.toggle('on', val); name.textContent = n.text || n.label || '勾选'; }};
+}
+
+function buildRadio(w) {
+  const row = el('div', 'opt');
+  const dot = el('span', 'dot' + (w.value ? ' on' : ''));
+  const name = el('span', 'name', w.text || w.label || '选项');
+  row.appendChild(dot);
+  row.appendChild(name);
+  row.addEventListener('click', () => { if (!w.value) send(w.id, 'set_flag', true); });
+  return {root: row, update(n) { w = n; dot.classList.toggle('on', !!n.value); name.textContent = n.text || n.label || '选项'; }};
 }
 
 function buildButton(w) {
-  const b = el('button', 'wide', w.label || '点击');
+  const b = el('button', 'wide', w.text || w.label || '点击');
   b.addEventListener('click', () => send(w.id, 'click', 0));
-  return {root: b, update(n) { b.textContent = n.label || '点击'; }};
+  const paint = n => {
+    b.textContent = n.text || n.label || '点击';
+    const on = !!n.checkable && !!n.checked;
+    b.style.background = on ? '#111' : '';
+    b.style.color = on ? '#fff' : '';
+    b.setAttribute('aria-pressed', n.checkable ? String(!!n.checked) : '');
+  };
+  paint(w);
+  return {root: b, update: paint};
 }
 
 function buildSlider(w) {
-  const c = card(), row = el('div', 'row');
-  row.appendChild(el('span', 'name', w.label || '滑块'));
+  const c = card();
+  const row = el('div', 'row');
+  const nm = el('span', 'name', w.label || '');
   const val = el('span', 'val', Number(w.value).toFixed(2));
-  row.appendChild(val);
+  row.appendChild(nm); row.appendChild(val);
   const r = el('input');
   r.type = 'range';
   r.min = w.min; r.max = w.max; r.step = w.step; r.value = w.value;
+  r.style.direction = w.inverted ? 'rtl' : '';
   c.appendChild(row); c.appendChild(r);
-  const fire = () => {
-    val.textContent = Number(r.value).toFixed(2);
-    send(w.id, 'set_value', Number(r.value));
-  };
+  const fire = () => { val.textContent = Number(r.value).toFixed(2); send(w.id, 'set_value', Number(r.value)); };
   r.addEventListener('input', () => { val.textContent = Number(r.value).toFixed(2); });
   r.addEventListener('change', fire);
   return {
     root: c,
     update(n) {
-      if (document.activeElement === r) return;   // 正在拖就别抢
-      r.value = n.value;
+      nm.textContent = n.label || '';
+      nm.style.display = n.label ? '' : 'none';
+      r.style.direction = n.inverted ? 'rtl' : '';
+      if (document.activeElement === r) return;
+      r.min = n.min; r.max = n.max; r.step = n.step; r.value = n.value;
       val.textContent = Number(n.value).toFixed(2);
     }
   };
 }
 
+function buildSpinBox(w) {
+  const c = card();
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const row = el('div', 'row');
+  if (w.prefix) row.appendChild(el('span', 'val', w.prefix));
+  const inp = el('input');
+  inp.type = 'number';
+  inp.min = w.min; inp.max = w.max; inp.step = w.step; inp.value = w.value;
+  inp.style.textAlign = 'center';
+  row.appendChild(inp);
+  if (w.suffix) row.appendChild(el('span', 'val', w.suffix));
+  c.appendChild(row);
+  inp.addEventListener('change', () => { if (inp.value !== '') send(w.id, 'set_value', Number(inp.value)); });
+  return {
+    root: c,
+    update(n) {
+      const kids = c.children;
+      if (kids[0] && kids[0].classList.contains('title')) kids[0].textContent = n.label || '';
+      if (document.activeElement !== inp) {
+        inp.min = n.min; inp.max = n.max; inp.step = n.step; inp.value = n.value;
+      }
+    }
+  };
+}
+
+function buildDial(w) {
+  const c = card();
+  const row = el('div', 'row');
+  const nm = el('span', 'name', w.label || '');
+  const val = el('span', 'val', Number(w.value).toFixed(1));
+  row.appendChild(nm); row.appendChild(val);
+  const r = el('input');
+  r.type = 'range';
+  r.min = w.min; r.max = w.max; r.step = w.step; r.value = w.value;
+  c.appendChild(row); c.appendChild(r);
+  r.addEventListener('input', () => { val.textContent = Number(r.value).toFixed(1); });
+  r.addEventListener('change', () => send(w.id, 'set_value', Number(r.value)));
+  return {
+    root: c,
+    update(n) {
+      nm.textContent = n.label || ''; nm.style.display = n.label ? '' : 'none';
+      if (document.activeElement !== r) { r.min = n.min; r.max = n.max; r.step = n.step; r.value = n.value; }
+      val.textContent = Number(n.value).toFixed(1);
+    }
+  };
+}
+
+function buildLcd(w) {
+  const c = card();
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const d = el('div', 'lcd', '');
+  c.appendChild(d);
+  const fmt = n => {
+    const v = Number(n.value) || 0;
+    const base = Number(n.mode) || 10;
+    let raw;
+    if (base === 16) raw = Math.round(v).toString(16).toUpperCase();
+    else if (base === 8) raw = Math.round(v).toString(8);
+    else if (base === 2) raw = Math.round(v).toString(2);
+    else raw = Math.abs(v - Math.round(v)) < 1e-9 ? String(Math.round(v)) : v.toFixed(2);
+    return raw.padStart(Math.max(1, n.digits || 4), ' ');
+  };
+  d.textContent = fmt(w);
+  return {root: c, update(n) { d.textContent = fmt(n); }};
+}
+
 function buildSelect(w) {
   const c = card(), row = el('div', 'row');
-  row.appendChild(el('span', 'name', w.label || '选择'));
+  const nm = el('span', 'name', w.label || '');
+  row.appendChild(nm);
   const sel = el('select');
   c.appendChild(row); row.appendChild(sel);
   const fill = (items, index) => {
@@ -1201,40 +1431,24 @@ function buildSelect(w) {
   return {
     root: c,
     update(n) {
-      const sig = (n.items || []).join('\u0001');
+      nm.textContent = n.label || ''; nm.style.display = n.label ? '' : 'none';
+      const sig = JSON.stringify(n.items || []);
       if (sig !== sel._sig) { sel._sig = sig; fill(n.items || [], n.index); }
       else if (document.activeElement !== sel) sel.value = n.index;
     }
   };
 }
 
-function buildRadio(w) {
-  const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
-  const dots = [];
-  (w.items || []).forEach((it, i) => {
-    const row = el('div', 'opt');
-    const dot = el('span', 'dot' + (i === w.index ? ' on' : ''));
-    row.appendChild(dot);
-    row.appendChild(el('span', 'name', it));
-    row.addEventListener('click', () => send(w.id, 'set_index', i));
-    c.appendChild(row);
-    dots.push(dot);
-  });
-  return {
-    root: c,
-    update(n) { dots.forEach((d, i) => d.classList.toggle('on', i === n.index)); }
-  };
-}
-
 function buildText(w) {
   const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
   const row = el('div', 'row');
   const inp = el('input');
-  inp.type = 'text';
+  inp.type = (w.echoMode && w.echoMode !== 0) ? 'password' : 'text';
   inp.value = w.text || '';
-  inp.placeholder = '输入内容';
+  inp.placeholder = w.placeholder || '输入内容';
+  if (w.maxLength > 0) inp.maxLength = w.maxLength;
+  inp.readOnly = !!w.readOnly;
   const btn = el('button', '', '确定');
   const submit = () => send(w.id, 'set_text', inp.value);
   btn.addEventListener('click', submit);
@@ -1243,30 +1457,39 @@ function buildText(w) {
   c.appendChild(row);
   return {
     root: c,
-    update(n) { if (document.activeElement !== inp) inp.value = n.text || ''; }
+    update(n) {
+      inp.type = (n.echoMode && n.echoMode !== 0) ? 'password' : 'text';
+      if (n.maxLength > 0) inp.maxLength = n.maxLength; else inp.removeAttribute('maxlength');
+      inp.readOnly = !!n.readOnly;
+      if (document.activeElement !== inp) inp.value = n.text || '';
+    }
   };
 }
 
 function buildTextArea(w) {
   const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
   const ta = el('textarea');
   ta.value = w.text || '';
+  ta.placeholder = w.placeholder || '';
+  ta.readOnly = !!w.readOnly;
   const btn = el('button', 'wide', '确定');
   btn.style.marginTop = '8px';
   btn.addEventListener('click', () => send(w.id, 'set_text', ta.value));
   c.appendChild(ta); c.appendChild(btn);
   return {
     root: c,
-    update(n) { if (document.activeElement !== ta) ta.value = n.text || ''; }
+    update(n) {
+      ta.readOnly = !!n.readOnly;
+      if (document.activeElement !== ta) ta.value = n.text || '';
+    }
   };
 }
 
 function buildOutput(w) {
   const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
   const pre = el('pre', '', w.text || '');
-  // 直接写死换行样式：不依赖外部 CSS，避免被别的规则影响
   pre.style.whiteSpace = 'pre-wrap';
   pre.style.wordBreak = 'break-all';
   c.appendChild(pre);
@@ -1274,7 +1497,6 @@ function buildOutput(w) {
     root: c,
     update(n) {
       const t = n.text == null ? '' : String(n.text);
-      // 不做「内容相同就跳过」：文本可能被清空或整段替换，直接覆盖最保险
       pre.textContent = t;
       pre.scrollTop = pre.scrollHeight;
     }
@@ -1283,7 +1505,7 @@ function buildOutput(w) {
 
 function buildProgress(w) {
   const c = card(), row = el('div', 'row');
-  row.appendChild(el('span', 'name', w.label || '进度'));
+  row.appendChild(el('span', 'name', w.label || ''));
   const val = el('span', 'val', '');
   row.appendChild(val);
   c.appendChild(row);
@@ -1299,10 +1521,12 @@ function buildProgress(w) {
         fill.style.width = '';
         val.textContent = '进行中';
       } else {
-        const max = Number(n.max) > 0 ? Number(n.max) : 100;
-        const p = Math.max(0, Math.min(1, (Number(n.value) || 0) / max));
+        const min = Number(n.min) || 0;
+        const max = Number(n.max) > min ? Number(n.max) : 100;
+        const p = Math.max(0, Math.min(1, ((Number(n.value) || 0) - min) / (max - min)));
         fill.style.width = (p * 100).toFixed(1) + '%';
-        val.textContent = Math.round(n.value || 0) + ' / ' + Math.round(max);
+        val.textContent = n.displayText != null ? n.displayText
+          : (Math.round(n.value || 0) + ' / ' + Math.round(max));
       }
     }
   };
@@ -1310,20 +1534,18 @@ function buildProgress(w) {
 
 function buildPlot(w) {
   const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
   const cv = el('canvas', 'plot');
   cv.width = 640; cv.height = 260;
   c.appendChild(cv);
   const ctx = cv.getContext('2d');
   const COLORS = ['#111111', '#e05252', '#4a90d9', '#2e9e5b', '#d98324'];
-  let last = null;
 
   function draw(n) {
     const pts = n.points || [];
     const ch = Math.max(1, Math.min(5, n.channels || 1));
     const W = cv.width, H = cv.height;
     ctx.clearRect(0, 0, W, H);
-    // 网格
     ctx.strokeStyle = '#e6e6e6';
     ctx.lineWidth = 1;
     for (let i = 1; i <= 3; i++) {
@@ -1353,7 +1575,6 @@ function buildPlot(w) {
     lo -= pad; hi += pad;
     const span = hi - lo;
     const maxPts = Math.max(2, n.max || 200);
-    // 时间窗口模式：按当前实际点数铺满；否则按固定点数窗口
     const spanPts = (n.window > 0) ? Math.max(2, pts.length) : maxPts;
     const stepX = W / (spanPts - 1);
 
@@ -1373,7 +1594,6 @@ function buildPlot(w) {
       if (started) ctx.stroke();
     }
 
-    // 最新值
     const lastP = pts[pts.length - 1];
     const names = ['x', 'y', 'z', 'c4', 'c5'];
     let txt = '';
@@ -1392,7 +1612,7 @@ function buildPlot(w) {
 
 function buildImage(w) {
   const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
   const img = el('img', 'shot');
   c.appendChild(img);
   let seq = -1;
@@ -1407,6 +1627,11 @@ function buildImage(w) {
   return {root: c, update: load};
 }
 
+function buildVideo(w) {
+  const d = el('div', 'videohint', '视频画面显示在上方');
+  return {root: d, update() {}};
+}
+
 // 序号跨布局重建递增，左右两侧由各自的按压指针控制。
 const controllerId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
 let axisSeq = 0;
@@ -1414,9 +1639,8 @@ const activePads = new Set();
 
 function buildJoystick(w) {
   const c = card();
-  if (w.label) c.appendChild(el('div', 'title', w.label));
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
   const wrap = el('div', 'pads');
-  const dual = w.type === 'DoubleJoystick';
   const updaters = [];
 
   function makePad(second, x0, y0) {
@@ -1426,7 +1650,7 @@ function buildJoystick(w) {
     const val = el('span', 'val', fmt(x0, y0));
     let pointer = null, timer = 0, heartbeat = 0, pending = false, generation = 0;
     let busy = false;
-    let holdUntil = 0;          // 松手后的一小段时间内不信服务端回传的值
+    let holdUntil = 0;
     let cx = x0, cy = y0;
 
     function fmt(x, y) {
@@ -1461,7 +1685,7 @@ function buildJoystick(w) {
       if (!ok && pointer !== null) stop();
     }
     function stop(ev) {
-      if (pointer === null || (ev?.pointerId != null && ev.pointerId !== pointer)) return;
+      if (pointer === null || (ev && ev.pointerId != null && ev.pointerId !== pointer)) return;
       pointer = null;
       generation++;
       activePads.delete(pad);
@@ -1495,7 +1719,6 @@ function buildJoystick(w) {
       window.addEventListener('pagehide', stop);
       paint(...pos(ev));
       transmit('begin');
-      // 静止按住时仍要刷新，不让失联保护误判为松手。
       heartbeat = setInterval(() => transmit('hold'), 200);
     });
     pad.addEventListener('pointermove', ev => {
@@ -1512,8 +1735,7 @@ function buildJoystick(w) {
 
     paint(x0, y0);
     updaters.push({
-      paint,
-      stop,
+      paint, stop,
       isDragging: () => pointer !== null,
       isHolding: () => Date.now() < holdUntil,
       second
@@ -1521,17 +1743,10 @@ function buildJoystick(w) {
     return [pad, val];
   }
 
-  // 每个摇杆（圆盘 + 数值）包成一列，整列居中
   const [p1, v1] = makePad(false, w.x || 0, w.y || 0);
   const w1 = el('div', 'padwrap');
   w1.appendChild(p1); w1.appendChild(v1);
   wrap.appendChild(w1);
-  if (dual) {
-    const [p2, v2] = makePad(true, w.x2 || 0, w.y2 || 0);
-    const w2 = el('div', 'padwrap');
-    w2.appendChild(p2); w2.appendChild(v2);
-    wrap.appendChild(w2);
-  }
   c.appendChild(wrap);
 
   return {
@@ -1539,7 +1754,6 @@ function buildJoystick(w) {
     dispose() { for (const u of updaters) u.stop(); },
     update(n) {
       for (const u of updaters) {
-        // 拖拽中不抢；刚松手的 400ms 内也不抢（等 [0,0] 生效）
         if (u.isDragging() || u.isHolding()) continue;
         u.paint(u.second ? (n.x2 || 0) : (n.x || 0),
                 u.second ? (n.y2 || 0) : (n.y || 0));
@@ -1548,47 +1762,123 @@ function buildJoystick(w) {
   };
 }
 
+function buildList(w) {
+  const c = card();
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const box = el('div', 'list');
+  c.appendChild(box);
+  let sig = '';
+  const fill = (items, index) => {
+    box.innerHTML = '';
+    (items || []).forEach((it, i) => {
+      const row = el('div', 'listrow' + (i === index ? ' on' : ''), it);
+      row.addEventListener('click', () => send(w.id, 'set_index', i));
+      box.appendChild(row);
+    });
+  };
+  fill(w.items || [], w.index);
+  sig = JSON.stringify(w.items || []) + '#' + w.index;
+  return {
+    root: c,
+    update(n) {
+      const s = JSON.stringify(n.items || []) + '#' + n.index;
+      if (s !== sig) { sig = s; fill(n.items || [], n.index); }
+    }
+  };
+}
+
+function buildTable(w) {
+  const c = card();
+  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const wrap = el('div');
+  wrap.style.overflowX = 'auto';
+  c.appendChild(wrap);
+  const draw = n => {
+    wrap.innerHTML = '';
+    const tbl = el('table', 'tbl');
+    const cols = n.cols || 0;
+    if (!cols) return;
+    const head = n.header || [];
+    if (head.length) {
+      const tr = el('tr');
+      for (let i = 0; i < cols; i++) tr.appendChild(el('th', '', head[i] || ''));
+      tbl.appendChild(tr);
+    }
+    (n.cells || []).forEach(row => {
+      const tr = el('tr');
+      for (let i = 0; i < cols; i++) tr.appendChild(el('td', '', (row && row[i]) || ''));
+      tbl.appendChild(tr);
+    });
+    wrap.appendChild(tbl);
+  };
+  draw(w);
+  return {root: c, update: draw};
+}
+
+function hasLabel(w) {
+  return !!(w && w.label);
+}
+
 const BUILDERS = {
   Label: w => {
-    const d = el('div', '', w.text || w.label);
-    return {
-      root: d,
-      update(n) {
-        const t = n.text || n.label || '';
-        if (d.textContent !== t) d.textContent = t;
-      }
+    const d = el('div');
+    d.style.padding = '4px';
+    const tx = el('div', '', w.text || w.label || '');
+    const img = el('img', 'shot');
+    img.style.display = 'none';
+    d.appendChild(img); d.appendChild(tx);
+    let seq = -1;
+    const load = n => {
+      const t = n.text || n.label || '';
+      if (tx.textContent !== t) tx.textContent = t;
+      d.style.textAlign = ['left', 'center', 'right'][n.align || 0] || 'left';
+      if (!n.hasImage) { img.style.display = 'none'; return; }
+      if (n.imgSeq === seq) return;
+      seq = n.imgSeq;
+      img.style.display = 'block';
+      img.src = api('/api/image?id=' + encodeURIComponent(n.id) + '&v=' + seq);
     };
+    load(w);
+    return {root: d, update: load};
   },
-  Header: w => ({root: el('h3', '', w.text || w.label), update() {}}),
+  Header: w => {
+    const d = el('h3', '', w.text || w.label || '');
+    return {root: d, update(n) { d.textContent = n.text || n.label || ''; }};
+  },
   Divider: w => ({root: el('hr'), update() {}}),
-  Button: buildButton,
-  Toggle: buildToggle,
+  PushButton: buildButton,
+  Switch: buildToggle,
   CheckBox: buildCheckbox,
+  RadioButton: buildRadio,
   Slider: buildSlider,
+  SpinBox: buildSpinBox,
+  DoubleSpinBox: buildSpinBox,
+  Dial: buildDial,
+  LCDNumber: buildLcd,
   ComboBox: buildSelect,
-  RadioGroup: buildRadio,
-  TextField: buildText,
-  TextInput: buildTextArea,
-  TextOutput: buildOutput,
+  ListWidget: buildList,
+  TableWidget: buildTable,
+  LineEdit: buildText,
+  TextEdit: buildTextArea,
+  PlainTextEdit: buildTextArea,
+  TextBrowser: buildOutput,
   ProgressBar: buildProgress,
   Plot: buildPlot,
-  Image: buildImage,
+  ImageWidget: buildImage,
+  VideoWidget: buildVideo,
   Joystick: buildJoystick,
-  DoubleJoystick: buildJoystick,
 };
 
-function structureKey(list) {
-  return list.filter(w => w.visible !== false && BUILDERS[w.type])
-             .map(w => w.id + ':' + w.type + ':' + (w.region || 'panel')).join(',');
+// ---------------------------------------------------------------- 布局树渲染
+
+function applyDisplay(ele, w) {
+  ele.style.display = (ele._stackHidden || (w && w.visible === false)) ? 'none' : '';
 }
 
-function widgetList(list) {
-  return list.filter(w => w.visible !== false && BUILDERS[w.type]);
-}
-
-const REGIONS = [['main', '固定区'], ['panel', '折叠区']];
-
-function updateNode(n, w) {
+function updateCommon(n, w) {
+  if (!n || !w) return;
+  applyDisplay(n.root, w);
+  n.root.title = w.tooltip || '';
   const disabled = w.enabled === false;
   if (disabled !== n.disabled) {
     if (disabled && n.dispose) n.dispose();
@@ -1600,49 +1890,366 @@ function updateNode(n, w) {
   }
   if (n.update) n.update(w);
 }
-function rebuild(list) {
-  for (const node of nodes.values()) if (node.dispose) node.dispose();
-  const box = document.getElementById('widgets');
-  box.innerHTML = '';
-  nodes.clear();
-  const items = widgetList(list);
-  const both = REGIONS.some(([r]) => items.some(w => (w.region || 'panel') === r))
-    && items.some(w => (w.region || 'panel') === 'main');
-  for (const [reg, name] of REGIONS) {
-    const group = items.filter(w => (w.region || 'panel') === reg);
-    if (!group.length) continue;
-    if (both) box.appendChild(el('div', 'regionhead', name));
-    for (const w of group) {
-      const n = BUILDERS[w.type](w);
-      n.type = w.type;
-      updateNode(n, w);
-      box.appendChild(n.root);
-      nodes.set(w.id, n);
-    }
+
+function isExpandingNode(node) {
+  if (!node) return false;
+  if (node.kind === 'layout') return node.type !== 'form';
+  const t = node.type;
+  return ['Slider', 'ProgressBar', 'LineEdit', 'TextEdit', 'PlainTextEdit',
+          'TextBrowser', 'ComboBox', 'Plot', 'ImageWidget', 'ListWidget',
+          'TableWidget', 'SpinBox', 'DoubleSpinBox', 'ScrollArea', 'Widget',
+          'GroupBox', 'TabWidget', 'StackedWidget', 'Splitter'].indexOf(t) >= 0;
+}
+
+function applyGrow(ele, c, node, parentType) {
+  const s = Number(c.stretch) || 0;
+  if (parentType === 'vbox') {
+    if (s > 0) ele.style.flexGrow = String(s);
+  } else if (parentType === 'hbox' || parentType === 'splitter') {
+    if (s > 0) ele.style.flexGrow = String(s);
+    else if (parentType === 'splitter') ele.style.flexGrow = '1';
+    else if (isExpandingNode(node)) ele.style.flexGrow = '1';
+    ele.style.minWidth = '0';
   }
 }
 
-function apply(list) {
-  const key = structureKey(list);
-  if (key !== layoutKey) {
-    layoutKey = key;
-    rebuild(list);
+function renderChild(c, parentType, parentNode) {
+  if (c.spacer || !c.node) {
+    const sp = el('div', 'spacer');
+    sp.style.flexGrow = String(Math.max(1, Number(c.stretch) || 1));
+    return sp;
+  }
+  const node = c.node;
+  const ele = renderNode(node);
+  applyGrow(ele, c, node, parentType);
+
+  if (parentType === 'grid') {
+    const col = Math.max(0, Number(c.col) || 0);
+    const row = Math.max(0, Number(c.row) || 0);
+    ele.style.gridColumn = (col + 1) + ' / span ' + Math.max(1, Number(c.colSpan) || 1);
+    ele.style.gridRow = (row + 1) + ' / span ' + Math.max(1, Number(c.rowSpan) || 1);
+    ele.style.minWidth = '0';
+  }
+  return ele;
+}
+
+function padCss(margins) {
+  if (!margins) return '';
+  return margins.map(m => Math.max(0, Number(m) || 0) + 'px').join(' ');
+}
+
+function renderLayoutChildren(container, node, cls, dir) {
+  container.className = 'lay ' + cls;
+  if (node.spacing != null) container.style.gap = (Number(node.spacing) || 0) + 'px';
+  if (node.margins) container.style.padding = padCss(node.margins);
+  for (const c of node.children || []) {
+    container.appendChild(renderChild(c, node.type, node));
+  }
+}
+
+function renderLayout(node) {
+  let root;
+  if (node.type === 'vbox') {
+    root = el('div');
+    renderLayoutChildren(root, node, 'vbox', 'column');
+  } else if (node.type === 'hbox') {
+    root = el('div');
+    renderLayoutChildren(root, node, 'hbox', 'row');
+    root.classList.add('hrow');
+  } else if (node.type === 'grid') {
+    root = el('div');
+    root.className = 'lay grid';
+    if (node.spacing != null) root.style.gap = (Number(node.spacing) || 0) + 'px';
+    if (node.margins) root.style.padding = padCss(node.margins);
+    const children = node.children || [];
+    let cols = 1;
+    for (const c of children) {
+      cols = Math.max(cols, Math.max(0, Number(c.col) || 0) + Math.max(1, Number(c.colSpan) || 1));
+    }
+    const weights = {};
+    for (const k in (node.colStretch || {})) weights[Number(k)] = Number(node.colStretch[k]);
+    for (const c of children) {
+      if (c.node && !c.spacer && isExpandingNode(c.node)) {
+        const col = Math.max(0, Number(c.col) || 0);
+        if (!weights[col]) weights[col] = 1;
+      }
+    }
+    const spec = [];
+    for (let i = 0; i < cols; i++) spec.push(weights[i] ? ('minmax(0,' + weights[i] + 'fr)') : 'auto');
+    root.style.gridTemplateColumns = spec.join(' ');
+    for (const c of children) root.appendChild(renderChild(c, 'grid', node));
+  } else if (node.type === 'form') {
+    root = el('div');
+    root.className = 'lay form';
+    if (node.spacing != null) root.style.gap = (Number(node.spacing) || 0) + 'px';
+    if (node.margins) root.style.padding = padCss(node.margins);
+    for (const c of node.children || []) {
+      if (c.spacer || !c.node) continue;
+      const row = el('div', 'formrow');
+      if (c.title) row.appendChild(el('div', 'flabel', c.title));
+      const ele = renderChild(c, 'form', node);
+      ele.style.flex = '1 1 0';
+      ele.style.minWidth = '0';
+      row.appendChild(ele);
+      root.appendChild(row);
+    }
+  } else if (node.type === 'stack') {
+    root = el('div');
+    root.className = 'lay stack';
+    if (node.margins) root.style.padding = padCss(node.margins);
+    const pages = [];
+    for (const c of node.children || []) {
+      if (c.spacer || !c.node) continue;
+      const ele = renderNode(c.node);
+      ele.style.minWidth = '0';
+      root.appendChild(ele);
+      pages.push({ele, node: c.node});
+    }
+    const update = n => {
+      const idx = Number(n.currentIndex) || 0;
+      pages.forEach((p, i) => {
+        p.ele._stackHidden = i !== idx;
+        if (p.node.kind === 'layout') p.ele.style.display = p.ele._stackHidden ? 'none' : '';
+        else applyDisplay(p.ele, p.node);
+      });
+    };
+    update(node);
+    layoutUpdaters.set(node.id, update);
+  } else {
+    root = el('div');
+    renderLayoutChildren(root, node, 'vbox', 'column');
+  }
+  root.dataset.nid = node.id;
+  nodeEls.set(node.id, root);
+  return root;
+}
+
+function renderChildrenVbox(container, node, gap) {
+  container.style.display = 'flex';
+  container.style.flexDirection = 'column';
+  container.style.gap = (gap == null ? 6 : gap) + 'px';
+  container.style.minWidth = '0';
+  for (const c of node.children || []) container.appendChild(renderChild(c, 'vbox', node));
+}
+
+function renderTabs(node) {
+  const root = el('div', 'tabs');
+  const bar = el('div', 'tabbar');
+  root.appendChild(bar);
+  const pages = [];
+  const tabs = [];
+  (node.children || []).forEach((c, i) => {
+    const tab = el('button', 'tab', c.title || ('页 ' + (i + 1)));
+    tab.type = 'button';
+    tab.addEventListener('click', () => send(node.id, 'set_index', i));
+    bar.appendChild(tab);
+    tabs.push(tab);
+    if (c.node) {
+      const ele = renderNode(c.node);
+      root.appendChild(ele);
+      pages.push({ele, node: c.node});
+    }
+  });
+  const n0 = nodes.get(node.id);
+  const update = n => {
+    const idx = Number(n.currentIndex) || 0;
+    tabs.forEach((t, i) => t.classList.toggle('on', i === idx));
+    pages.forEach((p, i) => {
+      p.ele._stackHidden = i !== idx;
+      if (p.node.kind === 'layout') p.ele.style.display = p.ele._stackHidden ? 'none' : '';
+      else applyDisplay(p.ele, p.node);
+    });
+  };
+  update(node);
+  return {root, update};
+}
+
+function renderStacked(node) {
+  const root = el('div', 'lay stack');
+  const pages = [];
+  (node.children || []).forEach(c => {
+    if (!c.node) return;
+    const ele = renderNode(c.node);
+    root.appendChild(ele);
+    pages.push({ele, node: c.node});
+  });
+  const update = n => {
+    const idx = Number(n.currentIndex) || 0;
+    pages.forEach((p, i) => {
+      p.ele._stackHidden = i !== idx;
+      if (p.node.kind === 'layout') p.ele.style.display = p.ele._stackHidden ? 'none' : '';
+      else applyDisplay(p.ele, p.node);
+    });
+  };
+  update(node);
+  return {root, update};
+}
+
+function renderContainerWidget(node) {
+  const t = node.type;
+  if (t === 'Widget') {
+    const box = el('div');
+    renderChildrenVbox(box, node, 6);
+    return {root: box, update() {}};
+  }
+  if (t === 'GroupBox') {
+    const box = el('div', 'groupbox');
+    const title = el('div', 'gtitle');
+    const cb = el('span', 'box');
+    cb.style.cssText = 'display:none;width:14px;height:14px;border:1.5px solid #999;border-radius:3px;vertical-align:-2px;margin-right:6px;text-align:center;line-height:12px;font-size:11px';
+    const titleTx = el('span', '', node.text || node.label || '');
+    title.appendChild(cb); title.appendChild(titleTx);
+    let checkable = !!node.checkable, checked = !!node.checked;
+    title.addEventListener('click', () => {
+      if (checkable) send(node.id, 'set_flag', !checked);
+    });
+    box.appendChild(title);
+    const body = el('div');
+    renderChildrenVbox(body, node, 6);
+    box.appendChild(body);
+    return {
+      root: box,
+      update(st) {
+        checkable = !!st.checkable;
+        checked = !!st.checked;
+        const tx = st.text || st.label || '';
+        titleTx.textContent = tx;
+        title.style.display = (tx || checkable) ? '' : 'none';
+        cb.style.display = checkable ? 'inline-block' : 'none';
+        cb.style.background = checked ? '#111' : 'transparent';
+        cb.style.color = '#fff';
+        cb.textContent = checked ? '✓' : '';
+        title.style.cursor = checkable ? 'pointer' : '';
+      }
+    };
+  }
+  if (t === 'ScrollArea') {
+    const box = el('div', 'scrollbox');
+    box.style.maxHeight = (Number(node.maxHeight) || 220) + 'px';
+    for (const c of node.children || []) box.appendChild(renderChild(c, 'vbox', node));
+    return {root: box, update() {}};
+  }
+  if (t === 'TabWidget') return renderTabs(node);
+  if (t === 'StackedWidget') return renderStacked(node);
+  if (t === 'Splitter') {
+    const box = el('div', 'lay');
+    box.classList.add(Number(node.orientation) === 1 ? 'vbox' : 'hrow');
+    box.style.gap = '6px';
+    const ptype = Number(node.orientation) === 1 ? 'vbox' : 'splitter';
+    for (const c of node.children || []) box.appendChild(renderChild(c, ptype, node));
+    return {root: box, update() {}};
+  }
+  const d = el('div');
+  return {root: d, update() {}};
+}
+
+const layoutUpdaters = new Map();
+
+function renderNode(node) {
+  if (!node) return el('div');
+  if (node.kind === 'layout') return renderLayout(node);
+  const t = node.type;
+  if (['Widget', 'GroupBox', 'ScrollArea', 'TabWidget', 'StackedWidget', 'Splitter'].indexOf(t) >= 0) {
+    const n = renderContainerWidget(node);
+    n.type = t;
+    updateCommon(n, node);
+    nodes.set(node.id, n);
+    nodeEls.set(node.id, n.root);
+    n.root.dataset.nid = node.id;
+    return n.root;
+  }
+  const builder = BUILDERS[t];
+  if (!builder) {
+    const d = el('div');
+    nodeEls.set(node.id, d);
+    return d;
+  }
+  const n = builder(node);
+  n.type = t;
+  nodes.set(node.id, n);
+  nodeEls.set(node.id, n.root);
+  n.root.dataset.nid = node.id;
+  updateCommon(n, node);
+  return n.root;
+}
+
+function hasVisibleDisplay(node) {
+  if (!node) return false;
+  if (node.kind === 'widget') {
+    if (node.type === 'VideoWidget' && node.visible !== false) return true;
+    for (const c of node.children || []) {
+      if (c.node && hasVisibleDisplay(c.node)) return true;
+    }
+    return false;
+  }
+  for (const c of node.children || []) {
+    if (c.node && hasVisibleDisplay(c.node)) return true;
+  }
+  return false;
+}
+
+function childKey(c) {
+  if (c.spacer || !c.node) return '_' + (c.stretch || 0);
+  return [c.stretch, c.row, c.col, c.rowSpan, c.colSpan, c.title || ''].join('/') + '=' + treeKey(c.node);
+}
+
+function treeKey(node) {
+  if (!node) return '';
+  if (node.kind === 'layout') {
+    return node.id + ':' + node.type + ':' + node.spacing + ':' + JSON.stringify(node.margins) +
+           ':' + JSON.stringify(node.colStretch || {}) + ':' + JSON.stringify(node.rowStretch || {}) +
+           '[' + (node.children || []).map(childKey).join(',') + ']';
+  }
+  let k = node.id + ':' + node.type;
+  if (node.children) k += '[' + node.children.map(childKey).join(',') + ']';
+  return k;
+}
+
+function updateTree(node) {
+  if (!node) return;
+  if (node.kind === 'layout') {
+    const up = layoutUpdaters.get(node.id);
+    if (up) up(node);
+    for (const c of node.children || []) if (c.node) updateTree(c.node);
     return;
   }
-  for (const w of list) {
-    const n = nodes.get(w.id);
-    if (!n) continue;
-    if (w.visible === false) { n.root.style.display = 'none'; continue; }
-    n.root.style.display = '';
-    updateNode(n, w);
+  const n = nodes.get(node.id);
+  if (n) updateCommon(n, node);
+  if (node.children) for (const c of node.children) if (c.node) updateTree(c.node);
+}
+
+function rebuild(tree) {
+  for (const n of nodes.values()) if (n.dispose) n.dispose();
+  layoutUpdaters.clear();
+  const box = document.getElementById('widgets');
+  box.innerHTML = '';
+  nodes.clear();
+  nodeEls.clear();
+  if (tree) box.appendChild(renderNode(tree));
+}
+
+function applyTree(msg) {
+  const tree = msg && msg.tree;
+  if (!tree) return;
+  wantsStream = hasVisibleDisplay(tree);
+  view.style.display = wantsStream ? 'block' : 'none';
+  updateStream();
+  if (window.__acSetVideoTools) window.__acSetVideoTools(wantsStream);
+  const key = treeKey(tree);
+  if (key !== layoutKey) {
+    layoutKey = key;
+    rebuild(tree);
+  } else {
+    updateTree(tree);
   }
+  document.getElementById('stat').textContent = '已连接';
 }
 
 async function refresh() {
   try {
     const r = await fetch(api('/api/widgets'));
-    const list = JSON.parse(await r.text());
-    if (!wsOk) applyList(list);
+    const msg = JSON.parse(await r.text());
+    if (!wsOk) applyTree(msg);
   } catch (e) {
     document.getElementById('stat').textContent = '断开';
   }
@@ -1651,14 +2258,6 @@ async function refresh() {
 // ---------------------------------------------------------------- 实时通道
 // 优先用 WebSocket 推送控件状态；连不上就退回 1 秒轮询。
 let wsOk = false;
-function applyList(list) {
-  wantsStream = list.some(w => w.type === 'Display' && w.visible !== false);
-  view.style.display = wantsStream ? 'block' : 'none';
-  updateStream();
-  if (window.__acSetVideoTools) window.__acSetVideoTools(wantsStream);
-  apply(list);
-  document.getElementById('stat').textContent = '已连接';
-}
 
 function connectWs() {
   let ws;
@@ -1670,7 +2269,7 @@ function connectWs() {
   }
   ws.onopen = () => { wsOk = true; };
   ws.onmessage = ev => {
-    try { applyList(JSON.parse(ev.data)); } catch (e) {}
+    try { applyTree(JSON.parse(ev.data)); } catch (e) {}
   };
   ws.onclose = () => {
     wsOk = false;

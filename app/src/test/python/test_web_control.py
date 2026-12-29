@@ -19,20 +19,20 @@ def load_web():
 web = load_web()
 
 
-class Button:
+class PushButton:
     id = "btn"
     enabled = True
     visible = True
 
 
-class DoubleJoystick(Button):
+class Joystick(PushButton):
     id = "axis"
 
 
 class RemoteInputTest(unittest.TestCase):
     def setUp(self):
-        self.button = Button()
-        self.pad = DoubleJoystick()
+        self.button = PushButton()
+        self.pad = Joystick()
         self.bridge = Mock()
         self.server = web.WebServer([self.pad, self.button], self.bridge)
         self.now = 20.0
@@ -40,8 +40,8 @@ class RemoteInputTest(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
-    def move(self, phase, seq, right=False, client="A"):
-        return self.server.apply("axis", "set_joystick", [0.4, -0.2, right],
+    def move(self, phase, seq, second=False, client="A"):
+        return self.server.apply("axis", "set_joystick", [0.4, -0.2, second],
                                  dict(client=client, seq=seq, phase=phase))[0]
 
     def test_hidden_disabled_removed_and_stopped(self):
@@ -58,16 +58,17 @@ class RemoteInputTest(unittest.TestCase):
         self.server.stop()
         self.assertFalse(self.move("begin", 1))
 
-    def test_axes_independent_and_no_late_motion(self):
-        self.assertTrue(self.move("begin", 1))
-        self.assertTrue(self.move("begin", 2, right=True))
-        self.assertTrue(self.move("end", 5, right=True))
-        self.assertFalse(self.move("hold", 4, right=True))
-        self.assertFalse(self.move("hold", 6, right=True))
-        self.bridge.widgetSetJoystick.assert_called_with("axis", 0.0, 0.0, True)
+    def test_hold_ordering_and_no_late_motion(self):
+        self.assertTrue(self.move("begin", 2))
+        self.assertFalse(self.move("hold", 1))
         self.assertTrue(self.move("hold", 3))
-        self.assertFalse(self.move("hold", 2))
-        self.assertTrue(self.move("end", 7))
+        self.assertTrue(self.move("end", 5))
+        self.assertFalse(self.move("hold", 4))
+        self.assertFalse(self.move("hold", 6))
+        self.bridge.widgetSetJoystick.assert_called_with("axis", 0.0, 0.0, False)
+        self.assertTrue(self.move("begin", 7))
+        self.assertFalse(self.move("begin", 6))
+        self.assertTrue(self.move("end", 8))
         self.assertFalse(self.move("begin", 1))
         self.bridge.widgetSetJoystick.assert_called_with("axis", 0.0, 0.0, False)
 

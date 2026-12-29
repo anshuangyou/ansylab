@@ -11,26 +11,112 @@ from unittest.mock import patch
 DEMO = Path(__file__).resolve().parents[2] / "main/assets/demo/serial/main.py"
 
 
-class Widget:
-    def __init__(self, value=None, index=0):
+class WidgetBase:
+    def __init__(self, value=None):
         self.value = value
-        self.index = index
         self.clicked = self.submitted = False
-        self.updates = 0
-        self.peak = 0
 
-    def set(self, value):
-        self.value = value
-        self.updates += 1
-        self.peak = max(self.peak, len(str(value)))
-
-    set_text = set
+    def show(self):
+        pass
 
     def hide(self):
         pass
 
-    def show(self):
+
+class LabelWidget(WidgetBase):
+    def setText(self, value):
+        self.value = str(value)
+
+    def text(self):
+        return "" if self.value is None else str(self.value)
+
+
+class OutputWidget(WidgetBase):
+    def __init__(self):
+        super().__init__("")
+        self.updates = 0
+        self.peak = 0
+
+    def setText(self, value):
+        self.value = str(value)
+        self.updates += 1
+        self.peak = max(self.peak, len(str(value)))
+
+    text = setText
+
+
+class ButtonWidget(WidgetBase):
+    def setText(self, value):
+        self.value = value
+
+
+class SwitchWidget(WidgetBase):
+    def isChecked(self):
+        return bool(self.value)
+
+    def setChecked(self, v):
+        self.value = bool(v)
+
+
+class ComboWidget(WidgetBase):
+    def __init__(self, items, index=0):
+        items = list(items or [])
+        index = max(0, min(int(index), len(items) - 1)) if items else 0
+        super().__init__(items[index] if items else "")
+        self._items = items
+        self.index = index
+
+    def currentIndex(self):
+        return self.index
+
+    def setCurrentIndex(self, i):
+        self.index = int(i)
+        if 0 <= self.index < len(self._items):
+            self.value = self._items[self.index]
+
+    def currentText(self):
+        return self.value
+
+    def items(self):
+        return list(self._items)
+
+    def set_items(self, items, index=0):
+        self._items = list(items)
+        self.index = int(index)
+        self.value = self._items[self.index] if self._items else ""
+
+
+class TextInputWidget(WidgetBase):
+    def text(self):
+        return "" if self.value is None else str(self.value)
+
+    toPlainText = text
+
+    def setText(self, value):
+        self.value = str(value)
+
+    setPlainText = setText
+
+
+class SliderWidget:
+    def __init__(self, value=0.0):
+        self._val = value
+
+    def value(self):
+        return self._val
+
+    def setValue(self, v):
+        self._val = v
+
+
+class Stub:
+    """布局/容器占位：布局在网页与界面测试里不参与断言。"""
+
+    def __init__(self, *args, **kwargs):
         pass
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
 
 
 class SerialDemoTest(unittest.TestCase):
@@ -94,26 +180,59 @@ class SerialDemoTest(unittest.TestCase):
             def stats(self):
                 return {"drop": case.dropped}
 
-        def widget(name, value=None, *args, **kwargs):
-            obj = Widget(value)
+        def label(text="", **kwargs):
+            obj = LabelWidget(text)
+            self.widgets[str(text)] = obj
+            return obj
+
+        def switch(text="", checked=False, **kwargs):
+            obj = SwitchWidget(bool(checked))
+            self.widgets[str(text)] = obj
+            return obj
+
+        def button(text="", **kwargs):
+            obj = ButtonWidget(text)
+            self.widgets[str(text)] = obj
+            return obj
+
+        combo_count = [0]
+
+        def combo(items=None, index=0, **kwargs):
+            obj = ComboWidget(items or [], index)
+            n = combo_count[0]
+            combo_count[0] += 1
+            name = "串口" if n == 0 else ("波特率" if n == 1 else "combo%d" % n)
             self.widgets[name] = obj
             return obj
 
-        def combo(name, choices, index, **kwargs):
-            obj = widget(name, choices[index])
-            obj.index = index
+        def text_edit(text="", **kwargs):
+            obj = TextInputWidget(str(text))
+            if kwargs.get("placeholder"):
+                self.widgets[str(kwargs["placeholder"])] = obj
+            return obj
+
+        def line_edit(text="", **kwargs):
+            obj = TextInputWidget(str(text))
+            if kwargs.get("placeholder"):
+                self.widgets[str(kwargs["placeholder"])] = obj
             return obj
 
         def output(*args, **kwargs):
-            obj = Widget("")
+            obj = OutputWidget()
             self.outputs.append(obj)
             return obj
 
+        def slider(orientation=0, **kwargs):
+            return SliderWidget(float(kwargs.get("value", 0.0)))
+
         self.api = types.SimpleNamespace(
-            Serial=Port, combo_box=combo, label=widget, toggle=widget, button=widget,
-            text_input=widget, text_field=widget, text_output=output, header=widget,
-            slider=lambda label, lo, hi, step, value, **kwargs: widget(label, value),
-            plot=widget, log=lambda message: None,
+            Serial=Port, Label=label, Switch=switch, PushButton=button,
+            ComboBox=combo, TextEdit=text_edit, LineEdit=line_edit,
+            TextBrowser=output, Header=label, Slider=slider,
+            Plot=lambda *a, **kw: Stub(), Horizontal=0, Vertical=1,
+            VBoxLayout=Stub, HBoxLayout=Stub, FormLayout=Stub, GridLayout=Stub,
+            GroupBox=Stub, TabWidget=Stub, root=Stub(),
+            log=lambda message: None,
         )
         spec = importlib.util.spec_from_file_location("serial_demo", DEMO)
         self.demo = importlib.util.module_from_spec(spec)

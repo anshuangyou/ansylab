@@ -1,6 +1,13 @@
-"""控件总览 demo：每个控件在固定区和折叠区各放一份。
+"""控件总览 demo：PyQt 风格布局 + 控件 + 信号。
 
-固定区（main）和折叠区（panel）内容完全一样，方便对比两边渲染效果。
+演示：
+    - 布局：VBoxLayout / HBoxLayout / GridLayout / FormLayout / StackedLayout
+    - 容器：GroupBox / ScrollArea / TabWidget / StackedWidget / Splitter
+    - 控件：Label / PushButton / CheckBox / RadioButton / Switch / ComboBox /
+            Slider / SpinBox / DoubleSpinBox / Dial / LCDNumber / LineEdit /
+            TextEdit / TextBrowser / ProgressBar / ListWidget / TableWidget /
+            Plot / ImageWidget / VideoWidget / Joystick（两个并排）
+    - 信号：clicked.connect / valueChanged.connect / toggled.connect ...
 """
 
 import math
@@ -19,97 +26,184 @@ def make_image(w=280, h=120):
     return img
 
 
-def build(region, tag):
-    """在指定区域把所有控件各建一份，返回一个字典方便主循环更新。"""
-    w = {}
-
-    w["status"] = ansylab.label("就绪", region=region)
-    w["log"] = ansylab.text_output("", max_height=80, region=region)
-
-    w["h_text"] = ansylab.header("文本输入 %s" % tag, region=region)
-    w["tf"] = ansylab.text_field("单行输入", "hello", region=region)
-    w["ti"] = ansylab.text_input("多行输入", "", max_height=70, region=region)
-
-    w["div1"] = ansylab.divider(region=region)
-    w["h_sel"] = ansylab.header("选择类 %s" % tag, region=region)
-    w["cb"] = ansylab.checkbox("勾选框", True, region=region)
-    w["rg"] = ansylab.radio_group("单选组", ["选项 A", "选项 B", "选项 C"], 1, region=region)
-    w["cbx"] = ansylab.combo_box("下拉框", ["下拉 1", "下拉 2"], 0, region=region)
-
-    w["h_prog"] = ansylab.header("进度 %s" % tag, region=region)
-    w["prog"] = ansylab.progress_bar("确定进度", 0, 100, False, region=region)
-    w["prog2"] = ansylab.progress_bar("不确定（转圈）", 0, 100, True, region=region)
-
-    w["h_img"] = ansylab.header("图片 %s" % tag, region=region)
-    w["img"] = ansylab.image("静态图片", 130, region=region)
-    w["img"].show(make_image())
-
-    w["h_btn"] = ansylab.header("开关与按钮 %s" % tag, region=region)
-    w["tg"] = ansylab.toggle("开关", False, region=region)
-    w["btn"] = ansylab.button("普通按钮", region=region)
-
-    w["h_plot"] = ansylab.header("折线图 %s" % tag, region=region)
-    w["plt"] = ansylab.plot("正弦波", 150, 2, region=region)
-
-    w["h_stick"] = ansylab.header("拖动与摇杆 %s" % tag, region=region)
-    w["sld"] = ansylab.slider("拖动条", 0, 100, 1, 30, region=region)
-    w["stick"] = ansylab.joystick("单摇杆", region=region)
-    w["dual"] = ansylab.double_joystick("双摇杆", region=region)
-
-    return w
-
-
 def main():
-    fixed = build("main", "固定区")
-    panel = build("panel", "折叠区")
-    both = [fixed, panel]
+    # 全局状态：顶部视频 + 状态行（视频 stretch=1 占满剩余高度）
+    status = ansylab.Label("就绪")
+    log = ansylab.TextBrowser("", max_height=72)
 
+    def add_log(text):
+        log.append(text)
+        print("[widget demo]", text)
+
+    # ======================= 页 1：布局 =======================
+    layout_page = ansylab.VBoxLayout()
+
+    form_box = ansylab.GroupBox("FormLayout 表单布局")
+    form = ansylab.FormLayout(form_box)
+    line = ansylab.LineEdit("hello", placeholder="单行输入")
+    text_in = ansylab.TextEdit("", max_height=64, placeholder="多行输入")
+    form.addRow("单行输入 LineEdit", line)
+    form.addRow("多行输入 TextEdit", text_in)
+    layout_page.addWidget(form_box)
+
+    grid_box = ansylab.GroupBox("GridLayout 网格布局")
+    grid = ansylab.GridLayout(grid_box)
+    spin = ansylab.SpinBox(minimum=0, maximum=100, value=30)
+    dspin = ansylab.DoubleSpinBox(minimum=0.0, maximum=10.0, value=1.5, step=0.1, decimals=2)
+    lcd = ansylab.LCDNumber(4)
+    grid.addWidget(ansylab.Label("整数 SpinBox"), 0, 0)
+    grid.addWidget(spin, 0, 1)
+    grid.addWidget(ansylab.Label("浮点 DoubleSpinBox"), 1, 0)
+    grid.addWidget(dspin, 1, 1)
+    grid.addWidget(ansylab.Label("数码 LCDNumber"), 2, 0)
+    grid.addWidget(lcd, 2, 1)
+    grid.setColumnStretch(1, 1)
+    layout_page.addWidget(grid_box)
+
+    row_box = ansylab.GroupBox("HBoxLayout 水平布局")
+    row = ansylab.HBoxLayout(row_box)
+    reset_btn = ansylab.PushButton("重置")
+    echo_btn = ansylab.PushButton("记录状态")
+    row.addWidget(reset_btn, 1)
+    row.addWidget(echo_btn, 1)
+    row.addStretch(1)
+    layout_page.addWidget(row_box)
+
+    scroll_box = ansylab.GroupBox("ScrollArea 滚动区域")
+    scroll_layout = ansylab.VBoxLayout(scroll_box)
+    scroll = ansylab.ScrollArea(height=110)
+    scroll_inner = ansylab.VBoxLayout(scroll)
+    checks = []
+    for i in range(6):
+        cb = ansylab.CheckBox("复选项 %d" % (i + 1), checked=(i % 2 == 0))
+        checks.append(cb)
+        scroll_inner.addWidget(cb)
+    scroll_layout.addWidget(scroll)
+    layout_page.addWidget(scroll_box)
+
+    # ======================= 页 2：选择 =======================
+    choice_page = ansylab.VBoxLayout()
+
+    combo = ansylab.ComboBox(items=["下拉 1", "下拉 2", "下拉 3"], index=1)
+    switch = ansylab.Switch("滑动开关 Switch", False)
+    choice_page.addWidget(combo)
+    choice_page.addWidget(switch)
+
+    radio_group = ansylab.GroupBox("RadioButton（同一容器内自动互斥）")
+    radio_col = ansylab.VBoxLayout(radio_group)
+    radios = [ansylab.RadioButton(name) for name in ("选项 A", "选项 B", "选项 C")]
+    radios[1].setChecked(True)
+    for r in radios:
+        radio_col.addWidget(r)
+    choice_page.addWidget(radio_group)
+
+    list_box = ansylab.GroupBox("ListWidget 列表")
+    list_col = ansylab.VBoxLayout(list_box)
+    listw = ansylab.ListWidget(max_height=140)
+    listw.addItems(["条目 1", "条目 2", "条目 3", "条目 4"])
+    listw.setCurrentRow(0)
+    list_col.addWidget(listw)
+    choice_page.addWidget(list_box)
+
+    table_box = ansylab.GroupBox("TableWidget 表格")
+    table_col = ansylab.VBoxLayout(table_box)
+    table = ansylab.TableWidget(3, 3)
+    table.setHorizontalHeaderLabels(["通道", "值", "单位"])
+    data = [("X", "1.25", "m/s²"), ("Y", "-0.50", "m/s²"), ("Z", "9.81", "m/s²")]
+    for r, row_data in enumerate(data):
+        for c, val in enumerate(row_data):
+            table.setItem(r, c, val)
+    table_col.addWidget(table)
+    choice_page.addWidget(table_box)
+
+    # ======================= 页 3：数值与图表 =======================
+    value_page = ansylab.VBoxLayout()
+
+    slider = ansylab.Slider(ansylab.Horizontal, minimum=0, maximum=100, value=30, step=1)
+    value_page.addWidget(slider)
+
+    dial_row = ansylab.HBoxLayout()
+    dial_box = ansylab.GroupBox("Dial 旋钮")
+    dial_col = ansylab.VBoxLayout(dial_box)
+    dial = ansylab.Dial(minimum=0, maximum=100, value=20, step=1)
+    dial_col.addWidget(dial)
+    dial_row.addWidget(dial_box, 1)
+
+    prog_box = ansylab.GroupBox("ProgressBar 进度条")
+    prog_col = ansylab.VBoxLayout(prog_box)
+    prog = ansylab.ProgressBar(minimum=0, maximum=100, value=0)
+    prog_ind = ansylab.ProgressBar(value=0)
+    prog_ind.setIndeterminate(True)
+    prog_col.addWidget(prog)
+    prog_col.addWidget(prog_ind)
+    dial_row.addWidget(prog_box, 1)
+    value_page.addLayout(dial_row)
+
+    plot = ansylab.Plot(points=150, channels=2, title="Plot 正弦 / 余弦", parent=None)
+    value_page.addWidget(plot, 1)
+
+    img = ansylab.ImageWidget(height=120, title="ImageWidget 静态图片")
+    img.setImage(make_image())
+    value_page.addWidget(img)
+
+    # ======================= 页 4：摇杆 =======================
+    stick_page = ansylab.VBoxLayout()
+    stick = ansylab.Joystick(label="Joystick 单摇杆")
+    stick_page.addWidget(stick)
+    # 双摇杆不再单独做控件：两个 Joystick 放进一个 HBoxLayout 即可
+    dual_row = ansylab.HBoxLayout()
+    stick_left = ansylab.Joystick(label="左摇杆")
+    stick_right = ansylab.Joystick(label="右摇杆")
+    dual_row.addWidget(stick_left, 1)
+    dual_row.addWidget(stick_right, 1)
+    stick_page.addLayout(dual_row)
+
+    # ======================= 组装页面 =======================
+    tabs = ansylab.TabWidget()
+    tabs.addTab(layout_page, "布局")
+    tabs.addTab(choice_page, "选择")
+    tabs.addTab(value_page, "数值与图表")
+    tabs.addTab(stick_page, "摇杆")
+
+    page = ansylab.VBoxLayout()
+    page.addWidget(status)
+    page.addWidget(tabs, 1)
+    page.addWidget(ansylab.Header("事件日志"))
+    page.addWidget(log)
+    ansylab.root.addLayout(page)
+
+    # ======================= 信号（槽函数） =======================
+    def on_reset():
+        slider.setValue(30)
+        dial.setValue(20)
+        add_log("重置：滑块=30，旋钮=20")
+
+    def on_slider(v):
+        lcd.display(v)
+
+    reset_btn.clicked.connect(on_reset)
+    slider.valueChanged.connect(on_slider)
+    combo.currentIndexChanged.connect(lambda i: add_log("下拉选中 #%d：%s" % (i, combo.currentText())))
+    switch.toggled.connect(lambda on: add_log("滑动开关：%s" % ("开" if on else "关")))
+    listw.currentRowChanged.connect(lambda row: add_log("列表选中第 %d 行：%s" % (row, listw.currentItem())))
+    line.returnPressed.connect(lambda: add_log("单行输入：%s" % line.text()))
+    text_in.editingFinished.connect(lambda: add_log("多行输入：%s" % text_in.toPlainText()))
+    for r in radios:
+        r.toggled.connect(lambda on, rb=r: on and add_log("单选：%s" % rb.text()))
+    echo_btn.clicked.connect(lambda: add_log(
+        "滑块=%.0f 旋钮=%.0f 整数=%s 浮点=%.2f 摇杆=%+.2f,%+.2f"
+        % (slider.value(), dial.value(), spin.value(), dspin.value(), stick.x(), stick.y())))
+
+    # ======================= 主循环（定时刷新） =======================
     progress = 0.0
     t = 0.0
-    clicks = {"fixed": 0, "panel": 0}
-    lines = []
-    last_status = None
-
-    def append(text):
-        lines.append(text)
-        if len(lines) > 10:
-            del lines[:len(lines) - 10]
-        for g in both:
-            g["log"].set("\n".join(lines))
-
-    def set_status(text):
-        nonlocal last_status
-        if text == last_status:
-            return
-        last_status = text
-        for g in both:
-            g["status"].set(text)
-
-    set_status("就绪")
-
     while ansylab.running():
         progress = (progress + 1.5) % 100
-        for g in both:
-            g["prog"].value = progress
-
-        for name, g in zip(("fixed", "panel"), both):
-            if g["tf"].submitted:
-                append("%s 单行：%s" % (name, g["tf"].value))
-            if g["ti"].submitted:
-                append("%s 多行：%s" % (name, g["ti"].value))
-                g["ti"].set_text("")
-            if g["btn"].clicked:
-                clicks[name] += 1
-                append("%s 按钮第 %d 次" % (name, clicks[name]))
-            g["plt"].push(math.sin(t * 2.0), math.cos(t * 2.0))
-
+        prog.setValue(progress)
+        plot.push(math.sin(t * 2.0), math.cos(t * 2.0))
+        status.setText("滑块 %.0f · 旋钮 %.0f · 进度 %.0f%% · 摇杆 %+.2f,%+.2f"
+                       % (slider.value(), dial.value(), progress, stick.x(), stick.y()))
         t += 0.05
-
-        g = fixed
-        set_status("tf=%s cb=%s radio=%s combo=%s tg=%s sld=%.0f 摇杆=%+.2f,%+.2f"
-                   % (g["tf"].value, "开" if g["cb"].value else "关", g["rg"].value,
-                      g["cbx"].value, "开" if g["tg"].value else "关",
-                      g["sld"].value, g["stick"].x, g["stick"].y))
         ansylab.sleep(0.05)
 
 

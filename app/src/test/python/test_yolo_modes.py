@@ -44,28 +44,136 @@ class Control:
     def value(self):
         return self.items[self.index]
 
+    def currentIndex(self):
+        return self.index
+
+    def currentText(self):
+        return self.value
+
+    def setCurrentIndex(self, index):
+        self.index = index
+
+    def items_(self):
+        return list(self.items)
+
     def set_items(self, items, index=0):
         self.items, self.index = list(items), index
+
+    def setVisible(self, v):
+        self.visible = bool(v)
+
+    def setEnabled(self, v):
+        self.enabled = bool(v)
+
+    def setText(self, text):
+        self.text = text
+
+
+class Button:
+    def __init__(self):
+        self.visible = self.enabled = True
+        self.clicked = False
+        self.text = ""
+
+    def setVisible(self, v):
+        self.visible = bool(v)
+
+    def setEnabled(self, v):
+        self.enabled = bool(v)
+
+    def setText(self, text):
+        self.text = text
+
+
+class Switch:
+    def __init__(self, value):
+        self.value = bool(value)
+        self.enabled = True
+        self.visible = True
+
+    def isChecked(self):
+        return self.value
+
+    def setChecked(self, v):
+        self.value = bool(v)
+
+    def setEnabled(self, v):
+        self.enabled = bool(v)
+
+    def setVisible(self, v):
+        self.visible = bool(v)
+
+
+class Slider:
+    def __init__(self, value):
+        self._v = float(value)
+        self.visible = self.enabled = True
+
+    def setVisible(self, v):
+        self.visible = bool(v)
+
+    def setEnabled(self, v):
+        self.enabled = bool(v)
+
+    def value(self):
+        return self._v
+
+    def setValue(self, v):
+        self._v = float(v)
+
+
+class Stub:
+    def __init__(self, *a, **k):
+        pass
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
 
 
 class YoloModesTest(unittest.TestCase):
     def setUp(self):
         self.api = a = Mock()
         self.combos = {}
-        def combo(label, items, index=0, **kwargs):
+
+        def combo(items=None, index=0, **kwargs):
+            items = list(items or [])
+            if items[:1] == ["实时检测"]:
+                label = "运行模式"
+            elif items[:1] == ["（全部）"]:
+                label = "只看某个类别"
+            elif items == ["系统默认"]:
+                label = "相机帧率 (FPS)"
+            elif items and str(items[0])[0].isdigit() and "x" in str(items[0]) and "." not in str(items[0]):
+                label = "分辨率"
+            else:
+                label = "摄像头"
             self.combos[label] = item = Control(label, items, index)
             return item
-        a.combo_box.side_effect = combo
+
+        a.ComboBox.side_effect = combo
         self.frames = 0
         self.labels = [Mock(), Mock()]
-        a.label.side_effect = self.labels
-        self.retry, self.reset = Mock(clicked=False), Mock(clicked=False)
-        a.button.side_effect = [self.retry, self.reset]
+        a.Label.side_effect = self.labels
+        self.retry, self.reset = Button(), Button()
+        a.PushButton.side_effect = [self.retry, self.reset]
         self.toggles = {}
-        def toggle(label, value, **kwargs):
-            self.toggles[label] = item = SimpleNamespace(value=value, enabled=True)
+
+        def switch(text="", checked=False, **kwargs):
+            self.toggles[text] = item = Switch(checked)
             return item
-        a.toggle.side_effect = toggle
+
+        a.Switch.side_effect = switch
+        a.Slider.side_effect = lambda *args, **kwargs: Slider(kwargs.get("value", 0.0))
+        for name in ("VBoxLayout", "HBoxLayout", "FormLayout", "GridLayout", "GroupBox"):
+            setattr(a, name, Stub)
+        a.Horizontal = 0
+        a.Vertical = 1
+        a.root = Stub()
+        self.display = disp = Mock()
+        disp.visible = True
+        disp.setVisible.side_effect = lambda v: setattr(disp, "visible", bool(v))
+        a.display.return_value = disp
+        a.VideoWidget.return_value = disp
         self.model = Mock(info="ep=QNN/HTP arch=V68")
         self.model.names = ["person"]
         self.model.detect.return_value = []
@@ -169,7 +277,7 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual([("2", 1920, 1080, 60)], self.opened)
         self.assertEqual(["60", "120", "240"], self.combos["相机帧率 (FPS)"].items)
         self.assertEqual("1920x1080", self.combos["分辨率"].value)
-        self.assertIn("高速取景 1920×1080（240 档）  目标 60 FPS", self.labels[1].set.call_args.args[0])
+        self.assertIn("高速取景 1920×1080（240 档）  目标 60 FPS", self.labels[1].setText.call_args.args[0])
         self.assertFalse(self.toggles["闪光灯"].enabled)
 
     def test_under_target_is_reported_without_replacing_requested_fps(self):
@@ -182,21 +290,21 @@ class YoloModesTest(unittest.TestCase):
         self.api.Camera.side_effect = create
         self.demo.main()
         self.assertEqual([30, 60], self.released)
-        self.assertIn("36.4 FPS，未达目标 60 FPS", self.labels[1].set.call_args.args[0])
+        self.assertIn("36.4 FPS，未达目标 60 FPS", self.labels[1].setText.call_args.args[0])
         self.assertEqual("60", self.combos["相机帧率 (FPS)"].value)
 
     def test_only_slow_lenses_do_not_advertise_invented_rates(self):
         self.api.Camera.list.return_value = [FRONT, IR]
         self.demo.main()
         self.assertEqual(["30", "系统默认"], self.combos["相机帧率 (FPS)"].items)
-        self.assertIn("未提供高于 30 FPS", self.labels[1].set.call_args.args[0])
+        self.assertIn("未提供高于 30 FPS", self.labels[1].setText.call_args.args[0])
 
     def test_analysis_only_lens_suggests_its_faster_resolution(self):
         lens = dict(id="3", facing="back", analysisFps=FAST["analysisFps"])
         self.api.Camera.list.return_value = [lens]
         self.demo.main()
         self.assertEqual([("3", 640, 480, 30)], self.opened)
-        self.assertIn("切换到分辨率 1280x720 可选 60 FPS", self.labels[1].set.call_args.args[0])
+        self.assertIn("切换到分辨率 1280x720 可选 60 FPS", self.labels[1].setText.call_args.args[0])
 
     def test_select_preview_high_speed_and_return_to_ordinary(self):
         self.api.Camera.list.return_value = [FAST_640]
@@ -213,15 +321,15 @@ class YoloModesTest(unittest.TestCase):
             if self.frames == 1:
                 self.select("60")
             if self.frames == 2:
-                self.assertIn("预览取景 640×480  目标 60 FPS", self.labels[1].set.call_args.args[0])
+                self.assertIn("预览取景 640×480  目标 60 FPS", self.labels[1].setText.call_args.args[0])
                 self.select("120")
             if self.frames == 3:
                 torch.value = True  # 模拟切换前已发出的点击迟到。
             if self.frames == 7:
-                detail = self.labels[1].set.call_args.args[0]
+                detail = self.labels[1].setText.call_args.args[0]
                 self.assertIn("高速取景 640×480  目标 120 FPS", detail)
                 self.assertIn("实际帧 360×640", detail)
-                self.assertIn("实测采集 60.0  推理 5.0  本机绘制 2.0 FPS", self.labels[0].set.call_args.args[0])
+                self.assertIn("实测采集 60.0  推理 5.0  本机绘制 2.0 FPS", self.labels[0].setText.call_args.args[0])
                 self.select("24")
         self.api.display.return_value.show.side_effect = change
         self.demo.main()
@@ -261,7 +369,7 @@ class YoloModesTest(unittest.TestCase):
         self.demo.main()
         self.assertEqual([30, 0], [x[-1] for x in self.opened])
         self.assertEqual("系统默认", self.combos["相机帧率 (FPS)"].value)
-        self.assertIn("回退", self.labels[1].set.call_args.args[0])
+        self.assertIn("回退", self.labels[1].setText.call_args.args[0])
         self.assertEqual(8, self.frames)
 
     def test_missing_camera_does_not_loop_attempts(self):
@@ -281,7 +389,7 @@ class YoloModesTest(unittest.TestCase):
         self.api.Camera.side_effect = open_cam
         self.demo.main()
         self.assertEqual([30, 120, 30], [x[-1] for x in self.opened])
-        self.assertIn("没有新帧，回退到 30", self.labels[1].set.call_args.args[0])
+        self.assertIn("没有新帧，回退到 30", self.labels[1].setText.call_args.args[0])
         self.assertEqual(8, self.frames)
 
     def test_high_speed_open_failure_restores_original_analysis_size(self):
@@ -294,7 +402,7 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual([30, 120, 30], self.released)
         self.assertEqual("30", self.combos["相机帧率 (FPS)"].value)
         self.assertTrue(self.toggles["闪光灯"].enabled)
-        self.assertIn("打开失败，回退到 30", self.labels[1].set.call_args.args[0])
+        self.assertIn("打开失败，回退到 30", self.labels[1].setText.call_args.args[0])
         self.assertEqual(8, self.frames)
 
     def test_preview_read_error_falls_back_to_analysis(self):
@@ -308,7 +416,7 @@ class YoloModesTest(unittest.TestCase):
         self.demo.main()
         self.assertEqual(["analysis", "preview", "analysis"], self.modes)
         self.assertEqual([30, 60, 30], self.released)
-        self.assertIn("读帧失败，回退到 30", self.labels[1].set.call_args.args[0])
+        self.assertIn("读帧失败，回退到 30", self.labels[1].setText.call_args.args[0])
         self.assertEqual(8, self.frames)
 
     def test_high_speed_stall_and_failed_fallback_stop_until_retry(self):
@@ -325,7 +433,7 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual(["analysis", "high_speed", "analysis"], self.modes)
         self.assertEqual([30, 120, 30], self.released)
         self.assertTrue(self.retry.visible)
-        self.assertIn("没有新帧，回退到 30", self.labels[1].set.call_args.args[0])
+        self.assertIn("没有新帧，回退到 30", self.labels[1].setText.call_args.args[0])
 
     def test_high_speed_stall_resumes_normal_capture(self):
         self.choose_special_mode()
@@ -341,7 +449,7 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual(("2", 640, 480, 30), self.opened[-1])
         self.assertEqual([30, 120, 30], self.released)
         self.assertFalse(self.retry.visible)
-        self.assertIn("没有新帧，回退到 30", self.labels[1].set.call_args.args[0])
+        self.assertIn("没有新帧，回退到 30", self.labels[1].setText.call_args.args[0])
 
     def test_slow_high_speed_session_reports_measurements_without_reopening(self):
         self.choose_special_mode()
@@ -355,9 +463,9 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual(["analysis", "high_speed"], self.modes)
         self.assertEqual([30, 120], self.released)
         self.assertEqual(8, self.frames)
-        self.assertIn("实测采集 12.0", self.labels[0].set.call_args.args[0])
-        self.assertIn("目标 120 FPS", self.labels[1].set.call_args.args[0])
-        self.assertIn("采集持续偏低，可降低目标帧率或分辨率", self.labels[1].set.call_args.args[0])
+        self.assertIn("实测采集 12.0", self.labels[0].setText.call_args.args[0])
+        self.assertIn("目标 120 FPS", self.labels[1].setText.call_args.args[0])
+        self.assertIn("采集持续偏低，可降低目标帧率或分辨率", self.labels[1].setText.call_args.args[0])
         self.assertEqual("120", self.combos["相机帧率 (FPS)"].value)
 
     def test_low_capture_advice_requires_consecutive_windows_and_clears_on_recovery(self):
@@ -401,7 +509,7 @@ class YoloModesTest(unittest.TestCase):
         self.assertEqual([("2", 640, 480, 30), ("2", 640, 480, 120), ("4", 320, 240, 2)],
                          self.opened)
         self.assertEqual(["2", "系统默认"], self.combos["相机帧率 (FPS)"].items)
-        self.assertIn("切换到 #2", self.labels[1].set.call_args.args[0])
+        self.assertIn("切换到 #2", self.labels[1].setText.call_args.args[0])
         self.assertEqual(8, self.frames)
 
     def test_manual_rate_change_during_timeout_wins_over_fallback(self):
@@ -419,7 +527,7 @@ class YoloModesTest(unittest.TestCase):
         self.demo.main()
         self.assertEqual([30, 120, 15], self.released)
         self.assertEqual("15", self.combos["相机帧率 (FPS)"].value)
-        self.assertNotIn("回退", self.labels[1].set.call_args.args[0])
+        self.assertNotIn("回退", self.labels[1].setText.call_args.args[0])
 
     def test_benchmark_selection_cancels_pending_high_speed_failure(self):
         self.choose_special_mode()
@@ -489,7 +597,7 @@ class YoloModesTest(unittest.TestCase):
             self.assertTrue(progress(10, 100))
             return dict(fps=50, mean_ms=20, p50_ms=19, p95_ms=22)
         def leave(*args):
-            self.assertIn("50.0 FPS", self.labels[0].set.call_args.args[0])
+            self.assertIn("50.0 FPS", self.labels[0].setText.call_args.args[0])
             self.combos["运行模式"].index = 0
         self.model.benchmark_npu.side_effect = bench
         self.api.sleep.side_effect = leave
@@ -503,7 +611,7 @@ class YoloModesTest(unittest.TestCase):
         self.model.info = "ep=CPU"
         self.demo.benchmark(self.model, Control("mode"), *self.labels)
         self.model.benchmark_npu.assert_not_called()
-        self.assertIn("不可用", self.labels[0].set.call_args.args[0])
+        self.assertIn("不可用", self.labels[0].setText.call_args.args[0])
 
     def test_benchmark_available_with_no_cameras(self):
         self.api.Camera.list.return_value = []

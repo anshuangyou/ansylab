@@ -2,22 +2,30 @@ package com.ansylab.vision
 
 import android.os.Handler
 import android.os.Looper
-import java.util.Collections
+import org.json.JSONArray
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 控件模型仓库：Python 建控件 → 这里存状态 → 界面按状态渲染。
+ * 控件模型仓库（PyQt 风格布局树）。
+ *
+ * 页面不再分「固定区 / 折叠区」，而是一棵以 [ROOT_ID] 为根的树：
+ *
+ *   root (vbox)
+ *    ├── layout: vbox / hbox / grid / form / stack
+ *    ├── container widget: page / groupbox / scrollarea / tabs / stacked / splitter
+ *    └── widget: slider / button / label / display / ...
  *
  * 约定：
- *  1. **控件创建是同步的**：`addXxx()` 返回时模型已经在表里，脚本可以立刻读 `.value`。
- *     只有界面刷新是异步的（post 到主线程）。
- *  2. 按钮用「取走即清零」的轮询语义（[takeClick]），因为 Python 侧是阻塞循环，
- *     没有稳定的回调时机；每帧查一次最省心。
- *  3. 高频变化（进度条、图片）走 [onLiveChanged] 就地更新，
- *     避免整块重建把其它控件的点击吃掉。
+ *  1. **创建是同步的**：`newWidget()` 返回时模型已经在表里，脚本可以立刻读写属性。
+ *     界面刷新异步 post 到主线程。
+ *  2. **结构变化**（增删节点、移动节点、改 stretch）走 [onChanged]，界面整棵重建。
+ *     属性变化（值、文字、可见、可用、items…）走 [onLiveChanged]，就地刷新。
+ *  3. 按钮 `clicked`、输入框 `submitted`、列表 `itemClicked` 用「取走即清零」的轮询语义。
+ *  4. 高频数据（进度条、图片、折线图）只更新模型，由界面就地刷新。
  */
 object WidgetStore {
 
+    // ------------------------------------------------------------ 控件类型
     const val TYPE_SLIDER = "slider"
     const val TYPE_BUTTON = "button"
     const val TYPE_TOGGLE = "toggle"
@@ -26,10 +34,7 @@ object WidgetStore {
     const val TYPE_TEXT_INPUT = "text_input"
     const val TYPE_TEXT_OUTPUT = "text_output"
     const val TYPE_JOYSTICK_1 = "joystick1"
-    const val TYPE_JOYSTICK_2 = "joystick2"
     const val TYPE_COMBO = "combo"
-
-    // 第二批控件
     const val TYPE_PROGRESS = "progress"
     const val TYPE_PLOT = "plot"
     const val TYPE_IMAGE = "image"
@@ -38,281 +43,858 @@ object WidgetStore {
     const val TYPE_TEXT_FIELD = "text_field"
     const val TYPE_DIVIDER = "divider"
     const val TYPE_HEADER = "header"
+    const val TYPE_SPINBOX = "spinbox"
+    const val TYPE_DIAL = "dial"
+    const val TYPE_LCD = "lcd"
+    const val TYPE_LIST = "list"
+    const val TYPE_TABLE = "table"
 
-    const val REGION_MAIN = "main"
-    const val REGION_PANEL = "panel"
+    // ------------------------------------------------------------ 容器控件类型
+    const val TYPE_PAGE = "page"
+    const val TYPE_GROUPBOX = "groupbox"
+    const val TYPE_SCROLLAREA = "scrollarea"
+    const val TYPE_TABS = "tabs"
+    const val TYPE_STACKED = "stacked"
+    const val TYPE_SPLITTER = "splitter"
 
-    class Model(
+    // ------------------------------------------------------------ 布局类型
+    const val LAYOUT_VBOX = "vbox"
+    const val LAYOUT_HBOX = "hbox"
+    const val LAYOUT_GRID = "grid"
+    const val LAYOUT_FORM = "form"
+    const val LAYOUT_STACK = "stack"
+
+    const val ORIENT_H = 0
+    const val ORIENT_V = 1
+
+    const val KIND_WIDGET = "widget"
+    const val KIND_LAYOUT = "layout"
+    const val KIND_SPACER = "spacer"
+
+    const val ROOT_ID = "root"
+
+    fun isLayoutType(type: String): Boolean =
+        type == LAYOUT_VBOX || type == LAYOUT_HBOX || type == LAYOUT_GRID ||
+            type == LAYOUT_FORM || type == LAYOUT_STACK
+
+    fun isContainerType(type: String): Boolean =
+        type == TYPE_PAGE || type == TYPE_GROUPBOX || type == TYPE_SCROLLAREA ||
+            type == TYPE_TABS || type == TYPE_STACKED || type == TYPE_SPLITTER
+
+    /** 布局里的一个孩子引用（控件 / 子布局 / 弹簧）。 */
+    class Child(
         val id: String,
-        val type: String,
-        val region: String,
-        @Volatile var label: String,
-        @Volatile var min: Double = 0.0,
-        @Volatile var max: Double = 1.0,
-        @Volatile var step: Double = 0.01,
-        @Volatile var number: Double = 0.0,
-        @Volatile var flag: Boolean = false,
-        @Volatile var text: String = "",
-        /** 多行/列表控件的最大高度（dp）。 */
-        @Volatile var maxHeightDp: Int = 0,
-        @Volatile var jx: Float = 0f,
-        @Volatile var jy: Float = 0f,
-        @Volatile var jx2: Float = 0f,
-        @Volatile var jy2: Float = 0f,
-        /** 下拉/单选/列表的选项。 */
-        @Volatile var items: List<String> = emptyList(),
-        @Volatile var index: Int = 0,
-        /** 所有控件通用。 */
-        @Volatile var visible: Boolean = true,
-        @Volatile var enabled: Boolean = true,
-        @Volatile var indeterminate: Boolean = false,
-        @Volatile var imageBytes: ByteArray? = null,
-        /** 折线图：最多保留多少个点、几条曲线。 */
-        @Volatile var plotMax: Int = 200,
-        @Volatile var plotChannels: Int = 1,
-        /** Y 轴锁定范围；两个都为 null 时自动缩放。 */
-        @Volatile var plotYMin: Float? = null,
-        @Volatile var plotYMax: Float? = null,
-        /** >0 时按时间窗口显示（秒），0 表示按点数。 */
-        @Volatile var plotWindowSec: Float = 0f
+        val kind: String,
+        @Volatile var stretch: Int = 0,
+        @Volatile var row: Int = -1,
+        @Volatile var col: Int = -1,
+        @Volatile var rowSpan: Int = 1,
+        @Volatile var colSpan: Int = 1,
+        /** 表单行的标签文字 / 标签页标题。 */
+        @Volatile var title: String = ""
+    )
+
+    /** 树节点：布局节点或控件节点。 */
+    sealed class Node(
+        val id: String,
+        val kind: String,
+        val type: String
     ) {
+        @Volatile var parentId: String? = null
+        val children = ArrayList<Child>()
+    }
+
+    class LayoutModel(id: String, type: String) : Node(id, KIND_LAYOUT, type) {
+        @Volatile var spacingDp: Int = -1
+        @Volatile var padLeft: Int = -1
+        @Volatile var padTop: Int = -1
+        @Volatile var padRight: Int = -1
+        @Volatile var padBottom: Int = -1
+        /** QStackedLayout 当前页。 */
+        @Volatile var currentIndex: Int = 0
+        val colStretch = HashMap<Int, Int>()
+        val rowStretch = HashMap<Int, Int>()
+    }
+
+    class Model(id: String, type: String) : Node(id, KIND_WIDGET, type) {
+        /** 控件标题（可选，显示在控件上方；QFormLayout 用行标签代替）。 */
+        @Volatile var label: String = ""
+        @Volatile var min: Double = 0.0
+        @Volatile var max: Double = 1.0
+        @Volatile var step: Double = 0.01
+        @Volatile var number: Double = 0.0
+        @Volatile var flag: Boolean = false
+        @Volatile var text: String = ""
+        /** 多行输入/输出和图片的默认高度（dp）。 */
+        @Volatile var maxHeightDp: Int = 0
+        @Volatile var jx: Float = 0f
+        @Volatile var jy: Float = 0f
+        @Volatile var jx2: Float = 0f
+        @Volatile var jy2: Float = 0f
+        /** 下拉 / 单选选项 / 列表项。 */
+        @Volatile var items: List<String> = emptyList()
+        @Volatile var index: Int = 0
+        @Volatile var visible: Boolean = true
+        @Volatile var enabled: Boolean = true
+        @Volatile var indeterminate: Boolean = false
+        @Volatile var imageBytes: ByteArray? = null
+        /** 折线图。 */
+        @Volatile var plotMax: Int = 200
+        @Volatile var plotChannels: Int = 1
+        @Volatile var plotYMin: Float? = null
+        @Volatile var plotYMax: Float? = null
+        @Volatile var plotWindowSec: Float = 0f
+        /** 0 = 水平，1 = 垂直（QSlider / QSplitter）。 */
+        @Volatile var orientation: Int = ORIENT_H
+        /** -1 表示整数 QSpinBox，>=0 表示 QDoubleSpinBox 的小数位。 */
+        @Volatile var decimals: Int = -1
+        /** QLCDNumber 位数。 */
+        @Volatile var digits: Int = 4
+        @Volatile var prefix: String = ""
+        @Volatile var suffix: String = ""
+        @Volatile var placeholder: String = ""
+        /** QRadioButton 同组互斥。 */
+        @Volatile var group: String = ""
+        /** QLabel 对齐：0 左，1 中，2 右。 */
+        @Volatile var align: Int = 0
+        @Volatile var itemClicked: Boolean = false
+        /** QTableWidget。 */
+        @Volatile var tableRows: Int = 0
+        @Volatile var tableCols: Int = 0
+        @Volatile var tableHeader: List<String> = emptyList()
+        val tableCells = ArrayList<ArrayList<String>>()
+        /** 尺寸约束（dp，-1 表示未设置）。 */
+        @Volatile var minWidth: Int = -1
+        @Volatile var maxWidth: Int = -1
+        @Volatile var minHeight: Int = -1
+        @Volatile var maxHeight: Int = -1
+        /** 长按提示（PyQt toolTip）。 */
+        @Volatile var tooltip: String = ""
+        /** 可勾选（PushButton.checkable / GroupBox.checkable），选中状态存在 flag 里。 */
+        @Volatile var checkable: Boolean = false
+        /** LineEdit / TextEdit 只读。 */
+        @Volatile var readOnly: Boolean = false
+        /** LineEdit 最大长度，0 = 不限。 */
+        @Volatile var maxLength: Int = 0
+        /** LineEdit 回显模式：0 普通 1 NoEcho 2 Password 3 PasswordEchoOnEdit。 */
+        @Volatile var echoMode: Int = 0
+        /** Slider 反向显示（值越大越靠左/上）。 */
+        @Volatile var inverted: Boolean = false
+        /** SpinBox / Dial 到达端点后环绕。 */
+        @Volatile var wrapping: Boolean = false
+        /** Dial 显示刻度点。 */
+        @Volatile var notches: Boolean = false
+        /** ProgressBar 文本格式（支持 %p 百分比、%v 值、%m 最大值）与是否显示文本。 */
+        @Volatile var progressFormat: String = "%v / %m"
+        @Volatile var progressTextVisible: Boolean = true
+        /** LCDNumber 进制：10 / 16 / 8 / 2。 */
+        @Volatile var digitMode: Int = 10
+        /** VideoWidget 缩放：0 等比缩放完整显示（默认） 1 裁切填满 2 拉伸填满。 */
+        @Volatile var videoScale: Int = 0
+
         /** 折线图数据，每项是 [x] / [x,y] / [x,y,z]。 */
         val plotData = java.util.ArrayDeque<FloatArray>()
-
         /** 与 plotData 对应的时间戳（毫秒），用于时间窗口。 */
         val plotTimes = java.util.ArrayDeque<Long>()
-        @Volatile
-        var clicked: Boolean = false
 
-        @Volatile
-        var submitted: Boolean = false
+        @Volatile var clicked: Boolean = false
+        @Volatile var submitted: Boolean = false
 
         // 左、右摇杆分别计时。零表示没有需要续期的远程输入。
         val remoteUntil = LongArray(2)
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val items = Collections.synchronizedMap(LinkedHashMap<String, Model>())
+    private val lock = Any()
+    private val nodes = LinkedHashMap<String, Node>()
     private val seq = AtomicInteger(0)
+
+    private val root = LayoutModel(ROOT_ID, LAYOUT_VBOX).also {
+        it.parentId = null
+        nodes[ROOT_ID] = it
+    }
+
+    init {
+        root.spacingDp = 6
+    }
 
     @Volatile
     var onChanged: (() -> Unit)? = null
 
-    @Volatile
-    var onTextChanged: ((String, String) -> Unit)? = null
-
-    /** 高频数值变化（进度条 / 图片）就地更新，不触发整块重建。 */
+    /** 单个节点的属性变化（就地刷新）。 */
     @Volatile
     var onLiveChanged: ((String) -> Unit)? = null
 
-    /**
-     * 控件内容版本号：任何变化都会 +1。
-     *
-     * 网页推送靠它判断「有没有变」，不用每次重建整份 JSON。
-     */
+    /** 控件内容版本号：任何变化都会 +1。网页推送靠它判断「有没有变」。 */
     @Volatile
     var revision: Long = 0L
         private set
 
-    @Synchronized
-    private fun bump() {
+    private fun bumpLocked() {
         revision += 1
     }
 
-    // ------------------------------------------------------------ 基础设施
+    private fun bump() {
+        synchronized(lock) { revision += 1 }
+    }
 
-    private fun nextId(): String = "w" + seq.incrementAndGet()
-
-    private fun normRegion(region: String): String =
-        if (region == REGION_MAIN) REGION_MAIN else REGION_PANEL
-
-    /** 同步建模型 + 异步刷新界面。 */
-    private fun create(model: Model): String {
-        synchronized(items) { items[model.id] = model }
+    private fun structuralChanged() {
         bump()
         main.post { onChanged?.invoke() }
-        return model.id
+    }
+
+    private fun liveChanged(id: String) {
+        bump()
+        main.post { onLiveChanged?.invoke(id) }
+    }
+
+    private fun liveChangedMany(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        bump()
+        main.post { for (id in ids) onLiveChanged?.invoke(id) }
+    }
+
+    private fun nextId(prefix: String): String = prefix + seq.incrementAndGet()
+
+    // ------------------------------------------------------------ 查询
+
+    fun findNode(id: String): Node? = synchronized(lock) { nodes[id] }
+
+    fun find(id: String): Model? = synchronized(lock) { nodes[id] as? Model }
+
+    fun findLayout(id: String): LayoutModel? = synchronized(lock) { nodes[id] as? LayoutModel }
+
+    fun childrenOf(id: String): List<Child> =
+        synchronized(lock) { nodes[id]?.children?.toList() ?: emptyList() }
+
+    fun childCount(id: String): Int = synchronized(lock) { nodes[id]?.children?.size ?: 0 }
+
+    /** 网格列权重快照（主线程渲染时用，避免与脚本线程并发读写 HashMap）。 */
+    fun colStretchOf(id: String): Map<Int, Int> =
+        synchronized(lock) { (nodes[id] as? LayoutModel)?.colStretch?.toMap() ?: emptyMap() }
+
+    /** 网格行权重快照。 */
+    fun rowStretchOf(id: String): Map<Int, Int> =
+        synchronized(lock) { (nodes[id] as? LayoutModel)?.rowStretch?.toMap() ?: emptyMap() }
+
+    /** 表格单元格快照。 */
+    fun tableCellsOf(id: String): List<List<String>> {
+        val m = synchronized(lock) { nodes[id] as? Model } ?: return emptyList()
+        return synchronized(lock) { m.tableCells.map { it.toList() } }
+    }
+
+    fun allWidgets(): List<Model> = synchronized(lock) {
+        nodes.values.filterIsInstance<Model>()
+    }
+
+    fun hasDisplay(): Boolean = synchronized(lock) {
+        nodes.values.any { it is Model && it.type == TYPE_DISPLAY && it.visible }
+    }
+
+    fun nodeType(id: String): String = synchronized(lock) { nodes[id]?.type ?: "" }
+
+    fun parentOf(id: String): String = synchronized(lock) { nodes[id]?.parentId ?: "" }
+
+    // ------------------------------------------------------------ 创建节点
+
+    private fun applyDefaults(m: Model) {
+        when (m.type) {
+            TYPE_SLIDER -> {
+                m.min = 0.0; m.max = 100.0; m.step = 1.0; m.number = 0.0; m.orientation = ORIENT_H
+            }
+            TYPE_PROGRESS -> { m.min = 0.0; m.max = 100.0; m.number = 0.0 }
+            TYPE_SPINBOX -> { m.min = 0.0; m.max = 100.0; m.step = 1.0; m.number = 0.0; m.decimals = -1 }
+            TYPE_DIAL -> { m.min = 0.0; m.max = 100.0; m.step = 1.0; m.number = 0.0 }
+            TYPE_LCD -> { m.number = 0.0; m.digits = 4 }
+            TYPE_PLOT -> { m.plotMax = 200; m.plotChannels = 1 }
+            TYPE_SPLITTER -> m.orientation = ORIENT_H
+            TYPE_TABS, TYPE_STACKED -> m.index = 0
+            TYPE_LIST -> m.index = -1   // 列表默认不选中任何行
+        }
+    }
+
+    fun newWidget(type: String): String {
+        val id = nextId("w")
+        synchronized(lock) {
+            val m = Model(id, type)
+            applyDefaults(m)
+            nodes[id] = m
+        }
+        bump()
+        return id
+    }
+
+    fun newLayout(type: String): String {
+        val id = nextId("l")
+        synchronized(lock) {
+            val l = LayoutModel(id, type)
+            if (type != LAYOUT_FORM) l.spacingDp = 6
+            nodes[id] = l
+        }
+        bump()
+        return id
+    }
+
+    // ------------------------------------------------------------ 树操作
+
+    private fun isAncestor(node: Node, candidateParentId: String): Boolean {
+        var cur: String? = candidateParentId
+        while (cur != null) {
+            if (cur == node.id) return true
+            cur = nodes[cur]?.parentId
+        }
+        return false
+    }
+
+    /** 把节点从原父节点摘下（不删节点）。 */
+    private fun detachLocked(node: Node) {
+        val pid = node.parentId ?: return
+        nodes[pid]?.children?.removeAll { it.id == node.id && it.kind == node.kind }
+        node.parentId = null
+    }
+
+    private fun makeChild(child: Node, stretch: Int, row: Int, col: Int, rowSpan: Int, colSpan: Int, title: String) =
+        Child(child.id, child.kind, stretch, row, col, rowSpan.coerceAtLeast(1), colSpan.coerceAtLeast(1), title)
+
+    /**
+     * 把 [childId] 加入 [parentId] 的孩子列表末尾。
+     * parent 可以是 root、任意布局或任意容器控件；child 可以是控件、布局。
+     */
+    fun nodeAdd(
+        parentId: String, childId: String, stretch: Int,
+        row: Int, col: Int, rowSpan: Int, colSpan: Int, title: String
+    ): Boolean {
+        synchronized(lock) {
+            val parent = nodes[parentId] ?: return false
+            val child = nodes[childId] ?: return false
+            if (child === root || child === parent) return false
+            if (isAncestor(child, parentId)) return false
+            detachLocked(child)
+            parent.children.add(makeChild(child, stretch, row, col, rowSpan, colSpan, title))
+            child.parentId = parentId
+        }
+        structuralChanged()
+        return true
+    }
+
+    fun nodeInsert(
+        parentId: String, index: Int, childId: String, stretch: Int,
+        row: Int, col: Int, rowSpan: Int, colSpan: Int, title: String
+    ): Boolean {
+        synchronized(lock) {
+            val parent = nodes[parentId] ?: return false
+            val child = nodes[childId] ?: return false
+            if (child === root || child === parent) return false
+            if (isAncestor(child, parentId)) return false
+            detachLocked(child)
+            val at = index.coerceIn(0, parent.children.size)
+            parent.children.add(at, makeChild(child, stretch, row, col, rowSpan, colSpan, title))
+            child.parentId = parentId
+        }
+        structuralChanged()
+        return true
+    }
+
+    /** 往布局里加一个可伸缩空白（addStretch）。返回 sp 编号。 */
+    fun nodeAddStretch(
+        parentId: String, stretch: Int, row: Int, col: Int, rowSpan: Int, colSpan: Int
+    ): String {
+        val id = nextId("s")
+        synchronized(lock) {
+            val parent = nodes[parentId] ?: return ""
+            parent.children.add(
+                Child(id, KIND_SPACER, stretch, row, col, rowSpan.coerceAtLeast(1), colSpan.coerceAtLeast(1), "")
+            )
+        }
+        structuralChanged()
+        return id
+    }
+
+    /** 修改某个孩子（按下标）的伸缩权重。 */
+    fun nodeSetStretch(parentId: String, index: Int, stretch: Int) {
+        synchronized(lock) {
+            val c = nodes[parentId]?.children?.getOrNull(index) ?: return
+            if (c.stretch == stretch) return
+            c.stretch = stretch
+        }
+        structuralChanged()
+    }
+
+    /** 修改某个孩子（按下标）的标题（标签页标题）。 */
+    fun nodeSetChildTitle(parentId: String, index: Int, title: String) {
+        synchronized(lock) {
+            val c = nodes[parentId]?.children?.getOrNull(index) ?: return
+            if (c.title == title) return
+            c.title = title
+        }
+        structuralChanged()
+    }
+
+    /** 从父节点移除一个孩子（节点保留，可再挂到别处）。 */
+    fun nodeRemove(parentId: String, childId: String): Boolean {
+        var removed = false
+        synchronized(lock) {
+            val parent = nodes[parentId] ?: return false
+            val n = parent.children.size
+            parent.children.removeAll { it.id == childId }
+            removed = parent.children.size != n
+            val child = nodes[childId]
+            if (removed && child != null && child.parentId == parentId) child.parentId = null
+        }
+        if (removed) structuralChanged()
+        return removed
+    }
+
+    private fun removeSubtreeLocked(node: Node) {
+        for (c in node.children) {
+            val child = nodes[c.id]
+            if (child != null) removeSubtreeLocked(child)
+        }
+        node.children.clear()
+        nodes.remove(node.id)
+    }
+
+    /** 删除节点及其整棵子树。 */
+    fun removeNode(id: String) {
+        if (id == ROOT_ID) return
+        synchronized(lock) {
+            val n = nodes[id] ?: return
+            detachLocked(n)
+            removeSubtreeLocked(n)
+        }
+        structuralChanged()
     }
 
     fun clear() {
-        // 先完成数据变更，再派发界面更新。整个进程内不复用旧编号。
-        synchronized(items) {
-            if (items.isEmpty()) return
-            items.clear()
-            bump()
+        synchronized(lock) {
+            if (root.children.isEmpty()) {
+                // 仍然可能残留孤立节点，一并与旧语义一致地清空
+                val had = nodes.size > 1
+                nodes.clear()
+                nodes[ROOT_ID] = root
+                if (!had) return
+            } else {
+                root.children.clear()
+                nodes.clear()
+                nodes[ROOT_ID] = root
+            }
+            bumpLocked()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) onChanged?.invoke()
         else main.post { onChanged?.invoke() }
     }
 
-    fun snapshot(): List<Model> = synchronized(items) { items.values.toList() }
+    // ------------------------------------------------------------ 布局属性
 
-    fun snapshot(region: String): List<Model> =
-        synchronized(items) { items.values.filter { it.region == region } }
-
-    fun hasDisplay(): Boolean =
-        synchronized(items) { items.values.any { it.type == TYPE_DISPLAY && it.visible } }
-
-    fun find(id: String): Model? = synchronized(items) { items[id] }
-
-    // ------------------------------------------------------------ 创建控件
-
-    fun addSlider(
-        label: String, min: Double, max: Double, step: Double, value: Double,
-        region: String = REGION_PANEL
-    ): String = create(
-        Model(
-            id = nextId(), type = TYPE_SLIDER, region = normRegion(region), label = label,
-            min = min, max = if (max > min) max else min + 1e-6,
-            step = if (step > 0) step else 0.01,
-            number = value.coerceIn(min, max)
-        )
-    )
-
-    fun addButton(label: String, region: String = REGION_PANEL): String = create(
-        Model(id = nextId(), type = TYPE_BUTTON, region = normRegion(region), label = label)
-    )
-
-    fun addToggle(label: String, value: Boolean, region: String = REGION_PANEL): String = create(
-        Model(
-            id = nextId(), type = TYPE_TOGGLE, region = normRegion(region),
-            label = label, flag = value
-        )
-    )
-
-    fun addLabel(text: String, region: String = REGION_PANEL): String = create(
-        Model(
-            id = nextId(), type = TYPE_LABEL, region = normRegion(region),
-            label = text, text = text
-        )
-    )
-
-    fun addTextInput(
-        label: String, value: String, maxHeightDp: Int, region: String = REGION_PANEL
-    ): String = create(
-        Model(
-            id = nextId(), type = TYPE_TEXT_INPUT, region = normRegion(region),
-            label = label, text = value,
-            maxHeightDp = if (maxHeightDp > 0) maxHeightDp else 120
-        )
-    )
-
-    fun addTextOutput(
-        text: String, maxHeightDp: Int, region: String = REGION_PANEL
-    ): String = create(
-        Model(
-            id = nextId(), type = TYPE_TEXT_OUTPUT, region = normRegion(region),
-            label = text, text = text,
-            maxHeightDp = if (maxHeightDp > 0) maxHeightDp else 160
-        )
-    )
-
-    fun addJoystick(label: String, region: String = REGION_PANEL): String = create(
-        Model(id = nextId(), type = TYPE_JOYSTICK_1, region = normRegion(region), label = label)
-    )
-
-    fun addDoubleJoystick(label: String, region: String = REGION_PANEL): String = create(
-        Model(id = nextId(), type = TYPE_JOYSTICK_2, region = normRegion(region), label = label)
-    )
-
-    fun addCombo(
-        label: String, items: List<String>, index: Int, region: String = REGION_PANEL
-    ): String {
-        val list = items.toList()
-        val safe = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
-        return create(
-            Model(
-                id = nextId(), type = TYPE_COMBO, region = normRegion(region),
-                label = label, text = list.getOrNull(safe) ?: "",
-                items = list, index = safe
-            )
-        )
+    fun setLayoutSpacing(id: String, dp: Int) {
+        val l = synchronized(lock) { nodes[id] as? LayoutModel } ?: return
+        if (l.spacingDp == dp) return
+        l.spacingDp = dp
+        structuralChanged()
     }
 
-    fun addProgress(
-        label: String, value: Double, max: Double, indeterminate: Boolean,
-        region: String = REGION_PANEL
-    ): String = create(
-        Model(
-            id = nextId(), type = TYPE_PROGRESS, region = normRegion(region),
-            label = label, number = value, min = 0.0,
-            max = if (max <= 0.0) 100.0 else max,
-            indeterminate = indeterminate
-        )
-    )
-
-    fun addImage(label: String, heightDp: Int, region: String = REGION_MAIN): String = create(
-        Model(
-            id = nextId(), type = TYPE_IMAGE, region = normRegion(region),
-            label = label, maxHeightDp = if (heightDp > 0) heightDp else 200
-        )
-    )
-
-    fun addCheckbox(label: String, checked: Boolean, region: String = REGION_PANEL): String = create(
-        Model(
-            id = nextId(), type = TYPE_CHECKBOX, region = normRegion(region),
-            label = label, flag = checked
-        )
-    )
-
-    fun addRadio(
-        label: String, options: List<String>, index: Int, region: String = REGION_PANEL
-    ): String {
-        val list = options.toList()
-        val safe = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
-        return create(
-            Model(
-                id = nextId(), type = TYPE_RADIO, region = normRegion(region),
-                label = label, items = list, index = safe,
-                text = list.getOrNull(safe) ?: ""
-            )
-        )
+    fun setLayoutMargins(id: String, left: Int, top: Int, right: Int, bottom: Int) {
+        val l = synchronized(lock) { nodes[id] as? LayoutModel } ?: return
+        if (l.padLeft == left && l.padTop == top && l.padRight == right && l.padBottom == bottom) return
+        l.padLeft = left; l.padTop = top; l.padRight = right; l.padBottom = bottom
+        structuralChanged()
     }
 
-    fun addTextField(
-        label: String, value: String, region: String = REGION_PANEL
-    ): String = create(
-        Model(
-            id = nextId(), type = TYPE_TEXT_FIELD, region = normRegion(region),
-            label = label, text = value
-        )
-    )
-
-
-    fun addDivider(region: String = REGION_PANEL): String = create(
-        Model(id = nextId(), type = TYPE_DIVIDER, region = normRegion(region), label = "")
-    )
-
-    fun addHeader(text: String, region: String = REGION_PANEL): String = create(
-        Model(
-            id = nextId(), type = TYPE_HEADER, region = normRegion(region),
-            label = text, text = text
-        )
-    )
-
-    /** 视频显示控件。整个 App 只支持一个，重复创建会复用已有 id。 */
-    fun addPlot(
-        label: String, points: Int, channels: Int, region: String = REGION_PANEL,
-        yMin: Double? = null, yMax: Double? = null, windowSec: Double = 0.0
-    ): String = create(
-        Model(
-            id = nextId(), type = TYPE_PLOT, region = normRegion(region),
-            label = label,
-            maxHeightDp = 0,
-            plotMax = if (points > 1) points else 200,
-            plotChannels = channels.coerceIn(1, 5),
-            plotYMin = yMin?.toFloat(),
-            plotYMax = yMax?.toFloat(),
-            plotWindowSec = if (windowSec > 0) windowSec.toFloat() else 0f
-        )
-    )
-
-    fun addDisplay(region: String = REGION_MAIN): String = synchronized(items) {
-        items.values.firstOrNull { it.type == TYPE_DISPLAY }?.id
-            ?: create(Model(id = nextId(), type = TYPE_DISPLAY, region = normRegion(region), label = ""))
+    fun setGridStretch(id: String, isRow: Boolean, index: Int, stretch: Int) {
+        val l = synchronized(lock) { nodes[id] as? LayoutModel } ?: return
+        if (isRow) l.rowStretch[index] = stretch else l.colStretch[index] = stretch
+        structuralChanged()
     }
 
-    // ------------------------------------------------------------ 事件读取
+    /** 切换 QStackedLayout / QTabWidget / QStackedWidget 当前页。 */
+    fun setStackIndex(id: String, index: Int) {
+        synchronized(lock) {
+            val node = nodes[id] ?: return
+            val count = node.children.size
+            val safe = if (count <= 0) 0 else index.coerceIn(0, count - 1)
+            when (node) {
+                is LayoutModel -> node.currentIndex = safe
+                is Model -> node.index = safe
+            }
+            bumpLocked()
+        }
+        liveChanged(id)
+    }
+
+    fun stackIndex(id: String): Int = synchronized(lock) {
+        when (val n = nodes[id]) {
+            is LayoutModel -> n.currentIndex
+            is Model -> n.index
+            else -> 0
+        }
+    }
+
+    // ------------------------------------------------------------ 控件属性（脚本侧，带通知）
+
+    fun setText(id: String, text: String) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            if (m.text == text) return
+            m.text = text
+        }
+        liveChanged(id)
+    }
+
+    fun setLabelOf(id: String, label: String) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            if (m.label == label) return
+            m.label = label
+        }
+        liveChanged(id)
+    }
+
+    fun setValueLive(id: String, v: Double) {
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
+            m.number = clampFor(m, v)
+        }
+        liveChanged(id)
+    }
+
+    private fun clampFor(m: Model, v: Double): Double {
+        val clampable = m.type == TYPE_SLIDER || m.type == TYPE_PROGRESS ||
+            m.type == TYPE_SPINBOX || m.type == TYPE_DIAL
+        if (!clampable || !v.isFinite()) return v
+        return v.coerceIn(m.min, m.max)
+    }
+
+    fun setRange(id: String, min: Double, max: Double, step: Double) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            m.min = min
+            m.max = if (max > min) max else min + 1e-6
+            m.step = if (step > 0) step else 1.0
+            m.number = clampFor(m, m.number)
+        }
+        liveChanged(id)
+    }
+
+    fun setFlagLive(id: String, v: Boolean) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            if (m.flag == v) return
+            m.flag = v
+        }
+        liveChanged(id)
+    }
+
+    /** 单选按钮：同 group 内互斥。界面点击与脚本 setChecked 都走这里。 */
+    fun setRadio(id: String, checked: Boolean) {
+        val changed = ArrayList<String>()
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
+            if (checked) {
+                if (!m.flag) { m.flag = true; changed.add(m.id) }
+                if (m.group.isNotEmpty()) {
+                    for (n in nodes.values) {
+                        if (n is Model && n !== m && n.type == TYPE_RADIO &&
+                            n.group == m.group && n.flag
+                        ) {
+                            n.flag = false
+                            changed.add(n.id)
+                        }
+                    }
+                }
+            } else if (m.flag) {
+                m.flag = false
+                changed.add(m.id)
+            }
+        }
+        liveChangedMany(changed)
+    }
+
+    fun setIntProp(id: String, key: String, value: Int) {
+        val m = find(id) ?: return
+        var structural = false
+        synchronized(lock) {
+            when (key) {
+                "orientation" -> { if (m.orientation == value) return; m.orientation = value; if (m.type == TYPE_SPLITTER) structural = true }
+                "decimals" -> m.decimals = value
+                "digits" -> m.digits = value.coerceIn(1, 12)
+                "align" -> m.align = value.coerceIn(0, 2)
+                "maxHeight" -> m.maxHeightDp = if (value >= 0) value else m.maxHeightDp
+                "minWidth" -> m.minWidth = value
+                "maxWidth" -> m.maxWidth = value
+                "minHeight" -> m.minHeight = value
+                "maxHeightPx" -> m.maxHeight = value
+                "plotPoints" -> m.plotMax = if (value > 1) value else 200
+                "plotChannels" -> m.plotChannels = value.coerceIn(1, 5)
+                "maxLength" -> m.maxLength = value.coerceAtLeast(0)
+                "echoMode" -> m.echoMode = value.coerceIn(0, 3)
+                "digitMode" -> m.digitMode = if (value == 2 || value == 8 || value == 16) value else 10
+                "videoScale" -> m.videoScale = value.coerceIn(0, 2)
+                else -> return
+            }
+        }
+        if (structural) structuralChanged() else liveChanged(id)
+    }
+
+    fun setFloatProp(id: String, key: String, value: Double) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            when (key) {
+                "plotYMin" -> m.plotYMin = if (value.isNaN()) null else value.toFloat()
+                "plotYMax" -> m.plotYMax = if (value.isNaN()) null else value.toFloat()
+                "plotWindow" -> m.plotWindowSec = if (value > 0) value.toFloat() else 0f
+                else -> return
+            }
+        }
+        liveChanged(id)
+    }
+
+    fun setStrProp(id: String, key: String, value: String) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            when (key) {
+                "prefix" -> m.prefix = value
+                "suffix" -> m.suffix = value
+                "placeholder" -> m.placeholder = value
+                "group" -> m.group = value
+                "tooltip" -> m.tooltip = value
+                "format" -> m.progressFormat = value
+                else -> return
+            }
+        }
+        liveChanged(id)
+    }
+
+    fun setComboItems(id: String, newItems: List<String>, index: Int) {
+        val m = find(id) ?: return
+        val list = newItems.toList()
+        synchronized(lock) {
+            m.items = list
+            // 列表允许 -1（不选中）；下拉框 / 单选组至少选中第 0 项
+            m.index = when {
+                list.isEmpty() -> if (m.type == TYPE_LIST) -1 else 0
+                m.type == TYPE_LIST -> index.coerceIn(-1, list.size - 1)
+                else -> index.coerceIn(0, list.size - 1)
+            }
+            m.text = list.getOrNull(m.index) ?: ""
+        }
+        liveChanged(id)
+    }
+
+    /** 列表控件选中行，-1 表示不选中。 */
+    fun setIndexLive(id: String, index: Int) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            val list = m.items
+            if (m.type == TYPE_LIST) {
+                val clamped = if (list.isEmpty()) -1 else index.coerceIn(-1, list.size - 1)
+                if (m.index == clamped) return
+                m.index = clamped
+                m.text = list.getOrNull(clamped) ?: ""
+                bumpLocked()
+            } else {
+                val clamped = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
+                m.index = clamped
+                if (m.type == TYPE_COMBO || m.type == TYPE_RADIO) {
+                    m.text = list.getOrNull(clamped) ?: ""
+                }
+            }
+        }
+        liveChanged(id)
+    }
+
+    fun setBoolProp(id: String, key: String, value: Boolean) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            when (key) {
+                "checkable" -> {
+                    if (m.checkable == value) return
+                    m.checkable = value
+                    if (!value) m.flag = false
+                }
+                "readOnly" -> { if (m.readOnly == value) return; m.readOnly = value }
+                "inverted" -> { if (m.inverted == value) return; m.inverted = value }
+                "wrapping" -> { if (m.wrapping == value) return; m.wrapping = value }
+                "notches" -> { if (m.notches == value) return; m.notches = value }
+                "showText" -> { if (m.progressTextVisible == value) return; m.progressTextVisible = value }
+                else -> return
+            }
+        }
+        liveChanged(id)
+    }
+
+    fun boolProp(id: String, key: String): Boolean {
+        val m = find(id) ?: return false
+        return when (key) {
+            "checkable" -> m.checkable
+            "readOnly" -> m.readOnly
+            "inverted" -> m.inverted
+            "wrapping" -> m.wrapping
+            "notches" -> m.notches
+            "showText" -> m.progressTextVisible
+            else -> false
+        }
+    }
+
+    fun setInputText(id: String, text: String) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            if (m.text == text) return
+            m.text = text
+        }
+        bump()
+    }
+
+    /** 界面里选了某一项（下拉/单选/列表通用）。 */
+    fun setComboIndex(id: String, index: Int) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            val list = m.items
+            val clamped = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
+            val text = list.getOrNull(clamped) ?: ""
+            if (m.index == clamped && m.text == text) return
+            m.index = clamped
+            m.text = text
+            bumpLocked()
+        }
+    }
+
+    fun markItemClicked(id: String) {
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
+            if (m.enabled && m.visible && m.type == TYPE_LIST) m.itemClicked = true
+        }
+    }
+
+    fun takeItemClick(id: String): Boolean = synchronized(lock) {
+        val m = nodes[id] as? Model ?: return false
+        val received = m.enabled && m.visible && m.type == TYPE_LIST && m.itemClicked
+        m.itemClicked = false
+        received
+    }
+
+    // ------------------------------------------------------------ 表格 / 图片 / 折线图
+
+    fun setTable(id: String, rows: Int, cols: Int, header: String, cellsJson: String) {
+        val m = find(id) ?: return
+        val r = rows.coerceAtLeast(0)
+        val c = cols.coerceAtLeast(0)
+        val headerList = if (header.isEmpty()) emptyList() else header.split('\n')
+        val parsed = ArrayList<ArrayList<String>>()
+        try {
+            val arr = JSONArray(cellsJson)
+            for (i in 0 until arr.length()) {
+                val row = arr.optJSONArray(i) ?: JSONArray()
+                val list = ArrayList<String>()
+                for (j in 0 until c) list.add(row.optString(j, ""))
+                parsed.add(list)
+            }
+        } catch (_: Throwable) {
+        }
+        while (parsed.size < r) {
+            val list = ArrayList<String>()
+            for (j in 0 until c) list.add("")
+            parsed.add(list)
+        }
+        synchronized(lock) {
+            m.tableRows = r
+            m.tableCols = c
+            m.tableHeader = headerList
+            m.tableCells.clear()
+            m.tableCells.addAll(parsed.take(r))
+        }
+        liveChanged(id)
+    }
+
+    fun setImageBytes(id: String, bytes: ByteArray) {
+        val m = find(id) ?: return
+        m.imageBytes = if (bytes.isEmpty()) null else bytes
+        liveChanged(id)
+    }
+
+    /** 折线图推入一个点（脚本主循环里调用）。 */
+    fun pushPlot(id: String, values: FloatArray) {
+        val m = find(id) ?: return
+        synchronized(m) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            m.plotData.addLast(values)
+            m.plotTimes.addLast(now)
+            if (m.plotWindowSec > 0f) {
+                val cutoff = now - (m.plotWindowSec * 1000).toLong()
+                while (m.plotTimes.size > 1 && m.plotTimes.first() < cutoff) {
+                    m.plotTimes.removeFirst()
+                    if (m.plotData.isNotEmpty()) m.plotData.removeFirst()
+                }
+            }
+            while (m.plotData.size > m.plotMax) {
+                m.plotData.removeFirst()
+                if (m.plotTimes.isNotEmpty()) m.plotTimes.removeFirst()
+            }
+        }
+        liveChanged(id)
+    }
+
+    fun plotTimes(id: String): List<Long> {
+        val m = find(id) ?: return emptyList()
+        synchronized(m) { return m.plotTimes.toList() }
+    }
+
+    fun clearPlot(id: String) {
+        val m = find(id) ?: return
+        synchronized(m) {
+            m.plotData.clear()
+            m.plotTimes.clear()
+        }
+        liveChanged(id)
+    }
+
+    fun plotSnapshot(id: String): List<FloatArray> {
+        val m = find(id) ?: return emptyList()
+        synchronized(m) { return m.plotData.toList() }
+    }
+
+    // ------------------------------------------------------------ 可见 / 可用 / 标签
+
+    fun setVisible(id: String, v: Boolean) = setAvailability(id, visible = v)
+
+    fun setEnabled(id: String, v: Boolean) = setAvailability(id, enabled = v)
+
+    private fun setAvailability(id: String, visible: Boolean? = null, enabled: Boolean? = null) {
+        var changed = false
+        synchronized(lock) {
+            val node = nodes[id] ?: return
+            when (node) {
+                is Model -> {
+                    val nv = visible ?: node.visible
+                    val ne = enabled ?: node.enabled
+                    if (nv == node.visible && ne == node.enabled) return
+                    node.visible = nv
+                    node.enabled = ne
+                    if (!node.enabled || !node.visible) {
+                        node.clicked = false
+                        node.submitted = false
+                        node.itemClicked = false
+                        writeAxis(node, 0f, 0f, false, false)
+                        writeAxis(node, 0f, 0f, true, false)
+                    }
+                    changed = true
+                }
+                is LayoutModel -> {
+                    // 布局节点用不到可见/可用开关；忽略即可
+                    return
+                }
+            }
+        }
+        if (changed) liveChanged(id)
+    }
+
+    fun setProgress(id: String, value: Double, indeterminate: Boolean? = null) {
+        val m = find(id) ?: return
+        m.number = clampFor(m, value)
+        if (indeterminate != null) m.indeterminate = indeterminate
+        liveChanged(id)
+    }
+
+    // ------------------------------------------------------------ 值读取
 
     fun value(id: String): Double = find(id)?.number ?: 0.0
 
@@ -321,24 +903,122 @@ object WidgetStore {
     fun textValue(id: String): String = find(id)?.text ?: ""
 
     /** 按钮：读一次就把「被点过」标记清掉。 */
-    fun takeClick(id: String): Boolean = synchronized(items) {
-        val m = items[id] ?: return false
-        val received = m.enabled && m.visible && m.clicked
+    fun takeClick(id: String): Boolean = synchronized(lock) {
+        val m = nodes[id] as? Model ?: return false
+        val received = m.enabled && m.visible && m.clicked && m.type == TYPE_BUTTON
         m.clicked = false
         received
     }
 
     /** 输入框：读一次就把「点过确定」标记清掉。 */
-    fun takeSubmit(id: String): Boolean = synchronized(items) {
-        val m = items[id] ?: return false
+    fun takeSubmit(id: String): Boolean = synchronized(lock) {
+        val m = nodes[id] as? Model ?: return false
         val received = m.enabled && m.visible && m.submitted
         m.submitted = false
         received
     }
 
+    fun comboIndex(id: String): Int = find(id)?.index ?: 0
+
+    fun comboText(id: String): String {
+        val m = find(id) ?: return ""
+        return m.items.getOrNull(m.index) ?: m.text
+    }
+
+    fun comboItems(id: String): List<String> = find(id)?.items ?: emptyList()
+
+    fun progressValue(id: String): Double = find(id)?.number ?: 0.0
+
+    fun intProp(id: String, key: String): Int {
+        val m = find(id) ?: return 0
+        return when (key) {
+            "orientation" -> m.orientation
+            "decimals" -> m.decimals
+            "digits" -> m.digits
+            "align" -> m.align
+            "maxHeight" -> m.maxHeightDp
+            "minWidth" -> m.minWidth
+            "maxWidth" -> m.maxWidth
+            "minHeight" -> m.minHeight
+            "maxHeightPx" -> m.maxHeight
+            "plotPoints" -> m.plotMax
+            "plotChannels" -> m.plotChannels
+            "maxLength" -> m.maxLength
+            "echoMode" -> m.echoMode
+            "digitMode" -> m.digitMode
+            "videoScale" -> m.videoScale
+            else -> 0
+        }
+    }
+
+    fun strProp(id: String, key: String): String {
+        val m = find(id) ?: return ""
+        return when (key) {
+            "prefix" -> m.prefix
+            "suffix" -> m.suffix
+            "placeholder" -> m.placeholder
+            "group" -> m.group
+            "tooltip" -> m.tooltip
+            "format" -> m.progressFormat
+            else -> ""
+        }
+    }
+
+    // ------------------------------------------------------------ 界面 → 状态
+
+    fun setNumber(id: String, v: Double) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            if (m.number == v) return
+            m.number = v
+            bumpLocked()
+        }
+    }
+
+    fun setFlag(id: String, v: Boolean) {
+        val m = find(id) ?: return
+        synchronized(lock) {
+            if (m.flag == v) return
+            m.flag = v
+            bumpLocked()
+        }
+    }
+
+    fun markClicked(id: String) {
+        var toggle = false
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
+            if (m.enabled && m.visible && m.type == TYPE_BUTTON) {
+                m.clicked = true
+                // 可勾选按钮：每点一次翻转选中状态
+                if (m.checkable) {
+                    m.flag = !m.flag
+                    bumpLocked()
+                    toggle = true
+                }
+            }
+        }
+        if (toggle) liveChanged(id)
+    }
+
+    fun markSubmitted(id: String) {
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
+            if (m.enabled && m.visible) m.submitted = true
+        }
+    }
+
+    /** 外部（网页）拖滑块 / 改数值：就地刷新。 */
+    fun setNumberLive(id: String, v: Double) = setValueLive(id, v)
+
+    /** 外部（网页）改选中项：就地刷新。 */
+    fun setIndex(id: String, index: Int) = setIndexLive(id, index)
+
+    // ------------------------------------------------------------ 摇杆
+
     const val REMOTE_HOLD_MS = 1000L
 
-    /** 即使主线程正忙，脚本取值时也绝不返回过期的遥控量。调用时持有 items 锁。 */
+    /** 即使主线程正忙，脚本取值时也绝不返回过期的遥控量。调用时持有 lock。 */
     private fun expireRemote(m: Model) {
         if (m.remoteUntil[0] == 0L && m.remoteUntil[1] == 0L) return
         val now = android.os.SystemClock.elapsedRealtime()
@@ -354,64 +1034,19 @@ object WidgetStore {
     }
 
     fun expireJoystick(id: String) {
-        synchronized(items) { items[id]?.let { expireRemote(it) } }
+        synchronized(lock) { (nodes[id] as? Model)?.let { expireRemote(it) } }
     }
 
-    fun joystickX(id: String, second: Boolean = false): Float = synchronized(items) {
-        val m = items[id] ?: return 0f
+    fun joystickX(id: String, second: Boolean = false): Float = synchronized(lock) {
+        val m = nodes[id] as? Model ?: return 0f
         expireRemote(m)
         if (second) m.jx2 else m.jx
     }
 
-    fun joystickY(id: String, second: Boolean = false): Float = synchronized(items) {
-        val m = items[id] ?: return 0f
+    fun joystickY(id: String, second: Boolean = false): Float = synchronized(lock) {
+        val m = nodes[id] as? Model ?: return 0f
         expireRemote(m)
         if (second) m.jy2 else m.jy
-    }
-
-    fun comboIndex(id: String): Int = find(id)?.index ?: 0
-
-    fun comboText(id: String): String {
-        val m = find(id) ?: return ""
-        return m.items.getOrNull(m.index) ?: ""
-    }
-
-    fun comboItems(id: String): List<String> = find(id)?.items ?: emptyList()
-
-    fun progressValue(id: String): Double = find(id)?.number ?: 0.0
-
-    // ------------------------------------------------------------ 界面 → 状态
-
-    fun setNumber(id: String, v: Double) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            if (m.number == v) return
-            m.number = v
-            bump()
-        }
-    }
-
-    fun setFlag(id: String, v: Boolean) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            if (m.flag == v) return
-            m.flag = v
-            bump()
-        }
-    }
-
-    fun markClicked(id: String) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            if (m.enabled && m.visible && m.type == TYPE_BUTTON) m.clicked = true
-        }
-    }
-
-    fun markSubmitted(id: String) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            if (m.enabled && m.visible) m.submitted = true
-        }
     }
 
     private fun writeAxis(m: Model, x: Float, y: Float, second: Boolean, remote: Boolean) {
@@ -428,11 +1063,11 @@ object WidgetStore {
     }
 
     fun setJoystick(id: String, x: Float, y: Float, second: Boolean) {
-        synchronized(items) {
-            val m = items[id] ?: return
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
             if (!m.enabled || !m.visible) return
             writeAxis(m, x, y, second, false)
-            bump()
+            bumpLocked()
         }
     }
 
@@ -443,186 +1078,12 @@ object WidgetStore {
 
     /** 只有远程输入需要保活。脚本设置的坐标保持原有语义。 */
     fun setJoystickLive(id: String, x: Float, y: Float, second: Boolean, remote: Boolean = true) {
-        synchronized(items) {
-            val m = items[id] ?: return
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
             if (remote && (!m.enabled || !m.visible)) return
             if (!x.isFinite() || !y.isFinite()) return
             writeAxis(m, x.coerceIn(-1f, 1f), y.coerceIn(-1f, 1f), second, remote)
         }
         notifyAxis(id)
     }
-
-    fun setInputText(id: String, text: String) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            if (m.text == text) return
-            m.text = text
-            bump()
-        }
-    }
-
-    /** 界面里选了某一项（下拉/单选/列表通用）。 */
-    fun setComboIndex(id: String, index: Int) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            val clamped = if (m.items.isEmpty()) 0 else index.coerceIn(0, m.items.size - 1)
-            val text = m.items.getOrNull(clamped) ?: ""
-            if (m.index == clamped && m.text == text) return
-            m.index = clamped
-            m.text = text
-            bump()
-        }
-    }
-
-    // ------------------------------------------------------------ 脚本 → 状态
-
-    /** Python 改文字：模型同步更新（脚本立刻读得到），界面就地刷新。 */
-    fun setText(id: String, text: String) {
-        val m = find(id) ?: return
-        // 内容没变就不刷新：脚本常常每帧都 set 一次相同的状态文字，
-        // 无条件刷新会让整块区域反复重排，看起来就是在闪。
-        if (m.text == text) return
-        m.text = text
-        m.label = text
-        bump()
-        main.post { onTextChanged?.invoke(id, text) }
-    }
-
-    fun setComboItems(id: String, newItems: List<String>, index: Int) {
-        val m = find(id) ?: return
-        val list = newItems.toList()
-        m.items = list
-        m.index = if (list.isEmpty()) 0 else index.coerceIn(0, list.size - 1)
-        m.text = list.getOrNull(m.index) ?: ""
-        bump()
-        main.post { onChanged?.invoke() }
-    }
-
-    /** 折线图推入一个点（脚本主循环里调用）。 */
-    fun pushPlot(id: String, values: FloatArray) {
-        val m = find(id) ?: return
-        synchronized(m) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            m.plotData.addLast(values)
-            m.plotTimes.addLast(now)
-            // 时间窗口：超出的点在这里就丢掉，避免把整条曲线一直留在内存里
-            if (m.plotWindowSec > 0f) {
-                val cutoff = now - (m.plotWindowSec * 1000).toLong()
-                while (m.plotTimes.size > 1 && m.plotTimes.first() < cutoff) {
-                    m.plotTimes.removeFirst()
-                    if (m.plotData.isNotEmpty()) m.plotData.removeFirst()
-                }
-            }
-            while (m.plotData.size > m.plotMax) {
-                m.plotData.removeFirst()
-                if (m.plotTimes.isNotEmpty()) m.plotTimes.removeFirst()
-            }
-        }
-        bump()
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    /** 取 (values, times) 快照，渲染/导出用。 */
-    fun plotTimes(id: String): List<Long> {
-        val m = find(id) ?: return emptyList()
-        synchronized(m) { return m.plotTimes.toList() }
-    }
-
-    /** 清空折线图数据。 */
-    fun clearPlot(id: String) {
-        val m = find(id) ?: return
-        synchronized(m) {
-            m.plotData.clear()
-            m.plotTimes.clear()
-        }
-        bump()
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    /** 取折线图数据的快照（渲染用）。 */
-    fun plotSnapshot(id: String): List<FloatArray> {
-        val m = find(id) ?: return emptyList()
-        synchronized(m) { return m.plotData.toList() }
-    }
-
-    /** 外部（网页）改开关/勾选：就地刷新，不整块重建。 */
-    fun setFlagLive(id: String, v: Boolean) {
-        setFlag(id, v)
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    /** 外部（网页）拖滑块：就地刷新，不整块重建。 */
-    fun setNumberLive(id: String, v: Double) {
-        setNumber(id, v)
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    /**
-     * 外部（网页）改选中项：就地刷新那一行，不整块重建。
-     *
-     * 这里不能调 onChanged：那会重建整个控件区，
-     * 固定区是 ScrollView，重建后滚动位置被重置 —— 看起来就是画面抖一下。
-     */
-    fun setIndex(id: String, index: Int) {
-        setComboIndex(id, index)
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    fun setProgress(id: String, value: Double, indeterminate: Boolean? = null) {
-        val m = find(id) ?: return
-        m.number = value.coerceIn(0.0, m.max)
-        if (indeterminate != null) m.indeterminate = indeterminate
-        bump()
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    fun setImageBytes(id: String, bytes: ByteArray) {
-        val m = find(id) ?: return
-        m.imageBytes = bytes
-        bump()
-        main.post { onLiveChanged?.invoke(id) }
-    }
-
-    fun setVisible(id: String, v: Boolean) = setAvailability(id, visible = v)
-
-    fun setEnabled(id: String, v: Boolean) = setAvailability(id, enabled = v)
-
-    private fun setAvailability(id: String, visible: Boolean? = null, enabled: Boolean? = null) {
-        synchronized(items) {
-            val m = items[id] ?: return
-            if ((visible == null || visible == m.visible) && (enabled == null || enabled == m.enabled)) return
-            if (visible != null) m.visible = visible
-            if (enabled != null) m.enabled = enabled
-            if (!m.enabled || !m.visible) {
-                m.clicked = false
-                m.submitted = false
-                writeAxis(m, 0f, 0f, false, false)
-                writeAxis(m, 0f, 0f, true, false)
-            }
-        }
-        bump()
-        main.post { onChanged?.invoke() }
-    }
-
-    fun setLabelOf(id: String, label: String) {
-        val m = find(id) ?: return
-        if (m.label == label) return
-        m.label = label
-        if (m.type == TYPE_LABEL || m.type == TYPE_HEADER) {
-            m.text = label
-            bump()
-            main.post { onTextChanged?.invoke(id, label) }
-        } else {
-            bump()
-            main.post { onChanged?.invoke() }
-        }
-    }
-
-    fun remove(id: String) {
-        synchronized(items) { if (items.remove(id) == null) return }
-        bump()
-        main.post { onChanged?.invoke() }
-    }
-
-
 }

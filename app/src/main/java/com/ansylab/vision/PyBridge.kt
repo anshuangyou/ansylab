@@ -257,34 +257,169 @@ object PyBridge {
     @JvmStatic
     fun imuRunning(): Boolean = ImuSensor.running
 
-    // ------------------------------------------------------------ 第二批控件
+    // ------------------------------------------------------------------ 磁力计
+
+    /** 开始采集磁力计（同时注册加速度计做倾斜补偿）；返回空串表示成功。 */
+    @JvmStatic
+    fun magStart(rateHz: Int): String {
+        val ctx = activityRef?.get() ?: return "Python 未就绪"
+        return Magnetometer.start(ctx, rateHz)
+    }
 
     @JvmStatic
-    fun addProgress(
-        label: String, value: Double, max: Double, indeterminate: Boolean, region: String
-    ): String = WidgetStore.addProgress(label, value, max, indeterminate, region)
+    fun magStop() = Magnetometer.stop()
 
     @JvmStatic
-    fun addImage(label: String, heightDp: Int, region: String): String =
-        WidgetStore.addImage(label, heightDp, region)
+    fun magRunning(): Boolean = Magnetometer.running
+
+    /** 校准后的磁场 [x, y, z]（μT）；没有数据返回空数组。 */
+    @JvmStatic
+    fun magValue(): FloatArray = Magnetometer.value()
+
+    /** 未校准的原始磁场 [x, y, z]。 */
+    @JvmStatic
+    fun magRaw(): FloatArray = Magnetometer.raw()
+
+    /** 系统估计的硬铁偏置 [x, y, z]。 */
+    @JvmStatic
+    fun magBias(): FloatArray = Magnetometer.bias()
+
+    /** 倾斜补偿后的磁航向角（0~360°），无数据返回 NaN。 */
+    @JvmStatic
+    fun magHeading(): Float = Magnetometer.heading()
+
+    /** 磁倾角（°），无数据返回 NaN。 */
+    @JvmStatic
+    fun magInclination(): Float = Magnetometer.inclination()
 
     @JvmStatic
-    fun addCheckbox(label: String, checked: Boolean, region: String): String =
-        WidgetStore.addCheckbox(label, checked, region)
+    fun magAccuracy(): Int = Magnetometer.accuracyOf()
 
     @JvmStatic
-    fun addRadio(label: String, items: String, index: Int, region: String): String =
-        WidgetStore.addRadio(label, items.split('\n').filter { it.isNotEmpty() }, index, region)
+    fun magSetCalibration(ox: Float, oy: Float, oz: Float, sx: Float, sy: Float, sz: Float) =
+        Magnetometer.setCalibration(ox, oy, oz, sx, sy, sz)
 
     @JvmStatic
-    fun addTextField(label: String, value: String, region: String): String =
-        WidgetStore.addTextField(label, value, region)
+    fun magResetCalibration() = Magnetometer.resetCalibration()
 
     @JvmStatic
-    fun addDivider(region: String): String = WidgetStore.addDivider(region)
+    fun magAvailable(): String {
+        val ctx = activityRef?.get() ?: return ""
+        return Magnetometer.available(ctx)
+    }
+
+    // ------------------------------------------------------ 控件（PyQt 风格布局树）
+    //
+    // Python 侧封装在 ansylab.py 的 QWidget / QLayout 系列类里，
+    // 这里只做最薄的一层转发，避免在 JNI 边界上做任何逻辑。
 
     @JvmStatic
-    fun addHeader(text: String, region: String): String = WidgetStore.addHeader(text, region)
+    fun clearWidgets() = WidgetStore.clear()
+
+    /** 新建一个控件节点（类型见 WidgetStore.TYPE_*），返回节点 id。 */
+    @JvmStatic
+    fun widgetNew(type: String): String = WidgetStore.newWidget(type)
+
+    /** 新建一个布局节点（vbox/hbox/grid/form/stack），返回节点 id。 */
+    @JvmStatic
+    fun layoutNew(type: String): String = WidgetStore.newLayout(type)
+
+    /** 把 child 加入 parent（root、布局或容器控件）的末尾。 */
+    @JvmStatic
+    fun nodeAdd(
+        parentId: String, childId: String, stretch: Int,
+        row: Int, col: Int, rowSpan: Int, colSpan: Int, title: String
+    ): Boolean = WidgetStore.nodeAdd(parentId, childId, stretch, row, col, rowSpan, colSpan, title)
+
+    @JvmStatic
+    fun nodeInsert(
+        parentId: String, index: Int, childId: String, stretch: Int,
+        row: Int, col: Int, rowSpan: Int, colSpan: Int, title: String
+    ): Boolean = WidgetStore.nodeInsert(parentId, index, childId, stretch, row, col, rowSpan, colSpan, title)
+
+    @JvmStatic
+    fun nodeAddStretch(
+        parentId: String, stretch: Int, row: Int, col: Int, rowSpan: Int, colSpan: Int
+    ): String = WidgetStore.nodeAddStretch(parentId, stretch, row, col, rowSpan, colSpan)
+
+    @JvmStatic
+    fun nodeRemove(parentId: String, childId: String): Boolean =
+        WidgetStore.nodeRemove(parentId, childId)
+
+    @JvmStatic
+    fun widgetRemove(id: String) = WidgetStore.removeNode(id)
+
+    @JvmStatic
+    fun nodeType(id: String): String = WidgetStore.nodeType(id)
+
+    @JvmStatic
+    fun nodeParent(id: String): String = WidgetStore.parentOf(id)
+
+    @JvmStatic
+    fun nodeChildren(id: String): Int = WidgetStore.childCount(id)
+
+    @JvmStatic
+    fun nodeSetStretch(parentId: String, index: Int, stretch: Int) =
+        WidgetStore.nodeSetStretch(parentId, index, stretch)
+
+    @JvmStatic
+    fun nodeSetChildTitle(parentId: String, index: Int, title: String) =
+        WidgetStore.nodeSetChildTitle(parentId, index, title)
+
+    @JvmStatic
+    fun layoutSetSpacing(id: String, dp: Int) = WidgetStore.setLayoutSpacing(id, dp)
+
+    @JvmStatic
+    fun layoutSetMargins(id: String, left: Int, top: Int, right: Int, bottom: Int) =
+        WidgetStore.setLayoutMargins(id, left, top, right, bottom)
+
+    @JvmStatic
+    fun layoutSetStretch(id: String, isRow: Boolean, index: Int, stretch: Int) =
+        WidgetStore.setGridStretch(id, isRow, index, stretch)
+
+    @JvmStatic
+    fun nodeSetIndex(id: String, index: Int) = WidgetStore.setStackIndex(id, index)
+
+    @JvmStatic
+    fun nodeIndex(id: String): Int = WidgetStore.stackIndex(id)
+
+    @JvmStatic
+    fun widgetSetInt(id: String, key: String, value: Int) = WidgetStore.setIntProp(id, key, value)
+
+    @JvmStatic
+    fun widgetSetFloat(id: String, key: String, value: Double) = WidgetStore.setFloatProp(id, key, value)
+
+    @JvmStatic
+    fun widgetSetStr(id: String, key: String, value: String) = WidgetStore.setStrProp(id, key, value)
+
+    @JvmStatic
+    fun widgetInt(id: String, key: String): Int = WidgetStore.intProp(id, key)
+
+    @JvmStatic
+    fun widgetStr(id: String, key: String): String = WidgetStore.strProp(id, key)
+
+    @JvmStatic
+    fun widgetSetBool(id: String, key: String, value: Boolean) = WidgetStore.setBoolProp(id, key, value)
+
+    @JvmStatic
+    fun widgetBoolProp(id: String, key: String): Boolean = WidgetStore.boolProp(id, key)
+
+    @JvmStatic
+    fun widgetSetRange(id: String, min: Double, max: Double, step: Double) =
+        WidgetStore.setRange(id, min, max, step)
+
+    @JvmStatic
+    fun widgetSetTable(id: String, rows: Int, cols: Int, header: String, cellsJson: String) =
+        WidgetStore.setTable(id, rows, cols, header, cellsJson)
+
+    @JvmStatic
+    fun widgetRadioCheck(id: String, checked: Boolean) = WidgetStore.setRadio(id, checked)
+
+    @JvmStatic
+    fun widgetItemClicked(id: String): Boolean = WidgetStore.takeItemClick(id)
+
+    @JvmStatic
+    fun widgetMarkItemClicked(id: String) = WidgetStore.markItemClicked(id)
 
     @JvmStatic
     fun progressValue(id: String): Double = WidgetStore.progressValue(id)
@@ -317,9 +452,6 @@ object PyBridge {
 
     @JvmStatic
     fun widgetSetLabel(id: String, label: String) = WidgetStore.setLabelOf(id, label)
-
-    @JvmStatic
-    fun widgetRemove(id: String) = WidgetStore.remove(id)
 
     @JvmStatic
     fun widgetIndex(id: String): Int = WidgetStore.comboIndex(id)
@@ -453,66 +585,24 @@ object PyBridge {
 
     // ------------------------------------------------------------------ 控件
     //
-    // Python 侧封装在 ansylab.py 的 slider()/button()/toggle()/label() 里，
+    // Python 侧封装在 ansylab.py 的 QWidget / QLayout 系列类里，
     // 这里只做最薄的一层转发，避免在 JNI 边界上做任何逻辑。
-
-    @JvmStatic
-    fun clearWidgets() = WidgetStore.clear()
-
-    @JvmStatic
-    fun addSlider(
-        label: String, min: Double, max: Double, step: Double, value: Double, region: String
-    ): String = WidgetStore.addSlider(label, min, max, step, value, region)
-
-    @JvmStatic
-    fun addButton(label: String, region: String): String = WidgetStore.addButton(label, region)
-
-    @JvmStatic
-    fun addToggle(label: String, value: Boolean, region: String): String =
-        WidgetStore.addToggle(label, value, region)
-
-    @JvmStatic
-    fun addLabel(text: String, region: String): String = WidgetStore.addLabel(text, region)
-
-    /** 视频显示控件（固定区）。脚本不建的话，imshow 首次调用会自动建一个。 */
-    @JvmStatic
-    fun addDisplay(region: String): String = WidgetStore.addDisplay(region)
-
-    @JvmStatic
-    fun addTextInput(label: String, value: String, maxHeightDp: Int, region: String): String =
-        WidgetStore.addTextInput(label, value, maxHeightDp, region)
-
-    @JvmStatic
-    fun addTextOutput(text: String, maxHeightDp: Int, region: String): String =
-        WidgetStore.addTextOutput(text, maxHeightDp, region)
 
     /** 多行输入框是否点了「确定」（取走即清零）。 */
     @JvmStatic
     fun widgetSubmit(id: String): Boolean = WidgetStore.takeSubmit(id)
 
-    @JvmStatic
-    fun addJoystick(label: String, region: String): String =
-        WidgetStore.addJoystick(label, region)
-
-    @JvmStatic
-    fun addDoubleJoystick(label: String, region: String): String =
-        WidgetStore.addDoubleJoystick(label, region)
-
     /** 摇杆坐标，归一化 [-1, 1]，y 向上为正。 */
     @JvmStatic
     fun joystickX(id: String, second: Boolean): Float = WidgetStore.joystickX(id, second)
 
-    // 下拉框
+    @JvmStatic
+    fun joystickY(id: String, second: Boolean): Float = WidgetStore.joystickY(id, second)
 
     @JvmStatic
-    fun addCombo(label: String, items: String, index: Int, region: String): String {
-        // items 用 \n 分隔（不会出现在选项文本里的字符）
-        val list = items.split('\n').filter { it.isNotEmpty() }
-        return WidgetStore.addCombo(label, list, index, region)
-    }
+    fun comboIndex(id: String): Int = WidgetStore.comboIndex(id)
 
     @JvmStatic
-    fun comboIndex(id: String): Int = WidgetStore.comboIndex(id)    @JvmStatic
     fun comboText(id: String): String = WidgetStore.comboText(id)
 
     @JvmStatic
@@ -524,20 +614,14 @@ object PyBridge {
     }
 
     @JvmStatic
-    fun joystickY(id: String, second: Boolean): Float = WidgetStore.joystickY(id, second)
-
-    @JvmStatic
     fun widgetValue(id: String): Double = WidgetStore.value(id)
 
     @JvmStatic
     fun widgetBool(id: String): Boolean = WidgetStore.boolValue(id)
 
-    /** Python 改开关状态（比如操作失败时把开关拨回去）。 */
+    /** Python 改开关/勾选/数值/文字：就地刷新。 */
     @JvmStatic
-    fun widgetSetFlag(id: String, value: Boolean) {
-        // 就地刷新：整块重建会把固定区的滚动位置重置，看起来就是画面抖一下
-        WidgetStore.setFlagLive(id, value)
-    }
+    fun widgetSetFlag(id: String, value: Boolean) = WidgetStore.setFlagLive(id, value)
 
     @JvmStatic
     fun widgetText(id: String): String = WidgetStore.textValue(id)
@@ -584,17 +668,6 @@ object PyBridge {
     @JvmStatic
     fun widgetIndeterminate(id: String): Boolean =
         WidgetStore.find(id)?.indeterminate ?: false
-
-    @JvmStatic
-    fun addPlot(
-        label: String, points: Int, channels: Int, region: String,
-        yMin: Double, yMax: Double, windowSec: Double
-    ): String = WidgetStore.addPlot(
-        label, points, channels, region,
-        if (yMin.isNaN()) null else yMin,
-        if (yMax.isNaN()) null else yMax,
-        windowSec
-    )
 
     /** 模型自检：返回 key=value; 形式的探测结果（测试用）。 */
     @JvmStatic
@@ -659,10 +732,6 @@ object PyBridge {
 
     @JvmStatic
     fun plotClear(id: String) = WidgetStore.clearPlot(id)
-
-    /** 控件在哪个区域（main = 固定区，panel = 折叠区）。 */
-    @JvmStatic
-    fun widgetRegion(id: String): String = WidgetStore.find(id)?.region ?: "panel"
 
     /** 应用数据根目录（脚本存日志、导出 CSV 用）。 */
     @JvmStatic

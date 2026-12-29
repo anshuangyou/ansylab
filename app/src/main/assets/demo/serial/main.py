@@ -1,7 +1,6 @@
 """串口助手。
 
-固定区：状态 / 接收（文本）/ 接收（HEX）/ 发送框 / 自定义指令区
-折叠区：串口参数、HEX 发送、时间戳、自动发送、DTR/RTS、导出日志
+界面：顶部状态行 + 三个标签页（接收：文本 / HEX；发送：发送框与自定义指令；参数：串口参数与显示选项）
 """
 
 import codecs
@@ -110,31 +109,28 @@ def main():
 def run(cleanup):
     # 后登记的串口关闭回调先执行，让停止时的缓冲尾包也能写入日志。
     log_files = cleanup.enter_context(ExitStack())
-    # ---------------- 固定区 ----------------
-    status = ansylab.label("正在扫描串口 ...", region="main")
+    # ---------------- 控件 ----------------
+    status = ansylab.Label("正在扫描串口 ...")
 
-    hdr_text = ansylab.header("文本", region="main")
-    rx_text = ansylab.text_output("", max_height=120, region="main")
+    hdr_text = ansylab.Header("文本")
+    rx_text = ansylab.TextBrowser("", max_height=120)
 
-    hdr_hex = ansylab.header("HEX", region="main")
-    rx_hex = ansylab.text_output("", max_height=90, region="main")
+    hdr_hex = ansylab.Header("HEX")
+    rx_hex = ansylab.TextBrowser("", max_height=90)
 
-    # 折线图（默认关闭，开关在折叠区）
-    plot = ansylab.plot("接收数据", 2000, 5, region="main", window=30.0)
+    # 折线图（默认关闭，开关在「参数」页）
+    plot = ansylab.Plot(points=2000, channels=5, window=30.0, title="接收数据")
     plot.hide()
 
-    send_box = ansylab.text_input("发送内容（点确定或回车）", "", max_height=64,
-                                  region="main")
+    send_box = ansylab.TextEdit("", max_height=64, placeholder="发送内容（点确定或回车）")
 
-    # ---- 自定义指令：按钮放固定区，添加/编辑放折叠区 ----
-    ansylab.header("自定义指令", region="main")
-    cmd_empty = ansylab.label("（还没有指令，去下方折叠区添加）", region="main")
-    cmd_btns = [ansylab.button("指令%d" % (i + 1), region="main")
-                for i in range(MAX_CMDS)]
+    # ---- 自定义指令 ----
+    cmd_empty = ansylab.Label("（还没有指令，在下方输入后点确定添加）")
+    cmd_btns = [ansylab.PushButton("指令%d" % (i + 1)) for i in range(MAX_CMDS)]
     for b in cmd_btns:
         b.hide()
 
-    # ---------------- 折叠区：串口参数 ----------------
+    # ---------------- 串口参数 ----------------
     st = load_settings()            # 上次的参数
 
     ports = ansylab.Serial.list()
@@ -148,42 +144,116 @@ def run(cleanup):
             port_idx = i
             break
 
-    port_sw = ansylab.toggle("串口开关", False)
-    port_box = ansylab.combo_box("串口", port_labels, port_idx)
-    baud_box = ansylab.combo_box(
-        "波特率", BAUDS, pick_index(BAUDS, st.get("baud", "115200"), BAUDS.index("115200")))
-    data_box = ansylab.combo_box("数据位", DATA_BITS, pick_index(DATA_BITS, st.get("data_bits", "8")))
-    stop_box = ansylab.combo_box("停止位", STOP_BITS, pick_index(STOP_BITS, st.get("stop_bits", "1")))
-    parity_box = ansylab.combo_box("校验位", PARITIES, pick_index(PARITIES, st.get("parity", "无")))
-    flow_box = ansylab.combo_box("流控", FLOWS, pick_index(FLOWS, st.get("flow", "无")))
-    ending_box = ansylab.combo_box("发送行尾", ENDINGS, pick_index(ENDINGS, st.get("ending", "\\n"), 1))
-    hex_send = ansylab.toggle("HEX 发送", bool(st.get("hex_send", False)))
-    stamp = ansylab.toggle("时间戳", bool(st.get("timestamp", True)))
-    auto_ms = ansylab.slider("自动发送间隔 (ms，0=关)", 0, 3000, 100,
-                             float(st.get("auto_ms", 0)))
-    dtr_sw = ansylab.toggle("DTR", False)
-    rts_sw = ansylab.toggle("RTS", False)
+    port_sw = ansylab.Switch("串口开关", False)
+    port_box = ansylab.ComboBox(items=port_labels, index=port_idx)
+    baud_box = ansylab.ComboBox(
+        items=BAUDS, index=pick_index(BAUDS, st.get("baud", "115200"), BAUDS.index("115200")))
+    data_box = ansylab.ComboBox(
+        items=DATA_BITS, index=pick_index(DATA_BITS, st.get("data_bits", "8")))
+    stop_box = ansylab.ComboBox(
+        items=STOP_BITS, index=pick_index(STOP_BITS, st.get("stop_bits", "1")))
+    parity_box = ansylab.ComboBox(
+        items=PARITIES, index=pick_index(PARITIES, st.get("parity", "无")))
+    flow_box = ansylab.ComboBox(
+        items=FLOWS, index=pick_index(FLOWS, st.get("flow", "无")))
+    ending_box = ansylab.ComboBox(
+        items=ENDINGS, index=pick_index(ENDINGS, st.get("ending", "\\n"), 1))
+    hex_send = ansylab.Switch("HEX 发送", bool(st.get("hex_send", False)))
+    stamp = ansylab.Switch("时间戳", bool(st.get("timestamp", True)))
+    auto_ms = ansylab.Slider(ansylab.Horizontal, minimum=0, maximum=3000, step=100,
+                             value=float(st.get("auto_ms", 0)))
+    dtr_sw = ansylab.Switch("DTR", False)
+    rts_sw = ansylab.Switch("RTS", False)
 
-    ansylab.header("折线图", region="panel")
-    plot_sw = ansylab.toggle('启用折线图("%f,%f,...\\n")', bool(st.get("plot", False)))
-    show_rx_sw = ansylab.toggle("显示接收", bool(st.get("show_rx", True)))
-    plot_clear_btn = ansylab.button("清空曲线")
+    plot_sw = ansylab.Switch('启用折线图("%f,%f,...\\n")', bool(st.get("plot", False)))
+    show_rx_sw = ansylab.Switch("显示接收", bool(st.get("show_rx", True)))
+    plot_clear_btn = ansylab.PushButton("清空曲线")
 
-    ansylab.header("自定义指令", region="panel")
-    cmd_input = ansylab.text_field("新指令", "", region="panel")
-    edit_sw = ansylab.toggle("编辑模式（点指令=删除）", False, region="panel")
+    cmd_input = ansylab.LineEdit("", placeholder="新指令")
+    edit_sw = ansylab.Switch("编辑模式（点指令=删除）", False)
 
-    ansylab.header("命令序列", region="panel")
-    seq_input = ansylab.text_input(
-        "每行一条，按顺序发（可写 200:AT 表示等 200ms 再发 AT）",
-        "", max_height=90, region="panel")
-    seq_gap = ansylab.slider("序列间隔 (ms)", 0, 5000, 100, 300, region="panel")
-    seq_btn = ansylab.button("发送序列", region="panel")
+    seq_input = ansylab.TextEdit(
+        "", max_height=90, placeholder="每行一条，按顺序发（可写 200:AT 表示等 200ms 再发 AT）")
+    seq_gap = ansylab.Slider(ansylab.Horizontal, minimum=0, maximum=5000, step=100, value=300)
+    seq_btn = ansylab.PushButton("发送序列")
 
-    ansylab.header("日志", region="panel")
-    clear_btn = ansylab.button("清空接收")
-    export_btn = ansylab.button("导出日志到文件")
-    autosave_sw = ansylab.toggle("接收自动保存到文件", False, region="panel")
+    clear_btn = ansylab.PushButton("清空接收")
+    export_btn = ansylab.PushButton("导出日志到文件")
+    autosave_sw = ansylab.Switch("接收自动保存到文件", False)
+
+    # ---------------- 布局 ----------------
+    page = ansylab.VBoxLayout()
+    page.addWidget(status)
+
+    tabs = ansylab.TabWidget()
+
+    # 接收页
+    recv = ansylab.VBoxLayout()
+    recv.addWidget(hdr_text)
+    recv.addWidget(rx_text, 1)
+    recv.addWidget(hdr_hex)
+    recv.addWidget(rx_hex, 1)
+    recv.addWidget(plot, 1)
+    tabs.addTab(recv, "接收")
+
+    # 发送页
+    send_tab = ansylab.VBoxLayout()
+    send_tab.addWidget(send_box)
+    send_tab.addWidget(ansylab.Header("自定义指令"))
+    send_tab.addWidget(cmd_empty)
+    cmd_grid = ansylab.GridLayout()
+    for i, b in enumerate(cmd_btns):
+        cmd_grid.addWidget(b, i // 2, i % 2)
+    send_tab.addLayout(cmd_grid)
+    cmd_row = ansylab.HBoxLayout()
+    cmd_row.addWidget(cmd_input, 1)
+    cmd_row.addWidget(edit_sw)
+    send_tab.addLayout(cmd_row)
+    tabs.addTab(send_tab, "发送")
+
+    # 参数页
+    params_tab = ansylab.VBoxLayout()
+    port_group = ansylab.GroupBox("串口参数")
+    port_form = ansylab.FormLayout(port_group)
+    port_form.addRow(port_sw)
+    port_form.addRow("串口", port_box)
+    port_form.addRow("波特率", baud_box)
+    port_form.addRow("数据位", data_box)
+    port_form.addRow("停止位", stop_box)
+    port_form.addRow("校验位", parity_box)
+    port_form.addRow("流控", flow_box)
+    port_form.addRow("发送行尾", ending_box)
+    port_form.addRow(hex_send)
+    port_form.addRow(stamp)
+    port_form.addRow("自动发送间隔 (ms，0=关)", auto_ms)
+    port_form.addRow(dtr_sw)
+    port_form.addRow(rts_sw)
+    params_tab.addWidget(port_group)
+
+    view_group = ansylab.GroupBox("显示与折线图")
+    view_form = ansylab.FormLayout(view_group)
+    view_form.addRow(plot_sw)
+    view_form.addRow(show_rx_sw)
+    view_form.addRow(plot_clear_btn)
+    params_tab.addWidget(view_group)
+
+    seq_group = ansylab.GroupBox("命令序列")
+    seq_form = ansylab.FormLayout(seq_group)
+    seq_form.addRow(seq_input)
+    seq_form.addRow("序列间隔 (ms)", seq_gap)
+    seq_form.addRow(seq_btn)
+    params_tab.addWidget(seq_group)
+
+    log_group = ansylab.GroupBox("日志")
+    log_form = ansylab.FormLayout(log_group)
+    log_form.addRow(clear_btn)
+    log_form.addRow(export_btn)
+    log_form.addRow(autosave_sw)
+    params_tab.addWidget(log_group)
+    tabs.addTab(params_tab, "参数")
+
+    page.addWidget(tabs, 1)
+    ansylab.root.addLayout(page)
 
     # ---------------- 状态 ----------------
     serial = None
@@ -219,10 +289,10 @@ def run(cleanup):
         if text == last_status:
             return
         last_status = text
-        status.set(text)
+        status.setText(text)
 
     def ts():
-        return ("[%s] " % time.strftime("%H:%M:%S")) if stamp.value else ""
+        return ("[%s] " % time.strftime("%H:%M:%S")) if stamp.isChecked() else ""
 
     def append_rx_text(line):
         nonlocal preview_dirty
@@ -237,14 +307,14 @@ def run(cleanup):
     def refresh_status(note=""):
         state = "已连接" if (serial is not None and serial.is_open) else "未连接"
         set_status("%s %s@%s  收 %d / 发 %d 字节%s%s" % (
-            state, port_box.value, baud_box.value, rx_total, tx_total,
+            state, port_box.currentText(), baud_box.currentText(), rx_total, tx_total,
             ("  缓冲丢失 %d 字节" % dropped) if dropped else "",
             ("  " + note) if note else ""))
 
     def cfg():
         # 同型号设备名称可能相同，实际打开串口用的是下标。
-        return (port_box.index, baud_box.value, data_box.value, stop_box.value,
-                parity_box.value, flow_box.value)
+        return (port_box.currentIndex(), baud_box.currentText(), data_box.currentText(), stop_box.currentText(),
+                parity_box.currentText(), flow_box.currentText())
 
     def render_cmds():
         """把 cmds 映射到按钮槽位上，多余的隐藏。"""
@@ -255,7 +325,7 @@ def run(cleanup):
             cmd_empty.show()
         for i, b in enumerate(cmd_btns):
             if i < len(cmds):
-                b.label = cmds[i]
+                b.setText(cmds[i])
                 b.show()
             else:
                 b.hide()
@@ -318,7 +388,7 @@ def run(cleanup):
 
     def autosave_write(text):
         nonlocal autosave_path, autosave_fp
-        if not autosave_sw.value and autosave_fp is None:
+        if not autosave_sw.isChecked() and autosave_fp is None:
             return
         try:
             if autosave_fp is None:
@@ -330,7 +400,7 @@ def run(cleanup):
             autosave_fp.write(text + "\n")
             autosave_fp.flush()
         except Exception as e:
-            autosave_sw.value = False
+            autosave_sw.setChecked(False)
             append_rx_text("[系统] 自动保存失败：%s" % e)
             ansylab.log("自动保存失败: %r" % e)
             close_log()
@@ -350,7 +420,7 @@ def run(cleanup):
             line = raw.strip()
             if not line:
                 continue
-            delay = int(seq_gap.value) if out else 0
+            delay = int(seq_gap.value()) if out else 0
             cmd = line
             if ":" in line:
                 head, _, tail = line.partition(":")
@@ -409,21 +479,21 @@ def run(cleanup):
         except Exception as e:
             err = str(e) or repr(e)
         if err:
-            port_sw.value = False
+            port_sw.setChecked(False)
             append_rx_text("[系统] 打开失败：%s" % err)
             refresh_status("打开失败")
             return
 
         serial = s
-        if not port_sw.value or cfg() != requested:  # 打开期间开关或参数可能再次变化。
+        if not port_sw.isChecked() or cfg() != requested:  # 打开期间开关或参数可能再次变化。
             close_serial()
             refresh_status("已关闭")
             return
         try:
             s.set_dtr(True)
             s.set_rts(True)
-            dtr_sw.value = True
-            rts_sw.value = True
+            dtr_sw.setChecked(True)
+            rts_sw.setChecked(True)
         except Exception:
             pass
         last_cfg = requested
@@ -431,15 +501,15 @@ def run(cleanup):
         rx_total = 0
         tx_total = 0
         append_rx_text("[系统] 打开 %s @%d %d%s%d 流控=%s" % (
-            port_box.value, baud, dbits, ["N", "O", "E", "M", "S"][par],
-            sbits, flow_box.value))
+            port_box.currentText(), baud, dbits, ["N", "O", "E", "M", "S"][par],
+            sbits, flow_box.currentText()))
         refresh_status()
 
     def do_send(text):
         nonlocal tx_total
-        if not port_sw.value or serial is None or not serial.is_open or not text:
+        if not port_sw.isChecked() or serial is None or not serial.is_open or not text:
             return False
-        if hex_send.value:
+        if hex_send.isChecked():
             try:
                 payload = bytes(int(x, 16) for x in text.replace(",", " ").split())
             except ValueError:
@@ -447,9 +517,9 @@ def run(cleanup):
                 return False
         else:
             payload = text.encode("utf-8") + \
-                {"无": b"", "\\n": b"\n", "\\r": b"\r", "\\r\\n": b"\r\n"}[ending_box.value]
+                {"无": b"", "\\n": b"\n", "\\r": b"\r", "\\r\\n": b"\r\n"}[ending_box.currentText()]
 
-        if cfg() != last_cfg or not port_sw.value:
+        if cfg() != last_cfg or not port_sw.isChecked():
             return False
         n = serial.write(payload)
         if n != len(payload):
@@ -457,7 +527,7 @@ def run(cleanup):
             return False
         tx_total += n
         append_rx_hex("→ " + hexdump(payload))
-        if not hex_send.value:
+        if not hex_send.isChecked():
             append_rx_text("→ " + text)
         refresh_status()
         return True
@@ -474,12 +544,12 @@ def run(cleanup):
         append_rx_text("[系统] 没有找到 USB 串口：检查 OTG 连线")
         refresh_status("没有设备")
     else:
-        port_sw.value = True
+        port_sw.setChecked(True)
         open_serial()
 
     while ansylab.running():
         # 关闭优先于参数变化。失败或断开后等待用户再次明确开启。
-        if not port_sw.value:
+        if not port_sw.isChecked():
             if serial is not None:
                 close_serial()
                 append_rx_text("[系统] 串口已关闭")
@@ -488,7 +558,7 @@ def run(cleanup):
             open_serial()
         elif not serial.is_open:
             close_serial()
-            port_sw.value = False
+            port_sw.setChecked(False)
             refresh_status("连接断开")
         elif cfg() != last_cfg:
             append_rx_text("[系统] 参数变化，重新打开")
@@ -499,7 +569,7 @@ def run(cleanup):
             if serial is None:
                 append_rx_text("[系统] 串口未打开")
             else:
-                seq_queue = parse_sequence(seq_input.value)
+                seq_queue = parse_sequence(seq_input.toPlainText())
                 if seq_queue:
                     seq_at = time.monotonic() + seq_queue[0][0] / 1000.0
                     append_rx_text("[系统] 开始发送序列，共 %d 条" % len(seq_queue))
@@ -514,42 +584,42 @@ def run(cleanup):
                 seq_at = time.monotonic() + seq_queue[0][0] / 1000.0
 
         # 接收自动保存：开关切换时开/关文件
-        if bool(autosave_sw.value) and autosave_fp is None:
+        if bool(autosave_sw.isChecked()) and autosave_fp is None:
             autosave_write("[系统] 开始自动保存")
             if autosave_fp is not None:
                 append_rx_text("[系统] 自动保存到 %s" % autosave_path)
-        elif not bool(autosave_sw.value) and autosave_fp is not None:
+        elif not bool(autosave_sw.isChecked()) and autosave_fp is not None:
             close_log()
             append_rx_text("[系统] 已停止自动保存")
 
         # 显示接收开关（只影响「接收到的数据」，系统和发送内容照常显示）
-        show_rx = bool(show_rx_sw.value)
+        show_rx = bool(show_rx_sw.isChecked())
 
         # 每秒检查一次设置有没有变，变了就写盘（别每帧都读一堆控件）
         now_s = time.monotonic()
         if now_s - last_save_time >= 1.0:
             last_save_time = now_s
             cur = {
-                "port": str(port_box.value),
-                "baud": str(baud_box.value),
-                "data_bits": str(data_box.value),
-                "stop_bits": str(stop_box.value),
-                "parity": str(parity_box.value),
-                "flow": str(flow_box.value),
-                "ending": str(ending_box.value),
-                "hex_send": bool(hex_send.value),
-                "timestamp": bool(stamp.value),
-                "auto_ms": int(auto_ms.value),
-                "plot": bool(plot_sw.value),
-                "show_rx": bool(show_rx_sw.value),
+                "port": str(port_box.currentText()),
+                "baud": str(baud_box.currentText()),
+                "data_bits": str(data_box.currentText()),
+                "stop_bits": str(stop_box.currentText()),
+                "parity": str(parity_box.currentText()),
+                "flow": str(flow_box.currentText()),
+                "ending": str(ending_box.currentText()),
+                "hex_send": bool(hex_send.isChecked()),
+                "timestamp": bool(stamp.isChecked()),
+                "auto_ms": int(auto_ms.value()),
+                "plot": bool(plot_sw.isChecked()),
+                "show_rx": bool(show_rx_sw.isChecked()),
             }
             if cur != last_saved:
                 last_saved = cur
                 save_settings(cur)
 
         # 折线图开关
-        if bool(plot_sw.value) != plot_on:
-            plot_on = bool(plot_sw.value)
+        if bool(plot_sw.isChecked()) != plot_on:
+            plot_on = bool(plot_sw.isChecked())
             line_buf = ""
             if plot_on:
                 plot.show()
@@ -567,8 +637,8 @@ def run(cleanup):
             rx_hex_lines.clear()
             decoder.reset()
             line_buf = ""
-            rx_text.set("")
-            rx_hex.set("")
+            rx_text.setText("")
+            rx_hex.setText("")
             rx_total = 0
             tx_total = 0
             refresh_status("已清空")
@@ -587,39 +657,39 @@ def run(cleanup):
 
         # 添加新指令
         if cmd_input.submitted:
-            add_cmd(cmd_input.value)
-            cmd_input.set_text("")
+            add_cmd(cmd_input.text())
+            cmd_input.setText("")
 
         # 指令按钮
         for i, b in enumerate(cmd_btns):
             if i >= len(cmds):
                 break
             if b.clicked:
-                if bool(edit_sw.value):
+                if bool(edit_sw.isChecked()):
                     del_cmd(i)
                 else:
                     do_send(cmds[i])
                 break
 
         if send_box.submitted:
-            do_send(send_box.value.strip())
-            send_box.set_text("")
+            do_send(send_box.toPlainText().strip())
+            send_box.setPlainText("")
 
-        interval = int(auto_ms.value)
+        interval = int(auto_ms.value())
         if interval > 0 and serial is not None:
             if (time.monotonic() - auto_last) * 1000 >= interval:
                 auto_last = time.monotonic()
-                text = send_box.value.strip()
+                text = send_box.toPlainText().strip()
                 if text:
                     do_send(text)
 
-        if bool(dtr_sw.value) != dtr_last:
-            dtr_last = bool(dtr_sw.value)
+        if bool(dtr_sw.isChecked()) != dtr_last:
+            dtr_last = bool(dtr_sw.isChecked())
             if serial is not None and serial.is_open:
                 serial.set_dtr(dtr_last)
                 append_rx_text("[系统] DTR %s" % ("开" if dtr_last else "关"))
-        if bool(rts_sw.value) != rts_last:
-            rts_last = bool(rts_sw.value)
+        if bool(rts_sw.isChecked()) != rts_last:
+            rts_last = bool(rts_sw.isChecked())
             if serial is not None and serial.is_open:
                 serial.set_rts(rts_last)
                 append_rx_text("[系统] RTS %s" % ("开" if rts_last else "关"))
@@ -654,8 +724,8 @@ def run(cleanup):
                 displayed_rx = rx_total
                 refresh_status()
             if preview_dirty:
-                rx_text.set(preview(rx_lines))
-                rx_hex.set(preview(rx_hex_lines))
+                rx_text.setText(preview(rx_lines))
+                rx_hex.setText(preview(rx_hex_lines))
                 preview_dirty = False
 
         ansylab.sleep(0.02)

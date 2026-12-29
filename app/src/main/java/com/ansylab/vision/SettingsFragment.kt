@@ -74,7 +74,6 @@ class SettingsFragment : Fragment() {
         SettingsUi.addRow(b.groupRun, getString(R.string.language), LocaleHelper.label(ctx)) {
             chooseLanguage()
         }
-        SettingsUi.addRow(b.groupRun, getString(R.string.display_scale), displayScaleLabel(ctx)) { chooseDisplayScale() }
         SettingsUi.addRow(b.groupRun, getString(R.string.logs), getString(R.string.logs_desc)) {
             (activity as? MainActivity)?.showLogs()
         }
@@ -160,12 +159,6 @@ class SettingsFragment : Fragment() {
 
     // ------------------------------------------------------------ 各项设置
 
-    private fun displayScaleLabel(ctx: Context) = when (Storage.displayScale(ctx)) {
-        "crop" -> getString(R.string.scale_crop)
-        "stretch" -> getString(R.string.scale_stretch)
-        else -> getString(R.string.scale_fit)
-    }
-
     private fun chooseLanguage() {
         val ctx = requireContext()
         val values = arrayOf(LocaleHelper.ZH, LocaleHelper.EN)
@@ -178,26 +171,6 @@ class SettingsFragment : Fragment() {
                 dialog.dismiss()
                 // 重新创建 Activity，让资源和所有页面都换成新语言
                 requireActivity().recreate()
-            }
-            .setNegativeButton(getString(R.string.cancel), null)
-            .show()
-    }
-
-    private fun chooseDisplayScale() {
-        val ctx = requireContext()
-        val labels = arrayOf(
-            getString(R.string.scale_fit),
-            getString(R.string.scale_crop),
-            getString(R.string.scale_stretch)
-        )
-        val values = arrayOf("fit", "crop", "stretch")
-        val current = values.indexOf(Storage.displayScale(ctx)).coerceAtLeast(0)
-        AlertDialog.Builder(ctx)
-            .setTitle(getString(R.string.display_scale))
-            .setSingleChoiceItems(labels, current) { dialog, which ->
-                Storage.setDisplayScale(ctx, values[which])
-                dialog.dismiss()
-                build()
             }
             .setNegativeButton(getString(R.string.cancel), null)
             .show()

@@ -266,7 +266,6 @@ object Storage {
             json.put("root", root.absolutePath)
             json.put("apps_dir", File(root, "apps").absolutePath)
             json.put("logs_dir", File(root, "logs").absolutePath)
-            json.put("display_scale", displayScale(ctx))
             json.put("updated_at", System.currentTimeMillis())
             File(root, "settings.json").writeText(json.toString(2))
         } catch (_: Throwable) {
@@ -275,7 +274,6 @@ object Storage {
 
     // ---------------------------------------------------------------- 其他设置
 
-    private const val KEY_SCALE = "display_scale"
     private const val KEY_WEB_ON = "web_enabled"
     private const val KEY_WEB_PW = "web_password"
     private const val KEY_WEB_NEED_PW = "web_need_password"
@@ -322,15 +320,6 @@ object Storage {
 
     fun setWebPassword(ctx: Context, v: String) {
         setString(ctx, KEY_WEB_PW, v)
-        writeSnapshot(ctx)
-    }
-
-    /** 画面缩放：fit / crop / stretch。 */
-    fun displayScale(ctx: Context): String =
-        prefs(ctx).getString(KEY_SCALE, "fit") ?: "fit"
-
-    fun setDisplayScale(ctx: Context, v: String) {
-        setString(ctx, KEY_SCALE, v)
         writeSnapshot(ctx)
     }
 

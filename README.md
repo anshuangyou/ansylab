@@ -90,8 +90,8 @@ while ansylab.running():
 | 相机 | CameraX 取帧，零拷贝到 Python，支持多摄像头、固定帧率、对焦模式、闪光灯 |
 | NPU | ONNX Runtime + QNN EP，Hexagon HTP 上运行；设计覆盖骁龙 888 ~ 8 Elite Gen 5，实测 888 / 8 Gen 2 / 8 Gen 3 / 8 Elite |
 | 显示 | `AHardwareBuffer` 零拷贝上屏，支持等比留边 / 铺满 / 裁切 |
-| 控件 | 18 种控件（滑块、下拉、摇杆、折线图、图片……），分固定区与折叠区 |
-| 传感器 | 加速度、陀螺仪、磁力计、旋转矢量、欧拉角，可调采样率 |
+| 控件 | PyQt 风格布局（VBox/HBox/Grid/Form/Stacked）+ 容器（分组框/滚动区/标签页/堆叠/分割）+ 29 种控件，支持信号槽 |
+| 传感器 | IMU（加速度、陀螺仪、旋转矢量、欧拉角）与独立磁力计接口（磁场、强度、航向、倾角、校准），可调采样率 |
 | 串口 | USB 转串口（CH340/CP210x/FTDI/PL2303），文本与 HEX |
 | 网页 | 局域网内浏览器看画面、操作控件、截图录制，无额外依赖 |
 | 脚本管理 | 程序以目录形式存放，支持导入、排序、卸载，无需重新构建 |
@@ -176,7 +176,7 @@ adb shell am start -n com.ansylab.vision/.MainActivity \
 | 自己训练模型 | 见第 10 节：标注 → 训练 → `tools/model_convert` 转 ONNX → 导入 |
 | 加新的传感器算法 | 用 `imu.sample()` 取原始数据，在 Python 里做滤波 / 融合（自带 scipy） |
 | 接硬件协议 | `ansylab.Serial` 收发，自定义帧格式与校验 |
-| 自定义界面 | 用 18 种控件自由组合，`region` 决定放固定区还是折叠区 |
+| 自定义界面 | PyQt 风格布局与控件自由组合：`VBoxLayout` / `GridLayout` / `FormLayout` + 29 种控件 + 信号槽 |
 | 远程控制 / 看画面 | 设置里打开「网页控制」，浏览器即可操作，脚本无需改代码 |
 | 新增一个程序 | 新建目录 + `main.py` + `icon.png`，导入即出现在主页 |
 
@@ -216,7 +216,11 @@ app/src/main/
   java/com/ansylab/vision/
     MainActivity.kt        导航、脚本线程、显示回调、崩溃落盘
     HomeFragment.kt        程序网格、导入菜单、长按排序/卸载
-    AppFragment.kt         程序页：固定区（视频/控件）+ 折叠区（控件）
+    AppFragment.kt         程序页：布局树渲染（WidgetViews + WidgetStore）
+    WidgetStore.kt         控件/布局树模型（PyQt 风格）
+    WidgetViews.kt         把布局树渲染成 Android View
+    WidgetControls.kt      自绘滑块 / 旋钮
+    Magnetometer.kt        磁力计采集（磁场 / 航向 / 倾角 / 校准）
     SettingsFragment.kt    设置页
     LogFragment.kt         日志页
     WidgetStore.kt         控件模型仓库
@@ -298,8 +302,7 @@ Chaquopy 从 `wheels/` 离线安装 Python 依赖。首次构建仍需让 Gradle
 ```
 MainActivity
 ├── HomeFragment      程序网格、「+」导入菜单、长按拖动排序/卸载
-├── AppFragment       上：固定区（视频 + region="main" 控件，可滚动）
-│                     下：折叠区（region="panel" 控件，默认折叠）
+├── AppFragment       程序页：整页一棵 PyQt 风格布局树（视频也只是普通控件）
 ├── SettingsFragment  运行 / 网页控制 / 关于 / 本机 / 摄像头 / 系统 / 内存 / 存储
 └── LogFragment       native.log 与 last_run.log 查看
 ```
@@ -307,13 +310,13 @@ MainActivity
 - 底部导航：应用 / 设置；程序页隐藏底部导航，返回键回主页
 - 进入程序页自动运行脚本
 - 主页图标支持长按拖动排序，顺序持久化；长按同时进入选择模式
-- 固定区高度：有视频时控件区限高（屏高 24%）可滚动；无视频时铺满
+- 程序页不再划分「固定区 / 折叠区」：所有控件（含视频）都放进布局，靠 `stretch` 分配空间；内容超过一屏时整页滚动
 
 设置项：
 
 | 分组 | 项目 |
 |---|---|
-| 运行 | 语言（中文 / English，默认中文）、画面缩放、日志 |
+| 运行 | 语言（中文 / English，默认中文）、日志 |
 | 网页控制 | 开关、启用密码、访问密码、访问地址 |
 | 关于 | 应用名、版本、Python 版本、包名 |
 | 本机 | 运行方式（NPU 架构与状态）、Hexagon 架构、VTCM、SoC 型号、fp16 |
@@ -378,8 +381,9 @@ import ansylab
 
 cam = ansylab.Camera(640, 480)
 cam.open()
-view = ansylab.display()
-info = ansylab.label("启动中 ...", region="main")
+view = ansylab.display()                 # 已自动挂到页面根布局并拉伸
+info = ansylab.Label("启动中 ...")
+ansylab.root.addWidget(info)
 
 buf = None
 while ansylab.running():
@@ -387,7 +391,7 @@ while ansylab.running():
     if buf is None:
         continue
     view.show(buf)
-    info.set("运行中")
+    info.setText("运行中")
 ```
 
 ### 7.0 运行环境
@@ -521,122 +525,191 @@ with cam.frame() as f:   # 也可用上下文管理器
 
 ### 7.3 显示
 
+新接口（推荐，视频是一个普通控件，放进布局由布局决定大小）：
+
 ```python
-view = ansylab.display()      # 全局唯一，重复调用返回同一实例
+from ansylab import VideoWidget, ScaleFit, ScaleCrop, ScaleStretch
+
+view = VideoWidget()          # 放进布局；不设高度时按画面宽高比自适应（没有帧时按 16:9 占位）
+view.setScaleMode(ScaleCrop)  # 0=完整显示 Fit（默认）/ 1=裁切填满 Crop / 2=拉伸填满 Stretch
 view.show(frame)              # 传 BGR / 灰度 ndarray
 ```
 
+旧接口仍可用（兼容老程序）：
+
+```python
+view = ansylab.display()      # 返回同一个 VideoWidget，自动挂到 root 并拉伸
+view.show(frame)
+```
+
 - 走 `AHardwareBuffer` 零拷贝，不要每帧再 `cv2.cvtColor`
-- 只有一个 display；再次调用 `display()` 只是取回同一个对象
-- 画面缩放行为由「设置 → 画面缩放」控制（等比留边 / 铺满 / 裁切）
+- 画面高度由布局或画面宽高比决定，与摄像头像素分辨率无关：640×480 与 1920×1080 宽高比相同 → 显示区域完全一致
+- 默认 `ScaleFit` 完整显示整幅画面（不裁剪）；需要铺满容器时用 `setScaleMode(ScaleCrop)`
+- YOLO 示例使用 `VideoWidget` + `ScaleFit` 且不设拉伸，视频按画面比例完整显示
+- 已删除「设置 → 画面缩放」，缩放行为改由控件自身的 `setScaleMode()` 决定
 - 网页控制开启时，`show()` 会自动把帧推给浏览器，无需额外代码
 
-### 7.4 控件
+### 7.4 控件（PyQt 风格布局 + 信号槽）
 
-#### 7.4.1 两个区域
+控件系统仿照 PyQt：**没有固定区/折叠区**，页面是一棵以 `ansylab.root` 为根的布局树。
+所有控件（包括视频 `VideoWidget`）都通过 `addWidget` / `addLayout` 放进布局，位置和拉伸比例由布局决定。
 
-控件分两个区域，由 `region` 参数决定：
+#### 7.4.1 布局与容器
 
-| `region` | 位置 | 用途 |
-|---|---|---|
-| `"main"` | **固定区**：视频下方，随页面滚动；有视频时限高（屏高 24%），无视频时铺满 | 需要边看画面边操作的控件 |
-| `"panel"` | **折叠区**：页面底部「控件」栏，默认折叠 | 参数配置类，不常用 |
+| 类 | 用法 |
+|---|---|
+| `VBoxLayout(parent=None, spacing=None, margins=None)` | `addWidget(w, stretch=0)` / `addLayout(l, stretch=0)` / `addStretch(k)` / `insertWidget(i, w, stretch=0)` / `removeWidget(w)` / `setStretch(i, k)` / `setSpacing(px)` / `setContentsMargins(l,t,r,b)` |
+| `HBoxLayout(...)` | 同上（水平排列） |
+| `GridLayout(...)` | `addWidget(w, row, col, rowSpan=1, colSpan=1)` / `addLayout(l, row, col, ...)` / `setColumnStretch(col, k)` / `setRowStretch(row, k)` |
+| `FormLayout(...)` | `addRow("标签", 控件或布局)` 一行两列；`addRow(控件或布局)` 整行铺满 |
+| `StackedLayout(...)` | `addWidget(w)` / `setCurrentIndex(i)` / `currentIndex()` |
+| `Widget(parent=None)` | 通用容器：`setLayout(layout)`、`layout()` |
+| `GroupBox(title="", parent=None)` | 带标题边框的分组框，内部用 `setLayout` 或 `VBoxLayout(group_box)` |
+| `ScrollArea(parent=None)` | 可滚动区域，`setWidget(layout或控件)`、`takeWidget()`；不设高度时按内容自然撑开 |
+| `TabWidget(parent=None)` | `addTab(页面或布局, "标题")` / `setCurrentIndex(i)` / `setTabText(i, text)` / `currentChanged` 信号 |
+| `StackedWidget(parent=None)` | `addWidget(页面或布局)` / `setCurrentIndex(i)` / `currentChanged` 信号 |
+| `Splitter(orientation=Horizontal)` | 子控件按 `stretch` 比例分配空间 |
 
-两个区域在网页控制台上显示为左右两栏。
-
-**默认值是 `region="panel"`（折叠区）**，所以新建控件后如果看不见，先点开底部「控件」栏。
-
-```python
-ansylab.label("状态", region="main")     # 固定区，立即可见
-s = ansylab.slider("阈值", 0, 1, 0.01, 0.5)          # 折叠区
-s2 = ansylab.slider("阈值", 0, 1, 0.01, 0.5, region="main")
-```
-
-`image` 与 `display` 默认就在 `main`。`clear_widgets()` 可清空全部控件（每次进入程序页会自动清一次）。
-
-#### 7.4.2 通用属性与方法
-
-所有控件都继承以下接口：
-
-```python
-w.label = "新标签"        # 修改标题
-w.visible = False         # 同 w.hide()
-w.visible = True          # 同 w.show()
-w.enabled = False         # 同 w.disable()（变灰、不可操作）
-w.enabled = True          # 同 w.enable()
-w.remove()                # 从界面移除
-w.id                      # 内部 id（网页 API 用）
-```
-
-#### 7.4.3 控件清单
-
-| 构造 | 读 | 写 / 方法 | 说明 |
-|---|---|---|---|
-| `label(text="", region="panel")` | `.text` | `.set(text)` | 单行只读文本 |
-| `header(text="", region="panel")` | — | — | 加粗分组标题 |
-| `divider(region="panel")` | — | — | 分隔线 |
-| `button(label, region="panel")` | `.clicked` | — | 按下后为 True，读一次自动清零 |
-| `toggle(label, value=False, region="panel")` | `.value` | `.value = bool` | 开关，整行可点 |
-| `checkbox(label="", checked=False, region="panel")` | `.value` | `.value = bool` | 勾选框 |
-| `slider(label, min=0.0, max=1.0, step=0.01, value=None, region="panel")` | `.value` | `.value = float` | 拖动条 |
-| `text_field(label="", value="", region="panel")` | `.value` / `.submitted` | `.set_text(str)` | 单行输入，回车或「确定」提交 |
-| `text_input(label="", value="", max_height=120, region="panel")` | `.value` / `.submitted` | `.set_text(str)` | 多行输入，自带确定按钮 |
-| `text_output(text="", max_height=160, region="panel")` | `.text` | `.set(str)` / `.append(str)` | 多行输出，贴底自动跟随 |
-| `radio_group(label="", items=None, index=0, region="panel")` | `.index` / `.value` / `.items` | `.index = i` / `.set_items(items, index=0)` | 单选组，选项全铺开 |
-| `combo_box(label="", items=None, index=0, region="panel")` | `.index` / `.value` / `.items` | `.index = i` / `.set_items(items, index=0)` | 点整行弹出选项 |
-| `progress_bar(label="", value=0, max=100, indeterminate=False, region="panel")` | `.value` | `.value = v` / `.set(v, indeterminate=None)` | 确定进度或转圈 |
-| `image(label="", height=180, region="main")` | — | `.show(bgr_ndarray)` | 静态图显示，内部编码为 PNG |
-| `plot(label="", points=200, channels=1, region="panel", y_min=None, y_max=None, window=0.0)` | — | `.push(*values)` / `.clear()` / `.export_csv(path=None)` | 折线图 |
-| `joystick(label="", region="panel")` | `.x` / `.y` / `.value` | `.set(x, y)` | 单摇杆，范围 [-1, 1]，y 向上为正 |
-| `double_joystick(label="", region="panel")` | `.left` / `.right` | `.set_left(x, y)` / `.set_right(x, y)` | 双摇杆并排 |
-| `display(region="main")` | — | `.show(frame)` | 视频显示，全局唯一 |
-
-读值约定：
-
-- `.value` 对 `combo_box` / `radio_group` 返回**当前选项文本**，`.index` 返回下标
-- `.value` 对 `text_field` / `text_input` 返回**当前文本**；`.submitted` 为 True 表示用户按了确定（读一次清零）
-- `.clicked` 与 `.submitted` 都是「读一次清零」的脉冲式接口
-- `joystick.value` 返回 `(x, y)`；`double_joystick.left` / `.right` 同样返回 `(x, y)`
-
-#### 7.4.4 完整示例
+布局的 `parent` 参数可以直接传布局或容器控件：`VBoxLayout(box)` 等价于 `box.setLayout(VBoxLayout())`。
+`stretch` 是伸缩权重：`addWidget(view, 1)` 让视频占满剩余高度；`addStretch(1)` 是弹簧。
 
 ```python
 import ansylab
+from ansylab import VBoxLayout, HBoxLayout, FormLayout, GroupBox, Horizontal
 
-info = ansylab.label("等待操作", region="main")
-slider = ansylab.slider("阈值", 0, 100, 1, 30, region="main")
-combo = ansylab.combo_box("模式", ["快速", "精确"], 0, region="main")
-switch = ansylab.toggle("启用滤波", True, region="main")
-btn = ansylab.button("重置", region="main")
-stick = ansylab.joystick("方向", region="main")
+view = ansylab.display()                  # 未指定父布局时自动挂到 root 并拉伸
 
-while ansylab.running():
-    if btn.clicked:
-        info.set("已重置")
-        slider.value = 30
-        combo.index = 0
-    info.set("阈值 %.0f / 模式 %s / 滤波 %s / 摇杆 %+.2f,%+.2f"
-             % (slider.value, combo.value, switch.value, stick.x, stick.y))
-    ansylab.sleep(0.05)
+page = VBoxLayout()
+page.addWidget(view, 1)                   # 视频占满剩余空间
+
+row = HBoxLayout()
+row.addWidget(ansylab.Label("阈值"))
+slider = ansylab.Slider(Horizontal, minimum=0, maximum=100, value=30, step=1)
+row.addWidget(slider, 1)
+page.addLayout(row)
+
+box = GroupBox("参数")
+form = FormLayout(box)
+form.addRow("模式", ansylab.ComboBox(items=["快速", "精确"]))
+form.addRow("滤波", ansylab.CheckBox("启用", checked=True))
+page.addWidget(box)
+
+ansylab.root.addLayout(page)
 ```
 
-#### 7.4.5 更新策略与注意事项
+#### 7.4.2 控件清单
+
+| 类 | 说明 | 主要读取 | 主要写入 / 方法 | 信号 |
+|---|---|---|---|---|
+| `Label(text="")` | 文字 / 图片 | `.text()`、`.pixmap()` | `.setText(s)`、`.setAlignment(AlignCenter)`、`.setPixmap(Pixmap或ndarray)`、`.clear()` |
+| `Header(text="")` | 加粗小标题 | `.text()` | `.set(s)` / `.setText(s)` | — |
+| `Divider()` | 分隔线 | — | — | — |
+| `PushButton(text="")` | 按钮（可勾选） | `.clicked`、`.isChecked()` | `.setText(s)`、`.setCheckable(b)`、`.setChecked(b)`、`.toggle()`、`.click()` | `clicked`、`toggled(bool)` |
+| `CheckBox(text="", checked=False)` | 勾选框 | `.isChecked()`、`.checkState()` | `.setChecked(b)`、`.setCheckState(i)`、`.click()` | `toggled(bool)`、`stateChanged(int)` |
+| `RadioButton(text="", checked=False)` | 单选按钮 | `.isChecked()` | `.setChecked(b)`、`.setGroup("g")` | `toggled(bool)` |
+| `Switch(text="", checked=False)` | 滑动开关（对应旧 toggle） | `.isChecked()` | `.setChecked(b)` | `toggled(bool)` |
+| `Slider(orientation, minimum=0, maximum=100, value=0, step=1)` | 滑块（水平/垂直，可反向显示） | `.value()`、`.minimum()`、`.maximum()`、`.invertedAppearance()` | `.setValue(v)`、`.setRange(a,b)`、`.setSingleStep(s)`、`.setInvertedAppearance(b)` | `valueChanged(float)`、`sliderMoved(float)` |
+| `SpinBox(minimum=0, maximum=99, value=0, step=1)` | 整数输入框（−/+） | `.value()`、`.wrapping()` | `.setValue(v)`、`.setRange`、`.setPrefix/.setSuffix`、`.setWrapping(b)` | `valueChanged(float)` |
+| `DoubleSpinBox(..., decimals=2)` | 浮点输入框 | `.value()` | `.setDecimals(n)` | `valueChanged(float)` |
+| `Dial(minimum=0, maximum=100, value=0, step=1)` | 圆形旋钮：旋钮完整不裁切，相对角度拖动（不会从左侧滑到右侧跳变），可加刻度 / 环绕 | `.value()`、`.wrapping()`、`.notchesVisible()` | `.setValue(v)`、`.setWrapping(b)`、`.setNotchesVisible(b)` | `valueChanged(float)` |
+| `LCDNumber(digits=4)` | 数码管数字，支持 10/16/8/2 进制 | `.value()`、`.intValue()`、`.mode()` | `.display(v)` / `.setValue(v)`、`.setDigitCount(n)`、`.setMode(k)` / `.setHexMode()` 等 | — |
+| `ProgressBar(minimum=0, maximum=100, value=0)` | 进度条，可自定义文本（`%p` `%v` `%m`）、隐藏文本、忙碌动画 | `.value()`、`.format()` | `.setValue(v)`、`.setRange`、`.setFormat("%p%")`、`.setTextVisible(b)`、`.setIndeterminate(bool)`、`.reset()` | — |
+| `ComboBox(items=None, index=0)` | 下拉框 | `.currentIndex()`、`.currentText()`、`.items()`、`.count()` | `.setCurrentIndex(i)`、`.addItem(s)`、`.addItems(l)`、`.insertItems(i, l)`、`.removeItem(i)`、`.setItemText(i, s)`、`.findText(s)`、`.clear()` | `currentIndexChanged(int)`、`currentTextChanged(str)`、`activated(int)` |
+| `ListWidget()` | 列表（不设高度时按内容撑开） | `.currentRow()`、`.currentItem()`、`.items()` | `.addItem(s)` / `.addItems(l)`、`.insertItem(i, s)`、`.takeItem(i)`、`.removeItem(i)`、`.findText(s)`、`.setCurrentRow(i)`、`.clear()` | `currentRowChanged(int)`、`itemClicked(int)` |
+| `TableWidget(rows=0, cols=0)` | 表格 | `.rowCount()`、`.columnCount()`、`.item(r,c)` | `.setItem(r,c,text)`、`.setCellText`、`.insertRow/removeRow/insertColumn/removeColumn`、`.takeItem(r,c)`、`.setHorizontalHeaderLabels(l)`、`.setRowCount`、`.setColumnCount`、`.clear()` | — |
+| `LineEdit(text="", placeholder="")` | 单行输入（最大长度 / 回显模式 / 只读） | `.text()`、`.submitted` | `.setText(s)`、`.clear()`、`.setPlaceholderText(s)`、`.setMaxLength(n)`、`.setEchoMode(LineEdit.Password)`、`.setReadOnly(b)` | `textChanged(str)`、`textEdited(str)`、`returnPressed` |
+| `TextEdit(text="")` / `PlainTextEdit` | 多行输入（带确定按钮，最小 3 行，不设高度时自然撑开） | `.toPlainText()`、`.submitted` | `.setPlainText(s)`、`.setPlaceholderText(s)`、`.setReadOnly(b)`、`.append(s)`、`.clear()` | `editingFinished` |
+| `TextBrowser(text="")` | 只读多行输出 | `.toPlainText()` | `.setText(s)` / `.setPlainText(s)`、`.append(s)`、`.clear()` | — |
+| `Plot(points=200, channels=1, y_min=None, y_max=None, window=0.0, title="")` | 折线图 | `window_points()`、`.points()` | `.push(*values)`、`.setPoints(seq)`、`.setYRange(lo, hi)`、`.setWindow(sec)`、`.clear()`、`.export_csv(path=None)` | — |
+| `ImageWidget(title="")` | 静态图片（不设高度时按图片比例自然撑开） | `.pixmap()` | `.setImage(ndarray或PNG字节)`、`.setPixmap(Pixmap)`、`.clear()` | — |
+| `VideoWidget()` | 视频控件（默认完整显示不裁剪，高度跟随画面宽高比） | `.scaleMode()` | `.show(frame)`、`.setScaleMode(ScaleFit/ScaleCrop/ScaleStretch)` | — |
+| `Joystick(label="")` | 单摇杆 [-1,1]，宽度自适应（并排时自动缩小，上限 160dp） | `.x()`、`.y()`、`.value()` | `.set(x, y)` | — |
+| `Pixmap()` | 图片对象，可给 `Label.setPixmap` / `ImageWidget.setPixmap` | `.width()`、`.height()`、`.isNull()` | `.load(路径或字节)` / `.fromFile(...)`、`.to_png()`、`.save(path)` | — |
+
+所有控件（`Widget` 子类）通用：
+
+```python
+w.setText("...") / w.text()      # 文字类控件
+w.setVisible(False) / w.hide() / w.show() / w.isVisible() / w.setHidden(b) / w.isHidden()
+w.setEnabled(False) / w.disable() / w.enable() / w.isEnabled()
+w.setLabel("标题")                # 可选：显示在控件上方的标题
+w.setToolTip("提示") / w.toolTip()
+w.setFixedHeight(120) / w.setMinimumWidth(80) / w.setMaximumHeight(200)
+w.setFixedSize(200, 80) / w.setMinimumSize(w, h) / w.setMaximumSize(w, h)
+w.remove() / w.deleteLater()     # 从布局树删除（连同子树）
+```
+
+类名沿用 PyQt、但**不带 Q 前缀**（PyQt 的 `QLabel` → `Label`、`QSlider` → `Slider`、`QVBoxLayout` → `VBoxLayout`、`Qt.Horizontal` → `Horizontal`），方便直接对照 PyQt 文档；`Widget(parent)`、`PushButton("确定", parent)` 里的 `parent` 可以是布局或容器控件，创建时即挂入。
+
+#### 7.4.3 信号与事件循环
+
+信号仿照 PyQt：`.connect(slot)` 注册槽函数，`.disconnect(slot)` 取消。信号是轮询式派发的——
+`ansylab.sleep()`、`ansylab.running()`、`ansylab.exec_()` 和 `ansylab.process_events()` 会自动检查并调用槽函数。
+
+```python
+import ansylab
+from ansylab import VBoxLayout, Label, Slider, PushButton, Horizontal
+
+lbl = Label("值：30")
+slider = Slider(Horizontal, minimum=0, maximum=100, value=30, step=1)
+btn = PushButton("重置")
+
+def reset():
+    slider.setValue(30)
+
+def changed(v):
+    lbl.setText("值：%.0f" % v)
+
+btn.clicked.connect(reset)
+slider.valueChanged.connect(changed)
+
+col = VBoxLayout()
+col.addWidget(lbl); col.addWidget(slider); col.addWidget(btn)
+ansylab.root.addLayout(col)
+
+ansylab.exec_()          # 事件循环：阻塞在这里，自动派发信号；返回主页时退出
+```
+
+- 没有 connect 时，信号的布尔值语义仍是「本次是否触发」：`if btn.clicked:` 读一次清零
+- `PushButton.clicked` 发射时不带参数；`Slider.valueChanged` 带当前值；`LineEdit.returnPressed` 不带参数
+- `LineEdit` / `TextEdit` 的 `.submitted` 是「读一次清零」的布尔属性，适合轮询写法
+- `RadioButton` 在同一容器（GroupBox / Widget / 根）内自动互斥；必要时用 `setGroup("名字")` 手动分组
+- 用 `while ansylab.running(): ... ansylab.sleep(0.05)` 循环时，`sleep()` 里也会顺带派发信号
+
+#### 7.4.4 完整示例
+
+见内置 `widget` 示例：4 个标签页分别演示布局（Form/Grid/HBox/ScrollArea）、选择控件、数值与图表、摇杆。
+
+#### 7.4.5 注意事项
 
 | 做法 | 说明 |
 |---|---|
-| 高频更新用 `.set()` / `.value =` | 就地刷新，不重建界面 |
-| 不要在循环里 `set_items()` | 会重建控件区，打断正在进行的点击/拖动 |
-| 创建是同步的 | `w = ansylab.slider(...)` 之后立刻读 `w.value` 就能拿到初值 |
-| 界面刷新是异步的 | 同一轮循环里改两次值，界面可能只显示最后一次 |
-| 控件数量 | 单页过多会拖慢布局，建议控制在 20 个以内 |
-| 不要复用已 `remove()` 的对象 | 移除后该对象不再生效，需重新创建 |
+| 控件创建后要放进布局 | 没挂到 `root` 或任何布局上的控件不会显示（`display()` 例外，会自动挂到 root） |
+| 高频更新用 `.setText()` / `.setValue()` | 就地刷新，不重建界面；每帧调用开销很小 |
+| 不要在循环里反复 `addWidget` / `remove` | 结构变化会整棵重建，打断正在进行的拖动 |
+| 创建是同步的 | `w = Slider(...)` 之后立刻读 `w.value()` 拿到初值 |
+| 修改 `items` | `ComboBox` / `ListWidget` 用 `addItem` / `clear`，或整表 `set_items` |
+| 表格数据 | `TableWidget` 每次 `setItem` 都会同步到界面；批量修改建议先改完多次调用也可以 |
+| 粘性布局问题 | 根布局在 ScrollView 里：`stretch` 用来分配**剩余**高度，超出屏幕后整页滚动 |
+| 旧取舍已删除 | `DualJoystick` 已移除（需要双摇杆时用 `HBoxLayout` 放两个 `Joystick`，或旧工厂 `double_joystick`）；控件不再有“没有布局时代”的固定默认高度，尺寸交给布局 / `setFixedHeight` 决定 |
+
+#### 7.4.6 旧版 API 兼容层
+
+为了让上一版（固定区 / 折叠区）写的旧程序不改一行也能跑，`ansylab` 保留了旧工厂函数：
+`slider / button / toggle / label / header / divider / text_input / text_output / text_field / joystick / double_joystick / combo_box / progress_bar / image / checkbox / radio_group / plot`，
+以及 `display()`（可直接按旧写法定位置，返回 `VideoWidget`，自带 `.visible` / `.label` / `.remove()` 等旧属性）。
+
+- 旧工厂忽略 `region=`（已无固定区 / 折叠区），直接创建对应的新控件并挂到 `root`（按顺序从上到下排），返回带旧属性风格的包装对象
+- `double_joystick` 内部用 `GroupBox + HBoxLayout` 放两个 `Joystick` 实现
+- 新程序请直接用 7.4 的 `VBoxLayout` + `VideoWidget/Slider/Label...`；兼容层只为老程序保留，网页控制台同样兼容旧接口
 
 ### 7.5 折线图
 
 ```python
-p = ansylab.plot("加速度", points=200, channels=3, region="main")
+p = ansylab.Plot(points=200, channels=3, title="加速度")
+ansylab.root.addWidget(p)
 while ansylab.running():
-    p.push(ax, ay, az)        # 参数个数决定同时画几条线
+    p.push(ax, ay, az)        # 参数个数决定同时画几条线（最多 5）
     ansylab.sleep(0.02)
 ```
 
@@ -646,7 +719,7 @@ while ansylab.running():
 | `channels` | 1 | 曲线条数，取值 1–5 |
 | `y_min` / `y_max` | 自动 | 给定后固定 Y 轴范围 |
 | `window` | 0 | 时间窗口（秒）；`> 0` 时按时间裁剪，0 表示按点数 |
-| `region` | `panel` | 显示区域 |
+| `title` | `""` | 标题 |
 
 ```python
 p.clear()                  # 清空数据
@@ -655,10 +728,6 @@ p.export_csv("/sdcard/my.csv")   # 显式指定路径会覆盖已有文件
 p.window_points()          # 当前窗口内的点（列表）
 ```
 
-说明：
-
-- 时间窗口在手机侧裁剪好再发给网页，网页端与 App 端行为一致
-- 导出 CSV 第一列是序号，其后每列一条曲线
 
 ### 7.6 IMU
 
@@ -691,6 +760,46 @@ ansylab.imu_available() # 本机可用传感器与最大采样率
 | 采样率上限 | 用 `imu_available()` 查看；通常 100–200 Hz |
 
 注意：`getRotationMatrixFromVector()` 的入参必须是传感器原始 `[x, y, z, w]` 顺序，不可重排。
+
+#### 7.6.1 磁力计（独立接口）
+
+除 `imu.enable("mag")` 外，还提供独立的 `Magnetometer` 接口：只注册地磁（+加速度计做倾斜补偿），
+直接给出磁场强度、倾斜补偿后的磁航向角与磁倾角，并支持硬铁/软铁校准。
+
+```python
+mag = ansylab.Magnetometer()
+err = mag.start(rate_hz=50)        # 同时注册加速度计；空串表示成功
+if not err:
+    mag.field          # (x, y, z) 校准后的磁场，μT
+    mag.strength       # |B| 磁场总强度，μT（地表约 25~65）
+    mag.heading        # 磁航向角 0~360°，正北为 0、顺时针增大（需加速度计，拿不到为 nan）
+    mag.inclination    # 磁倾角（°），向下为正
+    mag.raw            # 未校准原始磁场 (x, y, z)
+    mag.bias           # 系统估计的硬铁偏置 (x, y, z)
+    mag.accuracy       # 0~3（0=不可信 3=高）
+    mag.read()         # 一次取全部：dict(field/raw/strength/heading/inclination/accuracy)
+mag.close()            # 或 mag.stop() / mag.disable()
+
+ansylab.magnetometer_available()   # 本机磁力计/加速度计名称与最大采样率，没有时返回空串
+```
+
+校准（在远离铁磁物体处绕 8 字或各方向转一圈，收集样本）：
+
+```python
+samples = []
+# ...循环里收集 samples.append(mag.raw)...
+offset, scale = ansylab.Magnetometer.compute_calibration(samples)
+mag.set_calibration(offset, scale)    # 硬铁偏移 + 软铁比例，立即生效
+mag.reset_calibration()               # 清除自定义校准
+```
+
+| 要点 | 说明 |
+|---|---|
+| 磁场单位 | μT（微特斯拉）；`heading` / `inclination` 单位 ° |
+| 航向角 | 用加速度计做倾斜补偿，手机不必绝对水平；需要加速度计可用 |
+| `raw` 与 `field` | `raw` 是未校准传感器原始值；默认 `field` 取系统校准后的磁场，调用 `set_calibration()` 后 `field` 改为「`raw` 叠加用户校准参数」，`reset_calibration()` 恢复默认 |
+| 校准样本 | `Magnetometer.compute_calibration(samples)` 的样本取自 `mag.raw`，与 `set_calibration` 配套 |
+| 自动释放 | 退出程序页时运行时统一调用 `magStop()`，不会残留占用 |
 
 ### 7.7 串口
 
@@ -863,7 +972,7 @@ web.stop()
 | `WS /ws` | 控件状态推送，连接失败时退回 1 秒轮询 |
 
 `action` 取值：`set_value`（滑块）、`set_flag`（开关/勾选）、`set_index`（下拉/单选）、
-`set_text`（输入框）、`click`（按钮）、`set_joystick`（摇杆，`value=[x, y]`，双摇杆追加 `true`）。
+`set_text`（输入框）、`click`（按钮）、`set_joystick`（摇杆，`value=[x, y]`）；可勾选按钮的 `click` 会翻转选中状态，可勾选 GroupBox 用 `set_flag`。
 
 实现要点：
 
@@ -872,7 +981,7 @@ web.stop()
 - 每位观众独立降帧，所有观众共享最低档的 JPEG 画质。默认三档为 15 fps / 70、10 fps / 60、7 fps / 50。
 - 最多 3 个客户端，超出返回 503
 - 控件推送依赖控件层 revision，无变化时不重建 JSON
-- 固定区与折叠区在网页上分为两栏
+- 网页按同一棵布局树渲染（VBox/HBox/Grid/Form/Stacked 以及分组框/标签页/滚动区），不再分两栏
 - 脚本调用 `ansylab.display()` 后，网页视频下方出现截图 / 录制 / 暂停 / 保存（浏览器端 canvas + MediaRecorder）
 
 ---
@@ -1126,7 +1235,7 @@ python tools/model_convert/convert.py runs/detect/train/weights/best.pt \
 | `apps/serial` | 串口助手：文本/HEX 双栏、折线图（`%f,%f,...`，最多 5 路）、自定义指令、命令序列、接收自动保存、导出日志、自动发送、DTR/RTS |
 | `apps/yolo` | NPU 检测：摄像头/闪光灯选择、分辨率/帧率下拉、置信度、类别过滤、类别名开关、统计重置 |
 | `apps/mouse` | 单类别鼠标检测（yolov8n，自训练；未随 APK 预置，需自行导入） |
-| `apps/widget` | 全部控件演示（固定区与折叠区各一份） |
+| `apps/widget` | 全部布局、控件与信号演示（4 个标签页） |
 | `apps/imu` | 姿态曲线：加速度 / 角速度 / 欧拉角，固定量程 + 10 秒窗口，可调采样率、暂停清零、导出 CSV |
 
 四个内置程序来自 `assets/demo/`。`mouse` 需要自行导入。升级时会检查 `serial`、`yolo` 和 `imu` 的入口文件指纹。只有仍与已知原版一致的 `main.py` 才会自动更新，现有模型、命令和设置保持原样。
@@ -1227,3 +1336,4 @@ AGPL-3.0 的主要义务：
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) —— QNN Execution Provider
 - [Chaquopy](https://chaquo.com/chaquopy/) —— Android 上的 CPython
 - [CameraX](https://developer.android.com/jetpack/androidx/releases/camera)、[usb-serial-for-android](https://github.com/mik3y/usb-serial-for-android)
+

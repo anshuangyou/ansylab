@@ -18,7 +18,7 @@
 ----
     import ansylab
     cam = ansylab.Camera(640, 480)
-    view = ansylab.display()          # 视频显示控件（固定区）
+    view = ansylab.VideoWidget()      # 视频显示控件（自动挂到页面根布局并拉伸）
 
     # 零分配写法：写进自己复用的缓冲
     buf = None
@@ -48,14 +48,30 @@ from java import jclass
 _Bridge = jclass("com.ansylab.vision.PyBridge")
 _Native = jclass("com.ansylab.vision.NativeCamera")
 
-__all__ = ["Camera", "Frame", "display", "Display", "slider", "toggle", "button",
-           "label", "clear_widgets", "YOLO", "log", "stats",
-           "Imu", "imu", "imu_available", "Serial", "serial_list", "running", "sleep", "web",
-           "text_input", "text_output", "joystick", "double_joystick", "combo_box", "ComboBox",
-"progress_bar", "ProgressBar", "image", "Image", "checkbox", "CheckBox",
-"radio_group", "RadioGroup", "text_field", "TextField",
-"divider", "Divider", "header", "Header", "plot", "Plot",
-    "data_root", "probe_model", "npu_diag", "npu_quick", "save_text"]
+__all__ = [
+    "Camera", "Frame", "display", "clear_widgets", "YOLO", "log", "stats",
+    "Imu", "imu", "imu_available", "Magnetometer", "magnetometer",
+    "magnetometer_available", "Serial", "serial_list", "running", "sleep", "web",
+    "exec_", "exec", "process_events",
+    # 布局
+    "Layout", "VBoxLayout", "HBoxLayout", "GridLayout", "FormLayout",
+    "StackedLayout", "Widget", "GroupBox", "ScrollArea", "TabWidget",
+    "StackedWidget", "Splitter", "root",
+    # 方向 / 对齐常量
+    "Horizontal", "Vertical", "AlignLeft", "AlignCenter", "AlignRight",
+    "ScaleFit", "ScaleCrop", "ScaleStretch", "Pixmap",
+    # 控件
+    "Label", "Header", "Divider", "PushButton", "CheckBox", "RadioButton",
+    "Switch", "Slider", "SpinBox", "DoubleSpinBox", "LineEdit", "TextEdit",
+    "PlainTextEdit", "TextBrowser", "ProgressBar", "Dial", "LCDNumber",
+    "ComboBox", "ListWidget", "TableWidget", "Plot", "ImageWidget",
+    "Joystick", "VideoWidget",
+    # 旧版工厂（兼容老程序）
+    "slider", "button", "toggle", "label", "text_input", "text_output",
+    "joystick", "double_joystick", "combo_box", "progress_bar", "image",
+    "checkbox", "radio_group", "text_field", "plot", "divider", "header",
+    "data_root", "probe_model", "npu_diag", "npu_quick", "save_text",
+]
 
 _display_cache = None  # (w, h, ndarray)
 
@@ -100,16 +116,13 @@ def _bound_generation():
 
 def _bind_session(generation=None):
     """由 runner 在脚本开始执行前调用。"""
-    global _session_gen, _display_widget
+    global _session_gen
     _session_gen = int(_Bridge.sessionGen() if generation is None else generation)
     _thread_session.generation = _session_gen
-    _display_widget = None
-    # 新会话：旧控件已经随页面清空了，注册表也要重置，
+    # 新会话：旧控件已经随页面清空了，Python 侧镜像和注册表也要重置，
     # 否则网页会列出上一轮已经不存在的控件
     try:
-        del _widget_registry[:]
-        _image_store.clear()
-        _image_seq.clear()
+        _reset_widget_tree()
         _RESOURCES.clear()
     except Exception:
         pass
@@ -130,18 +143,23 @@ def running():
 
     脚本循环建议写成 `while ansylab.running():`，切页/退出时能自己停下来，
     否则旧线程会一直占着相机、串口等资源，导致下一个程序打不开同一设备。
+    循环里若有 connect 过槽函数的信号，会顺带派发已触发的信号。
     """
     try:
+        if _poll_owners:
+            process_events()
         return not _Bridge.shouldStop() and int(_Bridge.sessionGen()) == _bound_generation()
     except Exception:
         return False
 
 
 def sleep(seconds):
-    """可被中断的 sleep（切页后尽快退出）。"""
+    """可被中断的 sleep（切页后尽快退出），期间派发信号槽。"""
     end = time.monotonic() + float(seconds)
     while time.monotonic() < end:
         _check_stop()
+        if _poll_owners:
+            process_events()
         time.sleep(0.01)
 
 
@@ -671,28 +689,34 @@ def stats():
 
 
 # --------------------------------------------------------------------------- #
-# 控件：在程序页的「控件」区创建可交互控件
+# 控件系统（PyQt 风格）：布局 + 控件 + 信号/事件循环
 #
-# 用法：
-#     conf = ansylab.slider("置信度", 0.1, 0.9, 0.05, 0.25)
-#     reset = ansylab.button("重置统计")
-#     show = ansylab.toggle("显示类别名", True)
-#     fps = ansylab.label("fps=0")
+# 页面不再分「固定区 / 折叠区」。所有控件（包括视频显示）都放进布局对象里，
+# 由布局决定位置和伸缩比例：
 #
-#     while True:
-#         frame = cam.read()
-#         dets = model.detect(frame, conf=conf.value)
-#         if reset.clicked:          # 读一次就清零
-#             ...
-#         fps.set("fps=%.1f" % f)
+#     root = ansylab.root                   # 页面根布局（一个 VBoxLayout）
+#     box = VBoxLayout()
+#     box.addWidget(VideoWidget(), 1)      # 拉伸权重 1：占满剩余高度
+#     row = HBoxLayout()
+#     row.addWidget(Label("阈值"))
+#     s = Slider(Horizontal, minimum=0, maximum=100, value=30)
+#     row.addWidget(s, 1)
+#     box.addLayout(row)
+#     root.addLayout(box)
 #
-# 线程说明：脚本跑在工作线程，界面在主线程；控件值都是实时读 JVM 里的字段，
-# 每帧读一次的开销只有一次 JNI 调用，可以放心放在循环里。
+#     def reset():
+#         s.setValue(30)
+#     PushButton("重置").clicked.connect(reset)
+#     ansylab.exec_()                       # 事件循环：自动派发 clicked / valueChanged 等信号
+#
+# 也支持旧的轮询写法：`if btn.clicked:`（Signal 在布尔上下文里表示「本次是否触发」）。
+#
+# 线程说明：脚本跑在工作线程，界面在主线程；控件值都是实时读 JVM 里的字段。
 # --------------------------------------------------------------------------- #
-# 所有控件都登记一份，网页远程控制需要遍历它们
+
 # ---------------------------------------------------------------- 资源注册表
 #
-# 脚本被强制结束时（切页、停止、崩溃），Python 侧持有的 YOLO/串口/相机/IMU
+# 脚本被强制结束时（切页、停止、崩溃），Python 侧持有的 YOLO/串口/相机/IMU/磁力计
 # 必须逐个 close，否则下一轮会拿到泄漏的 ORT/QNN 会话或打不开同一串口。
 # 函数局部变量可能在 finally 前回收。每种设备由一个后端单例提供，保留最近的所有者。
 _RESOURCES = {}
@@ -745,358 +769,2321 @@ _widget_lock = threading.RLock()
 _image_store = {}
 _image_seq = {}
 
+_UNSET = object()
 
-class _Widget:
-    """所有控件的基类：统一提供 label / visible / enabled / remove。"""
 
-    __slots__ = ("id",)
+def _encode_image(img):
+    """把 ndarray / PNG 字节统一转成 PNG 字节。"""
+    if isinstance(img, (bytes, bytearray)):
+        return bytes(img)
+    arr = np.asarray(img)
+    ok, buf = cv2.imencode(".png", arr)
+    if not ok:
+        raise RuntimeError("图片编码失败")
+    return buf.tobytes()
 
-    def __init__(self, widget_id):
-        self.id = widget_id
+
+class Pixmap:
+    """轻量图片对象（对应 PyQt 的 Pixmap），用于 Label.setPixmap / ImageWidget.setPixmap。
+
+    用法：pm = Pixmap(ndarray 或 PNG 字节或文件路径)
+    """
+
+    def __init__(self, source=None):
+        self._png = b""
+        self._w = 0
+        self._h = 0
+        if source is not None:
+            self.load(source)
+
+    def load(self, source):
+        if isinstance(source, Pixmap):
+            png = source._png
+        elif isinstance(source, (bytes, bytearray)):
+            png = bytes(source)
+        elif isinstance(source, str):
+            with open(source, "rb") as f:
+                png = f.read()
+        else:
+            png = _encode_image(source)
+        self._png = png
+        try:
+            arr = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            if arr is not None:
+                self._h, self._w = arr.shape[:2]
+        except Exception:
+            pass
+        return self
+
+    def to_png(self):
+        return self._png
+
+    def width(self):
+        return int(self._w)
+
+    def height(self):
+        return int(self._h)
+
+    def isNull(self):
+        return not self._png
+
+    def save(self, path):
+        with open(str(path), "wb") as f:
+            f.write(self._png)
+        return True
+
+    @staticmethod
+    def fromFile(path):
+        return Pixmap(path)
+
+    def __repr__(self):
+        return "<Pixmap %dx%d>" % (self._w, self._h)
+
+# 已经 connect 过槽函数的控件对象；sleep()/running()/exec_() 会遍历它们派发信号
+_poll_owners = set()
+_polling = False
+
+
+def process_events():
+    """派发所有已连接信号的待处理事件（在事件循环里自动调用）。"""
+    global _polling
+    if _polling:
+        return
+    _polling = True
+    try:
+        for owner in list(_poll_owners):
+            try:
+                owner._poll_connected()
+            except Exception as exc:
+                log("[signal] 回调异常: %r" % (exc,))
+    finally:
+        _polling = False
+
+
+class _Signal:
+    """模拟 PyQt 信号：`.connect(slot)` / `.disconnect(slot=None)` / `.emit(...)`。
+
+    轮询式实现：Kotlin 侧是状态模型，这里在 connect 时记下基准值，
+    之后每次 poll 发现变化就调用槽函数。也可以直接 `if btn.clicked:` 当布尔用。
+    """
+
+    __slots__ = ("_owner", "_name", "_slots", "_state")
+
+    def __init__(self, owner, name):
+        self._owner = owner
+        self._name = name
+        self._slots = []
+        self._state = _UNSET
+
+    @property
+    def slots(self):
+        return list(self._slots)
+
+    def connect(self, slot):
+        if not callable(slot):
+            raise TypeError("slot 必须是可调用对象")
+        if slot not in self._slots:
+            self._slots.append(slot)
+        _poll_owners.add(self._owner)
+        self._owner._signal_baseline(self._name, self)
+        return slot
+
+    def disconnect(self, slot=None):
+        if slot is None:
+            self._slots.clear()
+        elif slot in self._slots:
+            self._slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in list(self._slots):
+            try:
+                slot(*args)
+            except Exception as exc:
+                log("[signal] %s.%s 槽函数异常: %r" % (
+                    type(self._owner).__name__, self._name, exc))
+
+    def _poll(self):
+        fired, args = self._owner._signal_fire(self._name, self)
+        if fired:
+            self.emit(*args)
+        return fired, args
+
+    def __bool__(self):
+        fired, _ = self._poll()
+        return bool(fired)
+
+
+class _Node:
+    """布局 / 控件的公共基类：维护 Python 侧镜像树（网页控制台据此还原布局）。"""
+
+    _kind = "widget"
+    NODE_TYPE = "page"
+
+    def _setup(self, node_id):
+        self.id = str(node_id)
+        self.children = []      # [{"node": _Node|_SpacerRef, "stretch", "row", "col", "rowSpan", "colSpan", "title"}]
+        self.parent = None
+        self._signals = {}
         with _widget_lock:
             _widget_registry.append(self)
 
-    # ---- 通用能力（所有控件都有）----
-    @property
-    def label(self):
-        return ""
+    # ---- 镜像树 ----
 
-    @label.setter
-    def label(self, text):
-        _Bridge.widgetSetLabel(self.id, str(text))
+    def _detach_mirror(self):
+        p = self.parent
+        if p is not None:
+            p.children[:] = [c for c in p.children if c["node"] is not self]
+            self.parent = None
 
-    @property
-    def visible(self):
-        return bool(_Bridge.widgetIsVisible(self.id))
+    def _attach_to(self, parent, stretch=0, row=-1, col=-1, rowSpan=1, colSpan=1, title="", index=None):
+        if not isinstance(parent, _Node):
+            raise TypeError("父节点必须是布局或容器控件")
+        p = parent
+        while p is not None:
+            if p is self:
+                raise ValueError("不能把节点放进自己的子树")
+            p = p.parent
+        stretch_i = int(stretch)
+        row_i = int(row)
+        col_i = int(col)
+        rs = max(1, int(rowSpan))
+        cs = max(1, int(colSpan))
+        title_s = str(title or "")
+        self._detach_mirror()
+        entry = {
+            "node": self, "stretch": stretch_i, "row": row_i, "col": col_i,
+            "rowSpan": rs, "colSpan": cs, "title": title_s,
+        }
+        if index is None:
+            parent.children.append(entry)
+            ok = _Bridge.nodeAdd(parent.id, self.id, stretch_i, row_i, col_i, rs, cs, title_s)
+        else:
+            idx = max(0, min(int(index), len(parent.children)))
+            parent.children.insert(idx, entry)
+            ok = _Bridge.nodeInsert(parent.id, idx, self.id, stretch_i, row_i, col_i, rs, cs, title_s)
+        if not ok:
+            parent.children[:] = [c for c in parent.children if c["node"] is not self]
+            return False
+        self.parent = parent
+        return True
 
-    @visible.setter
-    def visible(self, v):
+    def deleteLater(self):
+        """从界面上移除自身（及其子树）。"""
+        self.remove()
+
+    def close(self):
+        self.remove()
+
+    def remove(self):
+        _Bridge.widgetRemove(self.id)
+        self._detach_mirror()
+        _forget_subtree(self)
+
+    def _collect_subtree(self):
+        out = [self]
+        for c in list(self.children):
+            n = c["node"]
+            if isinstance(n, _Node):
+                out.extend(n._collect_subtree())
+        return out
+
+
+class _SpacerRef:
+    """addStretch() 产生的空白占位（只用于网页还原布局）。"""
+
+    def __init__(self, spacer_id, stretch):
+        self.id = str(spacer_id)
+        self.stretch = int(stretch)
+
+
+def _forget_subtree(node):
+    nodes = node._collect_subtree() if isinstance(node, _Node) else [node]
+    ids = {n.id for n in nodes if hasattr(n, "id")}
+    with _widget_lock:
+        _widget_registry[:] = [w for w in _widget_registry if w not in nodes and getattr(w, "id", None) not in ids]
+        for n in nodes:
+            _poll_owners.discard(n)
+            if hasattr(n, "_signals"):
+                n._signals.clear()
+            _image_store.pop(getattr(n, "id", None), None)
+            _image_seq.pop(getattr(n, "id", None), None)
+            if hasattr(n, "children"):
+                n.children.clear()
+    globals_display = globals().get("_display_widget")
+    if globals_display is not None and globals_display in nodes:
+        globals()["_display_widget"] = None
+    web = _web
+    if web is not None:
+        for n in nodes:
+            wid = getattr(n, "id", None)
+            if wid:
+                web.forget_widget(wid, display=(type(n).__name__ == "VideoWidget"))
+
+
+# 兼容旧名
+_Widget = _Node
+
+
+class Widget(_Node):
+    """所有控件的基类；本身也是通用容器（可 setLayout 放子布局）。"""
+
+    NODE_TYPE = "page"
+
+    def __init__(self, parent=None, label=""):
+        self._setup(str(_Bridge.widgetNew(self.NODE_TYPE)))
+        if label:
+            self.setLabel(label)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def _attach_initial(self, parent):
+        if isinstance(parent, Layout):
+            parent.addWidget(self)
+        elif isinstance(parent, Widget):
+            parent._attach_to(self)
+        else:
+            raise TypeError("parent 必须是布局或容器控件")
+
+    # ---------------------------------------------------------- PyQt 通用接口
+    def setVisible(self, v):
         _Bridge.widgetSetVisible(self.id, bool(v))
         web = _web
         if not v and web is not None:
             web.forget_widget(self.id, suspended=True)
 
+    def isVisible(self):
+        return bool(_Bridge.widgetIsVisible(self.id))
+
     def show(self):
-        self.visible = True
-        return self
+        self.setVisible(True)
 
     def hide(self):
-        self.visible = False
-        return self
+        self.setVisible(False)
 
     @property
-    def enabled(self):
-        return bool(_Bridge.widgetIsEnabled(self.id))
+    def visible(self):
+        return self.isVisible()
 
-    @enabled.setter
-    def enabled(self, v):
+    @visible.setter
+    def visible(self, v):
+        self.setVisible(v)
+
+    def setEnabled(self, v):
         _Bridge.widgetSetEnabled(self.id, bool(v))
         web = _web
         if not v and web is not None:
             web.forget_widget(self.id, suspended=True)
 
+    def isEnabled(self):
+        return bool(_Bridge.widgetIsEnabled(self.id))
+
     def enable(self):
-        self.enabled = True
+        self.setEnabled(True)
         return self
 
     def disable(self):
-        self.enabled = False
+        self.setEnabled(False)
         return self
 
-    def remove(self):
-        """从界面移除该控件。"""
-        global _display_widget
+    @property
+    def enabled(self):
+        return self.isEnabled()
+
+    @enabled.setter
+    def enabled(self, v):
+        self.setEnabled(v)
+
+    def setLabel(self, text):
+        """可选标题（显示在控件上方；不是 Qt 原生接口，方便单独使用控件时用）。"""
+        _Bridge.widgetSetLabel(self.id, str(text))
+
+    @property
+    def label(self):
+        return str(_Bridge.widgetLabelOf(self.id))
+
+    @label.setter
+    def label(self, text):
+        self.setLabel(text)
+
+    def setFixedWidth(self, w):
+        self.setMinimumWidth(w)
+        self.setMaximumWidth(w)
+
+    def setFixedHeight(self, h):
+        self.setMinimumHeight(h)
+        self.setMaximumHeight(h)
+
+    def setMinimumWidth(self, w):
+        _Bridge.widgetSetInt(self.id, "minWidth", int(w))
+
+    def setMaximumWidth(self, w):
+        _Bridge.widgetSetInt(self.id, "maxWidth", int(w))
+
+    def setMinimumHeight(self, h):
+        _Bridge.widgetSetInt(self.id, "minHeight", int(h))
+
+    def setMaximumHeight(self, h):
+        _Bridge.widgetSetInt(self.id, "maxHeightPx", int(h))
+
+    def setText(self, text):
+        _Bridge.widgetSetText(self.id, str(text))
+
+    def text(self):
+        return str(_Bridge.widgetText(self.id))
+
+    def setFixedSize(self, w, h):
+        self.setFixedWidth(w)
+        self.setFixedHeight(h)
+
+    def setMinimumSize(self, w, h):
+        self.setMinimumWidth(w)
+        self.setMinimumHeight(h)
+
+    def setMaximumSize(self, w, h):
+        self.setMaximumWidth(w)
+        self.setMaximumHeight(h)
+
+    def setHidden(self, hidden):
+        self.setVisible(not hidden)
+
+    def isHidden(self):
+        return not self.isVisible()
+
+    def setToolTip(self, text):
+        """长按控件时显示的提示文字。"""
+        _Bridge.widgetSetStr(self.id, "tooltip", str(text))
+
+    def toolTip(self):
+        return str(_Bridge.widgetStr(self.id, "tooltip"))
+
+    # ---- 内部：通用属性读写 ----
+    def _setBool(self, key, value):
+        _Bridge.widgetSetBool(self.id, key, bool(value))
+
+    def _getBool(self, key):
+        return bool(_Bridge.widgetBoolProp(self.id, key))
+
+    def _setInt(self, key, value):
+        _Bridge.widgetSetInt(self.id, key, int(value))
+
+    def _getInt(self, key):
+        return int(_Bridge.widgetInt(self.id, key))
+
+    def _setStr(self, key, value):
+        _Bridge.widgetSetStr(self.id, key, str(value))
+
+    def _getStr(self, key):
+        return str(_Bridge.widgetStr(self.id, key))
+
+    def _imageBytes(self, data):
+        """把 PNG 字节写入控件（空字节表示清除图片）。"""
+        data = bytes(data)
         with _widget_lock:
             if self not in _widget_registry:
                 return
-            _Bridge.widgetRemove(self.id)
-            _widget_registry[:] = [w for w in _widget_registry if w.id != self.id]
-            _image_store.pop(self.id, None)
-            _image_seq.pop(self.id, None)
-            if self is _display_widget:
-                _display_widget = None
-            web = _web
-            if web is not None:
-                web.forget_widget(self.id, display=isinstance(self, Display))
+            if data:
+                _image_store[self.id] = data
+                _image_seq[self.id] = _image_seq.get(self.id, 0) + 1
+            else:
+                _image_store.pop(self.id, None)
+        _Bridge.imageSet(self.id, data)
+
+    def clearImage(self):
+        self._imageBytes(b"")
+        return self
+
+    # ---- 容器接口 ----
+    def setLayout(self, layout):
+        if isinstance(layout, Widget):
+            raise TypeError("setLayout 需要 Layout（用 TabWidget/StackedWidget 放多个页面）")
+        if not isinstance(layout, Layout):
+            raise TypeError("setLayout 需要 Layout")
+        for c in list(self.children):
+            old = c["node"]
+            _Bridge.nodeRemove(self.id, old.id)
+            old._detach_mirror()
+        layout._attach_to(self)
+
+    def layout(self):
+        for c in self.children:
+            if isinstance(c["node"], Layout):
+                return c["node"]
+        return None
+
+    # ---- 信号 ----
+    def _signal(self, name):
+        sig = self._signals.get(name)
+        if sig is None:
+            sig = _Signal(self, name)
+            self._signals[name] = sig
+        return sig
+
+    def _signal_baseline(self, name, sig):
+        pass
+
+    def _signal_fire(self, name, sig):
+        return False, ()
+
+    def _poll_connected(self):
+        for name, sig in list(self._signals.items()):
+            if sig._slots:
+                sig._poll()
 
     def __repr__(self):
-        return "<%s %s>" % (self.__class__.__name__, self.id)
+        return "<%s %s>" % (type(self).__name__, self.id)
 
 
-class Slider(_Widget):
-    """横向拖动条，值是 float。"""
+# --------------------------------------------------------------------------- #
+# 布局
+# --------------------------------------------------------------------------- #
+class Layout(_Node):
+    """布局基类。构造函数里传 parent（布局或容器控件）会立即挂上去。"""
+
+    _kind = "layout"
+    NODE_TYPE = "vbox"
+
+    def __init__(self, parent=None, spacing=None, margins=None):
+        self._setup(str(_Bridge.layoutNew(self.NODE_TYPE)))
+        self._spacing = 6
+        self._margins = None
+        if spacing is not None:
+            self.setSpacing(spacing)
+        if margins is not None:
+            if isinstance(margins, (tuple, list)):
+                self.setContentsMargins(*margins)
+            else:
+                self.setContentsMargins(margins, margins, margins, margins)
+        if parent is not None:
+            if isinstance(parent, Layout):
+                parent.addLayout(self)
+            elif isinstance(parent, Widget):
+                parent.setLayout(self)
+            else:
+                raise TypeError("parent 必须是布局或容器控件")
+
+    def setSpacing(self, px):
+        self._spacing = int(px)
+        _Bridge.layoutSetSpacing(self.id, int(px))
+
+    def setContentsMargins(self, left, top, right, bottom):
+        self._margins = (int(left), int(top), int(right), int(bottom))
+        _Bridge.layoutSetMargins(self.id, int(left), int(top), int(right), int(bottom))
+
+    def count(self):
+        return len(self.children)
+
+    def _detach_child(self, child):
+        if getattr(child, "parent", None) is self:
+            _Bridge.nodeRemove(self.id, child.id)
+            child._detach_mirror()
+            return True
+        return False
+
+    def _add_stretch(self, stretch=0, row=-1, col=-1, rowSpan=1, colSpan=1):
+        sid = str(_Bridge.nodeAddStretch(self.id, int(stretch), int(row), int(col), int(rowSpan), int(colSpan)))
+        ref = _SpacerRef(sid, stretch)
+        self.children.append({
+            "node": ref, "stretch": int(stretch), "row": int(row), "col": int(col),
+            "rowSpan": int(rowSpan), "colSpan": int(colSpan), "title": "",
+        })
+
+    def __repr__(self):
+        return "<%s %s>" % (type(self).__name__, self.id)
+
+
+class VBoxLayout(Layout):
+    """垂直布局（PyQt VBoxLayout）。"""
+
+    _kind = "layout"
+    NODE_TYPE = "vbox"
+
+    def addWidget(self, widget, stretch=0):
+        if not isinstance(widget, _Node):
+            raise TypeError("addWidget 需要控件对象")
+        widget._attach_to(self, stretch=stretch)
+
+    def addLayout(self, layout, stretch=0):
+        if not isinstance(layout, Layout):
+            raise TypeError("addLayout 需要 Layout")
+        layout._attach_to(self, stretch=stretch)
+
+    def addStretch(self, stretch=0):
+        self._add_stretch(stretch)
+
+    def insertWidget(self, index, widget, stretch=0):
+        widget._attach_to(self, stretch=stretch, index=index)
+
+    def removeWidget(self, widget):
+        self._detach_child(widget)
+
+    def setStretch(self, index, stretch):
+        if 0 <= int(index) < len(self.children):
+            self.children[int(index)]["stretch"] = int(stretch)
+        _Bridge.nodeSetStretch(self.id, int(index), int(stretch))
+
+
+class HBoxLayout(VBoxLayout):
+    """水平布局（PyQt HBoxLayout）。"""
+
+    NODE_TYPE = "hbox"
+
+
+class GridLayout(Layout):
+    """网格布局（PyQt GridLayout）。"""
+
+    _kind = "layout"
+    NODE_TYPE = "grid"
+
+    def __init__(self, parent=None, spacing=None, margins=None):
+        self._col_stretch = {}
+        self._row_stretch = {}
+        super().__init__(parent, spacing, margins)
+
+    def addWidget(self, widget, row, col, rowSpan=1, colSpan=1):
+        if not isinstance(widget, _Node):
+            raise TypeError("addWidget 需要控件对象")
+        widget._attach_to(self, 0, row, col, rowSpan, colSpan)
+
+    def addLayout(self, layout, row, col, rowSpan=1, colSpan=1):
+        if not isinstance(layout, Layout):
+            raise TypeError("addLayout 需要 Layout")
+        layout._attach_to(self, 0, row, col, rowSpan, colSpan)
+
+    def addStretch(self, row, col, rowSpan=1, colSpan=1):
+        self._add_stretch(0, row, col, rowSpan, colSpan)
+
+    def removeWidget(self, widget):
+        self._detach_child(widget)
+
+    def setColumnStretch(self, col, stretch):
+        self._col_stretch[int(col)] = int(stretch)
+        _Bridge.layoutSetStretch(self.id, False, int(col), int(stretch))
+
+    def setRowStretch(self, row, stretch):
+        self._row_stretch[int(row)] = int(stretch)
+        _Bridge.layoutSetStretch(self.id, True, int(row), int(stretch))
+
+
+class FormLayout(Layout):
+    """表单布局（PyQt FormLayout）：每行 [标签 | 字段]。"""
+
+    _kind = "layout"
+    NODE_TYPE = "form"
+
+    def addRow(self, label, field=None):
+        if field is None:
+            # 只有一项：整行铺满
+            if not isinstance(label, _Node):
+                raise TypeError("addRow(单参数) 需要控件或布局")
+            label._attach_to(self, 0, -1, -1, 1, 1, "")
+            return
+        if isinstance(label, Label):
+            title = label.text()
+            # 取出文字即可，临时 Label 节点不再挂到界面
+            _Bridge.widgetRemove(label.id)
+            label._detach_mirror()
+        else:
+            title = str(label)
+        if not isinstance(field, _Node):
+            raise TypeError("addRow 的字段必须是控件或布局")
+        field._attach_to(self, 0, -1, -1, 1, 1, title)
+
+    def insertRow(self, row_index, label, field=None):
+        # 简化实现：按索引插入
+        if field is None:
+            item, title = label, ""
+        else:
+            if isinstance(label, Label):
+                title = label.text()
+                _Bridge.widgetRemove(label.id)
+                label._detach_mirror()
+            else:
+                title = str(label)
+            item = field
+        if not isinstance(item, _Node):
+            raise TypeError("insertRow 需要控件或布局")
+        item._attach_to(self, 0, -1, -1, 1, 1, title, index=int(row_index))
+
+    def removeRow(self, row_index):
+        idx = int(row_index)
+        if 0 <= idx < len(self.children):
+            child = self.children[idx]["node"]
+            if isinstance(child, _Node):
+                self._detach_child(child)
+
+    def setRowWrapPolicy(self, policy):
+        pass
+
+
+class StackedLayout(Layout):
+    """堆叠布局（PyQt StackedLayout）：一次只显示一页。"""
+
+    _kind = "layout"
+    NODE_TYPE = "stack"
+
+    def addWidget(self, widget):
+        if not isinstance(widget, _Node):
+            raise TypeError("addWidget 需要控件对象")
+        widget._attach_to(self)
+
+    def addLayout(self, layout):
+        if not isinstance(layout, Layout):
+            raise TypeError("addLayout 需要 Layout")
+        layout._attach_to(self)
+
+    def removeWidget(self, widget):
+        self._detach_child(widget)
+
+    def setCurrentIndex(self, index):
+        _Bridge.nodeSetIndex(self.id, int(index))
+
+    def currentIndex(self):
+        return int(_Bridge.nodeIndex(self.id))
+
+    def setCurrentWidget(self, widget):
+        for i, c in enumerate(self.children):
+            if c["node"] is widget:
+                self.setCurrentIndex(i)
+                return
+        raise ValueError("控件不在此布局中")
+
+
+# ------------------------------------------------ Widget 容器控件（放子布局）
+
+
+class GroupBox(Widget):
+    """带标题边框的分组框（PyQt GroupBox）。用 setLayout 放内部布局。"""
+
+    NODE_TYPE = "groupbox"
+
+    def __init__(self, title="", parent=None):
+        super().__init__(parent=None)
+        self.setText(str(title))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setTitle(self, title):
+        self.setText(str(title))
+
+    def title(self):
+        return self.text()
+
+    # ---- 可勾选分组框（PyQt checkable）：未勾选时内部子控件不可用 ----
+    def setCheckable(self, on):
+        self._setBool("checkable", on)
+
+    def isCheckable(self):
+        return self._getBool("checkable")
+
+    def setChecked(self, on):
+        _Bridge.widgetSetFlag(self.id, bool(on))
+
+    def isChecked(self):
+        return bool(_Bridge.widgetBool(self.id)) if self.isCheckable() else True
 
     @property
-    def value(self):
-        return float(_Bridge.widgetValue(self.id))
+    def toggled(self):
+        return self._signal("toggled")
 
-    @value.setter
-    def value(self, v):
-        """脚本（或网页）也能改滑块位置。"""
-        _Bridge.widgetSetValue(self.id, float(v))
+    def _signal_baseline(self, name, sig):
+        if name == "toggled" and sig._state is _UNSET:
+            sig._state = bool(_Bridge.widgetBool(self.id))
 
-    def __repr__(self):
-        return "<Slider %.3f>" % self.value
+    def _signal_fire(self, name, sig):
+        if name == "toggled":
+            cur = bool(_Bridge.widgetBool(self.id))
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+            return False, ()
+        return super()._signal_fire(name, sig)
 
 
-class Toggle(_Widget):
-    """开关，值是 bool。"""
+class ScrollArea(Widget):
+    """可滚动区域（PyQt ScrollArea）。setWidget 放一个控件或布局。"""
+
+    NODE_TYPE = "scrollarea"
+
+    def __init__(self, parent=None, height=None):
+        super().__init__(parent=None)
+        if height is not None:
+            _Bridge.widgetSetInt(self.id, "maxHeight", int(height))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setWidget(self, content):
+        if not isinstance(content, _Node):
+            raise TypeError("setWidget 需要控件或布局")
+        for c in list(self.children):
+            old = c["node"]
+            if isinstance(old, _Node):
+                _Bridge.nodeRemove(self.id, old.id)
+                old._detach_mirror()
+        content._attach_to(self)
+
+    def widget(self):
+        return self.children[0]["node"] if self.children else None
+
+    def takeWidget(self):
+        w = self.widget()
+        if w is not None and isinstance(w, _Node):
+            _Bridge.nodeRemove(self.id, w.id)
+            w._detach_mirror()
+        return w
+
+
+def _wrap_page(page):
+    if isinstance(page, Layout):
+        holder = Widget()
+        holder.setLayout(page)
+        return holder
+    if isinstance(page, Widget):
+        return page
+    raise TypeError("页面必须是 Widget 或 Layout")
+
+
+class TabWidget(Widget):
+    """标签页容器（PyQt TabWidget）。addTab(页面, 标题)。"""
+
+    NODE_TYPE = "tabs"
+
+    def __init__(self, parent=None):
+        super().__init__(parent=None)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def addTab(self, page, title):
+        page = _wrap_page(page)
+        if not page._attach_to(self, title=str(title)):
+            raise ValueError("标签页添加失败")
+        return len(self.children) - 1
+
+    def insertTab(self, index, page, title):
+        page = _wrap_page(page)
+        if not page._attach_to(self, title=str(title), index=index):
+            raise ValueError("标签页添加失败")
+        return max(0, min(int(index), len(self.children) - 1))
+
+    def count(self):
+        return len(self.children)
+
+    def removeTab(self, index):
+        idx = int(index)
+        if not (0 <= idx < len(self.children)):
+            return
+        page = self.children[idx]["node"]
+        _Bridge.nodeRemove(self.id, page.id)
+        page._detach_mirror()
+        _forget_subtree(page)
+        if self.currentIndex() >= len(self.children) and self.children:
+            self.setCurrentIndex(len(self.children) - 1)
+
+    def clear(self):
+        for i in range(len(self.children) - 1, -1, -1):
+            self.removeTab(i)
+
+    def widget(self, index):
+        idx = int(index)
+        return self.children[idx]["node"] if 0 <= idx < len(self.children) else None
+
+    def indexOf(self, widget):
+        for i, c in enumerate(self.children):
+            if c["node"] is widget:
+                return i
+        return -1
+
+    def setCurrentIndex(self, index):
+        _Bridge.nodeSetIndex(self.id, int(index))
+
+    def currentIndex(self):
+        return int(_Bridge.nodeIndex(self.id))
+
+    def setCurrentWidget(self, widget):
+        i = self.indexOf(widget)
+        if i < 0:
+            raise ValueError("页面不在此标签页中")
+        self.setCurrentIndex(i)
+
+    def currentWidget(self):
+        idx = self.currentIndex()
+        return self.children[idx]["node"] if 0 <= idx < len(self.children) else None
+
+    def setTabText(self, index, text):
+        idx = int(index)
+        if 0 <= idx < len(self.children):
+            self.children[idx]["title"] = str(text)
+        _Bridge.nodeSetChildTitle(self.id, idx, str(text))
+
+    def tabText(self, index):
+        idx = int(index)
+        return self.children[idx]["title"] if 0 <= idx < len(self.children) else ""
 
     @property
-    def value(self):
-        return bool(_Bridge.widgetBool(self.id))
+    def currentChanged(self):
+        return self._signal("currentChanged")
 
-    @value.setter
-    def value(self, v):
-        """脚本也能改开关状态（失败回退时用）。"""
-        _Bridge.widgetSetFlag(self.id, bool(v))
+    def _signal_baseline(self, name, sig):
+        if name == "currentChanged" and sig._state is _UNSET:
+            sig._state = self.currentIndex()
 
-    def __repr__(self):
-        return "<Toggle %s>" % self.value
+    def _signal_fire(self, name, sig):
+        if name == "currentChanged":
+            cur = self.currentIndex()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
 
 
-class Button(_Widget):
-    """按钮。`clicked` 是「读一次就清零」的语义，适合放在循环里轮询。"""
+class StackedWidget(Widget):
+    """堆叠容器（PyQt StackedWidget）。一次只显示一个页面。"""
+
+    NODE_TYPE = "stacked"
+
+    def __init__(self, parent=None):
+        super().__init__(parent=None)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def addWidget(self, page):
+        page = _wrap_page(page)
+        if not page._attach_to(self):
+            raise ValueError("页面添加失败")
+        return len(self.children) - 1
+
+    def insertWidget(self, index, page):
+        page = _wrap_page(page)
+        if not page._attach_to(self, index=index):
+            raise ValueError("页面添加失败")
+        return max(0, min(int(index), len(self.children) - 1))
+
+    def removeWidget(self, widget):
+        for i, c in enumerate(self.children):
+            if c["node"] is widget:
+                _Bridge.nodeRemove(self.id, widget.id)
+                widget._detach_mirror()
+                _forget_subtree(widget)
+                if self.currentIndex() >= len(self.children) and self.children:
+                    self.setCurrentIndex(len(self.children) - 1)
+                return
+
+    def clear(self):
+        for page in [c["node"] for c in list(self.children)]:
+            self.removeWidget(page)
+
+    def count(self):
+        return len(self.children)
+
+    def widget(self, index):
+        idx = int(index)
+        return self.children[idx]["node"] if 0 <= idx < len(self.children) else None
+
+    def indexOf(self, widget):
+        for i, c in enumerate(self.children):
+            if c["node"] is widget:
+                return i
+        return -1
+
+    def setCurrentIndex(self, index):
+        _Bridge.nodeSetIndex(self.id, int(index))
+
+    def currentIndex(self):
+        return int(_Bridge.nodeIndex(self.id))
+
+    def setCurrentWidget(self, widget):
+        i = self.indexOf(widget)
+        if i < 0:
+            raise ValueError("页面不在此堆叠容器中")
+        self.setCurrentIndex(i)
+
+    def currentWidget(self):
+        idx = self.currentIndex()
+        return self.children[idx]["node"] if 0 <= idx < len(self.children) else None
+
+    @property
+    def currentChanged(self):
+        return self._signal("currentChanged")
+
+    def _signal_baseline(self, name, sig):
+        if name == "currentChanged" and sig._state is _UNSET:
+            sig._state = self.currentIndex()
+
+    def _signal_fire(self, name, sig):
+        if name == "currentChanged":
+            cur = self.currentIndex()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
+
+
+class Splitter(Widget):
+    """可伸缩分割容器（PyQt Splitter）：子控件按 stretch 比例分空间。"""
+
+    NODE_TYPE = "splitter"
+
+    def __init__(self, orientation=0, parent=None):
+        super().__init__(parent=None)
+        _Bridge.widgetSetInt(self.id, "orientation", 1 if int(orientation) == 1 else 0)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def addWidget(self, widget, stretch=0):
+        if not isinstance(widget, _Node):
+            raise TypeError("addWidget 需要控件对象")
+        widget._attach_to(self, stretch=stretch)
+
+    def insertWidget(self, index, widget, stretch=0):
+        if not isinstance(widget, _Node):
+            raise TypeError("insertWidget 需要控件对象")
+        widget._attach_to(self, stretch=stretch, index=index)
+
+    def widget(self, index):
+        idx = int(index)
+        return self.children[idx]["node"] if 0 <= idx < len(self.children) else None
+
+    def indexOf(self, widget):
+        for i, c in enumerate(self.children):
+            if c["node"] is widget:
+                return i
+        return -1
+
+    def setStretchFactor(self, index, stretch):
+        idx = int(index)
+        if 0 <= idx < len(self.children):
+            self.children[idx]["stretch"] = int(stretch)
+        _Bridge.nodeSetStretch(self.id, idx, int(stretch))
+
+    def setOrientation(self, orientation):
+        _Bridge.widgetSetInt(self.id, "orientation", 1 if int(orientation) == 1 else 0)
+
+    def orientation(self):
+        return int(_Bridge.widgetInt(self.id, "orientation"))
+
+    def count(self):
+        return len(self.children)
+
+
+# --------------------------------------------------------------------------- #
+# 方向 / 对齐常量（直接写在模块顶层，scripts 里用 ansylab.Horizontal 等）
+# --------------------------------------------------------------------------- #
+Horizontal = 0
+Vertical = 1
+AlignLeft = 0
+AlignCenter = 1
+AlignRight = 2
+
+# 视频控件缩放模式（VideoWidget.setScaleMode）
+ScaleFit = 0      # 等比缩放完整显示（默认）
+ScaleCrop = 1     # 裁切填满
+ScaleStretch = 2  # 拉伸填满
+
+
+# --------------------------------------------------------------------------- #
+# 控件
+# --------------------------------------------------------------------------- #
+class Label(Widget):
+    """单行/多行只读文字（PyQt Label）。"""
+
+    NODE_TYPE = "label"
+
+    def __init__(self, text="", parent=None):
+        super().__init__(parent=None)
+        self.setText(str(text))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setAlignment(self, alignment):
+        _Bridge.widgetSetInt(self.id, "align", int(alignment))
+
+    def alignment(self):
+        return int(_Bridge.widgetInt(self.id, "align"))
+
+    # ---- 图像显示（PyQt 风格：Label.setPixmap / pixmap / clear）----
+    def setPixmap(self, pixmap):
+        """在文字下方显示一张图片；pixmap 可以是 Pixmap / ndarray / PNG 字节。"""
+        if pixmap is None:
+            self.clear()
+            return self
+        data = pixmap.to_png() if isinstance(pixmap, Pixmap) else _encode_image(pixmap)
+        self._imageBytes(data)
+        return self
+
+    def pixmap(self):
+        data = _image_store.get(self.id)
+        return None if not data else Pixmap(data)
+
+    def clear(self):
+        """清空文字和图片。"""
+        self.setText("")
+        self._imageBytes(b"")
+
+
+class Header(Widget):
+    """分组小标题（加粗）。"""
+
+    NODE_TYPE = "header"
+
+    def __init__(self, text="", parent=None):
+        super().__init__(parent=None)
+        self.setText(str(text))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def set(self, text):
+        self.setText(str(text))
+        return self
+
+
+class Divider(Widget):
+    """一条分隔线。"""
+
+    NODE_TYPE = "divider"
+
+    def __init__(self, parent=None):
+        super().__init__(parent=None)
+        if parent is not None:
+            self._attach_initial(parent)
+
+
+class PushButton(Widget):
+    """按钮（PyQt PushButton）。`.clicked` 是信号：可 connect 也可直接判断。"""
+
+    NODE_TYPE = "button"
+
+    def __init__(self, text="", parent=None):
+        super().__init__(parent=None)
+        self.setText(str(text))
+        if parent is not None:
+            self._attach_initial(parent)
 
     @property
     def clicked(self):
-        return bool(_Bridge.widgetClicked(self.id))
+        return self._signal("clicked")
+
+    # ---- 可勾选按钮（PyQt setCheckable）----
+    def setCheckable(self, on):
+        self._setBool("checkable", on)
+
+    def isCheckable(self):
+        return self._getBool("checkable")
+
+    def isChecked(self):
+        return bool(_Bridge.widgetBool(self.id)) if self.isCheckable() else False
+
+    def setChecked(self, on):
+        _Bridge.widgetSetFlag(self.id, bool(on))
+
+    def toggle(self):
+        if self.isCheckable():
+            self.setChecked(not self.isChecked())
+
+    def click(self):
+        """模拟一次点击（触发 clicked / 翻转 checked）。"""
+        _Bridge.widgetClick(self.id)
+
+    @property
+    def toggled(self):
+        return self._signal("toggled")
+
+    def _signal_baseline(self, name, sig):
+        if name == "toggled" and sig._state is _UNSET:
+            sig._state = self.isChecked()
+
+    def _signal_fire(self, name, sig):
+        if name == "clicked":
+            if _Bridge.widgetClicked(self.id):
+                return True, ()
+            return False, ()
+        if name == "toggled":
+            cur = self.isChecked()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+            return False, ()
+        return super()._signal_fire(name, sig)
 
     def __repr__(self):
-        return "<Button>"
+        return "<PushButton %r>" % self.text()
 
 
-class Label(_Widget):
-    """一行只读文字，用来回显状态（比如 FPS、检测数量）。"""
+class CheckBox(Widget):
+    """勾选框（PyQt CheckBox）。"""
 
-    def set(self, text):
-        _Bridge.widgetSetText(self.id, str(text))
+    NODE_TYPE = "checkbox"
+
+    def __init__(self, text="", parent=None, checked=False):
+        super().__init__(parent=None)
+        self.setText(str(text))
+        if checked:
+            _Bridge.widgetSetFlag(self.id, True)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def isChecked(self):
+        return bool(_Bridge.widgetBool(self.id))
+
+    def setChecked(self, checked):
+        _Bridge.widgetSetFlag(self.id, bool(checked))
+
+    def checkState(self):
+        """0 = 未勾选，2 = 已勾选。"""
+        return 2 if self.isChecked() else 0
+
+    def setCheckState(self, state):
+        self.setChecked(int(state) != 0)
+
+    def click(self):
+        self.setChecked(not self.isChecked())
 
     @property
-    def text(self):
-        return str(_Bridge.widgetText(self.id))
-
-
-class Display(_Widget):
-    """视频显示控件（固定区）。
-
-    它是页面上半部分那块「画面」，用 `view.show(img)` 输出。
-    必须由脚本调用 `ansylab.display()` 创建，不再有隐式创建。
-    """
-
-    def show(self, img):
-        if self is _display_widget:
-            _present_frame(img)
-
-
-class TextInput(_Widget):
-    """多行文本输入框（自带「确定」按钮，超过最大高度可滚动）。
-
-    - `.value`  当前输入内容（边打字边同步）
-    - `.submitted` 是否点了「确定」，读一次就清零
-    """
+    def toggled(self):
+        return self._signal("toggled")
 
     @property
+    def stateChanged(self):
+        return self._signal("stateChanged")
+
+    def _signal_baseline(self, name, sig):
+        if name in ("toggled", "stateChanged") and sig._state is _UNSET:
+            sig._state = self.isChecked()
+
+    def _signal_fire(self, name, sig):
+        if name in ("toggled", "stateChanged"):
+            cur = self.isChecked()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                if name == "toggled":
+                    return True, (cur,)
+                return True, (2 if cur else 0,)
+        return super()._signal_fire(name, sig)
+
+    def __repr__(self):
+        return "<CheckBox %r %s>" % (self.text(), self.isChecked())
+
+
+class RadioButton(Widget):
+    """单选按钮（PyQt RadioButton）：同一容器（GroupBox/Widget 页面）内自动互斥。"""
+
+    NODE_TYPE = "radio"
+
+    def __init__(self, text="", parent=None, checked=False):
+        super().__init__(parent=None)
+        self._auto_group = True
+        self.setText(str(text))
+        if checked:
+            _Bridge.widgetSetFlag(self.id, True)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def _attach_to(self, parent, stretch=0, row=-1, col=-1, rowSpan=1, colSpan=1, title="", index=None):
+        ok = super()._attach_to(parent, stretch, row, col, rowSpan, colSpan, title, index)
+        if ok:
+            self._apply_group()
+        return ok
+
+    def _owner_container(self):
+        node = self.parent
+        while isinstance(node, Layout):
+            node = node.parent
+        return node
+
+    def _apply_group(self):
+        if not getattr(self, "_auto_group", True):
+            return
+        owner = self._owner_container()
+        gid = owner.id if owner is not None else "root"
+        _Bridge.widgetSetStr(self.id, "group", gid)
+
+    def setGroup(self, group):
+        """手动指定互斥组名；传空字符串恢复按容器自动分组。"""
+        self._auto_group = not group
+        _Bridge.widgetSetStr(self.id, "group", "" if self._auto_group else str(group))
+        if self._auto_group:
+            self._apply_group()
+
+    def isChecked(self):
+        return bool(_Bridge.widgetBool(self.id))
+
+    def setChecked(self, checked):
+        if checked:
+            _Bridge.widgetRadioCheck(self.id, True)
+        else:
+            _Bridge.widgetSetFlag(self.id, False)
+
+    @property
+    def toggled(self):
+        return self._signal("toggled")
+
+    def _signal_baseline(self, name, sig):
+        if name == "toggled" and sig._state is _UNSET:
+            sig._state = self.isChecked()
+
+    def _signal_fire(self, name, sig):
+        if name == "toggled":
+            cur = self.isChecked()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
+
+
+class Switch(Widget):
+    """滑动开关（非 PyQt 原生，对应旧 toggle 的开关外观）。"""
+
+    NODE_TYPE = "toggle"
+
+    def __init__(self, text="", checked=False, parent=None):
+        super().__init__(parent=None)
+        self.setText(str(text))
+        if checked:
+            _Bridge.widgetSetFlag(self.id, True)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def isChecked(self):
+        return bool(_Bridge.widgetBool(self.id))
+
+    def setChecked(self, checked):
+        _Bridge.widgetSetFlag(self.id, bool(checked))
+
+    @property
+    def toggled(self):
+        return self._signal("toggled")
+
+    def _signal_baseline(self, name, sig):
+        if name == "toggled" and sig._state is _UNSET:
+            sig._state = self.isChecked()
+
+    def _signal_fire(self, name, sig):
+        if name == "toggled":
+            cur = self.isChecked()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
+
+
+class Slider(Widget):
+    """滑块（PyQt Slider）。orientation 用 Horizontal / Vertical。"""
+
+    NODE_TYPE = "slider"
+
+    def __init__(self, orientation=0, parent=None, minimum=0.0, maximum=100.0,
+                 value=0.0, step=1.0):
+        super().__init__(parent=None)
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), float(step))
+        _Bridge.widgetSetInt(self.id, "orientation", 1 if int(orientation) == 1 else 0)
+        _Bridge.widgetSetValue(self.id, float(value))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def orientation(self):
+        return int(_Bridge.widgetInt(self.id, "orientation"))
+
+    def setOrientation(self, orientation):
+        _Bridge.widgetSetInt(self.id, "orientation", 1 if int(orientation) == 1 else 0)
+
+    def minimum(self):
+        parts = str(_Bridge.widgetRange(self.id)).split(",")
+        return float(parts[0]) if len(parts) == 3 else 0.0
+
+    def maximum(self):
+        parts = str(_Bridge.widgetRange(self.id)).split(",")
+        return float(parts[1]) if len(parts) == 3 else 1.0
+
+    def singleStep(self):
+        parts = str(_Bridge.widgetRange(self.id)).split(",")
+        return float(parts[2]) if len(parts) == 3 else 1.0
+
+    def setRange(self, minimum, maximum):
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), self.singleStep())
+
+    def setMinimum(self, minimum):
+        self.setRange(float(minimum), self.maximum())
+
+    def setMaximum(self, maximum):
+        self.setRange(self.minimum(), float(maximum))
+
+    def setSingleStep(self, step):
+        _Bridge.widgetSetRange(self.id, self.minimum(), self.maximum(), float(step))
+
     def value(self):
-        return str(_Bridge.widgetText(self.id))
+        return float(_Bridge.widgetValue(self.id))
+
+    def setValue(self, value):
+        """会夹到 [minimum, maximum]（和 PyQt 一致）。"""
+        _Bridge.widgetSetValue(self.id, float(value))
+
+    def setInvertedAppearance(self, inverted):
+        """反向显示：True 时值越大滑块越靠左（垂直时越靠上）。"""
+        self._setBool("inverted", inverted)
+
+    def invertedAppearance(self):
+        return self._getBool("inverted")
+
+    # 兼容 Qt 命名
+    def sliderPosition(self):
+        return self.value()
+
+    def setSliderPosition(self, value):
+        self.setValue(value)
+
+    @property
+    def valueChanged(self):
+        return self._signal("valueChanged")
+
+    @property
+    def sliderMoved(self):
+        return self._signal("sliderMoved")
+
+    def _signal_baseline(self, name, sig):
+        if name in ("valueChanged", "sliderMoved") and sig._state is _UNSET:
+            sig._state = self.value()
+
+    def _signal_fire(self, name, sig):
+        if name in ("valueChanged", "sliderMoved"):
+            cur = self.value()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
+
+    def __repr__(self):
+        return "<Slider %.3f>" % self.value()
+
+
+class SpinBox(Widget):
+    """整数输入框（PyQt SpinBox），带 - / + 按钮。"""
+
+    NODE_TYPE = "spinbox"
+
+    def __init__(self, parent=None, minimum=0, maximum=99, value=0, step=1, decimals=-1):
+        super().__init__(parent=None)
+        _Bridge.widgetSetInt(self.id, "decimals", int(decimals))
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), float(step))
+        _Bridge.widgetSetValue(self.id, float(value))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def minimum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[0])
+
+    def maximum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[1])
+
+    def singleStep(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[2])
+
+    def setRange(self, minimum, maximum):
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), self.singleStep())
+
+    def setMinimum(self, minimum):
+        self.setRange(float(minimum), self.maximum())
+
+    def setMaximum(self, maximum):
+        self.setRange(self.minimum(), float(maximum))
+
+    def setSingleStep(self, step):
+        _Bridge.widgetSetRange(self.id, self.minimum(), self.maximum(), float(step))
+
+    def value(self):
+        v = float(_Bridge.widgetValue(self.id))
+        return int(round(v)) if _Bridge.widgetInt(self.id, "decimals") < 0 else v
+
+    def setValue(self, value):
+        _Bridge.widgetSetValue(self.id, float(value))
+
+    def setPrefix(self, text):
+        _Bridge.widgetSetStr(self.id, "prefix", str(text))
+
+    def prefix(self):
+        return self._getStr("prefix")
+
+    def setSuffix(self, text):
+        _Bridge.widgetSetStr(self.id, "suffix", str(text))
+
+    def suffix(self):
+        return self._getStr("suffix")
+
+    def setWrapping(self, on):
+        """True 时到达最大值后再加回到最小值（反之亦然）。"""
+        self._setBool("wrapping", on)
+
+    def wrapping(self):
+        return self._getBool("wrapping")
+
+    @property
+    def valueChanged(self):
+        return self._signal("valueChanged")
+
+    def _signal_baseline(self, name, sig):
+        if name == "valueChanged" and sig._state is _UNSET:
+            sig._state = self.value()
+
+    def _signal_fire(self, name, sig):
+        if name == "valueChanged":
+            cur = self.value()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
+
+    def __repr__(self):
+        return "<%s %s>" % (type(self).__name__, self.value())
+
+
+class DoubleSpinBox(SpinBox):
+    """浮点输入框（PyQt DoubleSpinBox）。"""
+
+    def __init__(self, parent=None, minimum=0.0, maximum=99.99, value=0.0, step=0.1, decimals=2):
+        super().__init__(parent, minimum, maximum, value, step, decimals=int(decimals))
+
+    def setDecimals(self, decimals):
+        _Bridge.widgetSetInt(self.id, "decimals", int(decimals))
+
+    def decimals(self):
+        return int(_Bridge.widgetInt(self.id, "decimals"))
+
+
+class LineEdit(Widget):
+    """单行输入框（PyQt LineEdit）。回车或点「确定」触发 returnPressed。"""
+
+    NODE_TYPE = "text_field"
+    Normal = 0
+    NoEcho = 1
+    Password = 2
+    PasswordEchoOnEdit = 3
+
+    def __init__(self, text="", parent=None, placeholder=""):
+        super().__init__(parent=None)
+        if placeholder:
+            self.setPlaceholderText(placeholder)
+        if text:
+            self.setText(str(text))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setPlaceholderText(self, text):
+        _Bridge.widgetSetStr(self.id, "placeholder", str(text))
+
+    def placeholderText(self):
+        return self._getStr("placeholder")
+
+    def setMaxLength(self, length):
+        """限制最多输入多少个字符；0 表示不限。"""
+        self._setInt("maxLength", max(0, int(length)))
+
+    def maxLength(self):
+        return self._getInt("maxLength")
+
+    def setEchoMode(self, mode):
+        """回显模式：Normal / NoEcho / Password / PasswordEchoOnEdit。"""
+        self._setInt("echoMode", int(mode))
+
+    def echoMode(self):
+        return self._getInt("echoMode")
+
+    def setReadOnly(self, on):
+        self._setBool("readOnly", on)
+
+    def isReadOnly(self):
+        return self._getBool("readOnly")
+
+    def clear(self):
+        _Bridge.widgetSetText(self.id, "")
 
     @property
     def submitted(self):
+        """读一次清零：用户点了确定或回车。"""
         return bool(_Bridge.widgetSubmit(self.id))
 
-    def set_text(self, text):
-        """改写输入框内容（比如提交后清空）。"""
-        _Bridge.widgetSetText(self.id, str(text))
+    @property
+    def textChanged(self):
+        return self._signal("textChanged")
+
+    @property
+    def textEdited(self):
+        return self._signal("textEdited")
+
+    @property
+    def returnPressed(self):
+        return self._signal("returnPressed")
+
+    def _signal_baseline(self, name, sig):
+        if name in ("textChanged", "textEdited") and sig._state is _UNSET:
+            sig._state = self.text()
+
+    def _signal_fire(self, name, sig):
+        if name in ("textChanged", "textEdited"):
+            cur = self.text()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        if name == "returnPressed":
+            if _Bridge.widgetSubmit(self.id):
+                return True, ()
+        return super()._signal_fire(name, sig)
 
     def __repr__(self):
-        return "<TextInput %r>" % self.value
+        return "<LineEdit %r>" % self.text()
 
 
-class TextOutput(_Widget):
-    """多行文本输出框（只读，超过最大高度可滚动）。"""
+class TextEdit(Widget):
+    """多行输入框（PyQt TextEdit / PlainTextEdit），自带「确定」按钮。"""
 
-    def set(self, text):
+    NODE_TYPE = "text_input"
+
+    def __init__(self, text="", parent=None, max_height=None, placeholder=""):
+        super().__init__(parent=None)
+        if placeholder:
+            _Bridge.widgetSetStr(self.id, "placeholder", str(placeholder))
+        if max_height is not None:
+            _Bridge.widgetSetInt(self.id, "maxHeight", int(max_height))
+        if text:
+            self.setText(str(text))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setPlaceholderText(self, text):
+        _Bridge.widgetSetStr(self.id, "placeholder", str(text))
+
+    def placeholderText(self):
+        return self._getStr("placeholder")
+
+    def setReadOnly(self, on):
+        self._setBool("readOnly", on)
+
+    def isReadOnly(self):
+        return self._getBool("readOnly")
+
+    def toPlainText(self):
+        return self.text()
+
+    def setPlainText(self, text):
+        self.setText(str(text))
+
+    def append(self, text):
+        cur = self.text()
+        self.setText((cur + "\n" + str(text)) if cur else str(text))
+
+    def clear(self):
+        self.setText("")
+
+    @property
+    def submitted(self):
+        """读一次清零：用户点了「确定」。"""
+        return bool(_Bridge.widgetSubmit(self.id))
+
+    @property
+    def editingFinished(self):
+        return self._signal("editingFinished")
+
+    def _signal_fire(self, name, sig):
+        if name == "editingFinished":
+            if _Bridge.widgetSubmit(self.id):
+                return True, ()
+        return super()._signal_fire(name, sig)
+
+    def __repr__(self):
+        return "<TextEdit %d chars>" % len(self.text())
+
+
+class PlainTextEdit(TextEdit):
+    """与 TextEdit 相同（兼容 PyQt 类名）。"""
+
+
+class TextBrowser(Widget):
+    """只读多行输出框（PyQt TextBrowser）。内容变多时自动跟随到底部。"""
+
+    NODE_TYPE = "text_output"
+
+    def __init__(self, text="", parent=None, max_height=None):
+        super().__init__(parent=None)
+        if max_height is not None:
+            _Bridge.widgetSetInt(self.id, "maxHeight", int(max_height))
+        if text:
+            self.setText(str(text))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def toPlainText(self):
+        return self.text()
+
+    def setPlainText(self, text):
+        self.setText(str(text))
+
+    def setText(self, text):
         _Bridge.widgetSetText(self.id, str(text))
 
     def append(self, text):
-        """追加一段文本（自动换行）。"""
-        cur = str(_Bridge.widgetText(self.id))
-        _Bridge.widgetSetText(self.id, (cur + "\n" + str(text)) if cur else str(text))
+        cur = self.text()
+        self.setText((cur + "\n" + str(text)) if cur else str(text))
 
-    @property
-    def text(self):
-        return str(_Bridge.widgetText(self.id))
+    def clear(self):
+        self.setText("")
 
     def __repr__(self):
-        return "<TextOutput %d chars>" % len(self.text)
+        return "<TextBrowser %d chars>" % len(self.text())
 
 
-class Joystick(_Widget):
-    """单摇杆：`.x` / `.y` 归一化到 [-1, 1]，y 向上为正，松手回 0。"""
+class ProgressBar(Widget):
+    """进度条（PyQt ProgressBar）。"""
 
-    @property
-    def x(self):
-        return float(_Bridge.joystickX(self.id, False))
+    NODE_TYPE = "progress"
 
-    @property
-    def y(self):
-        return float(_Bridge.joystickY(self.id, False))
+    def __init__(self, parent=None, minimum=0, maximum=100, value=0):
+        super().__init__(parent=None)
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), 1.0)
+        _Bridge.progressSet(self.id, float(value), False, False)
+        if parent is not None:
+            self._attach_initial(parent)
 
-    @property
+    def minimum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[0])
+
+    def maximum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[1])
+
+    def setRange(self, minimum, maximum):
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), 1.0)
+
     def value(self):
-        return (self.x, self.y)
+        return float(_Bridge.widgetValue(self.id))
 
-    def set(self, x, y):
-        """脚本设置的坐标保留到下次更新，远程输入另有失联保护。"""
-        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), False)
+    def setValue(self, value):
+        _Bridge.widgetSetValue(self.id, float(value))
+
+    def setIndeterminate(self, on=True):
+        _Bridge.progressSet(self.id, self.value(), bool(on), True)
+
+    def isIndeterminate(self):
+        return bool(_Bridge.widgetIndeterminate(self.id))
+
+    def setFormat(self, fmt):
+        """文本格式：%(p) 百分比、%(v) 当前值、%(m) 最大值，如 "%(p)%" / "%(v)/%(m)"。
+
+        直接写 %p / %v / %m 也可以（PyQt 风格）。
+        """
+        self._setStr("format", str(fmt))
+
+    def format(self):
+        return self._getStr("format")
+
+    def setTextVisible(self, on):
+        self._setBool("showText", on)
+
+    def isTextVisible(self):
+        return self._getBool("showText")
+
+    def reset(self):
+        self.setValue(self.minimum())
 
     def __repr__(self):
-        return "<Joystick %.2f,%.2f>" % (self.x, self.y)
+        return "<ProgressBar %.0f>" % self.value()
 
 
-class DoubleJoystick(_Widget):
-    """双摇杆：`.left` / `.right` 各返回 (x, y)。"""
+class Dial(Widget):
+    """圆形旋钮（PyQt Dial）。"""
+
+    NODE_TYPE = "dial"
+
+    def __init__(self, parent=None, minimum=0.0, maximum=100.0, value=0.0, step=1.0):
+        super().__init__(parent=None)
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), float(step))
+        _Bridge.widgetSetValue(self.id, float(value))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def minimum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[0])
+
+    def maximum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[1])
+
+    def singleStep(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[2])
+
+    def setRange(self, minimum, maximum):
+        _Bridge.widgetSetRange(self.id, float(minimum), float(maximum), self.singleStep())
+
+    def setNotchesVisible(self, on):
+        """在圆弧内侧画刻度点。"""
+        self._setBool("notches", on)
+
+    def notchesVisible(self):
+        return self._getBool("notches")
+
+    def setWrapping(self, on):
+        """True 时转到底后再转会环绕到另一端。"""
+        self._setBool("wrapping", on)
+
+    def wrapping(self):
+        return self._getBool("wrapping")
+
+    def value(self):
+        return float(_Bridge.widgetValue(self.id))
+
+    def setValue(self, value):
+        _Bridge.widgetSetValue(self.id, float(value))
 
     @property
-    def left(self):
-        return (float(_Bridge.joystickX(self.id, False)),
-                float(_Bridge.joystickY(self.id, False)))
+    def valueChanged(self):
+        return self._signal("valueChanged")
 
-    @property
-    def right(self):
-        return (float(_Bridge.joystickX(self.id, True)),
-                float(_Bridge.joystickY(self.id, True)))
+    def _signal_baseline(self, name, sig):
+        if name == "valueChanged" and sig._state is _UNSET:
+            sig._state = self.value()
 
-    def set_left(self, x, y):
-        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), False)
+    def _signal_fire(self, name, sig):
+        if name == "valueChanged":
+            cur = self.value()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
 
-    def set_right(self, x, y):
-        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), True)
 
-    def __repr__(self):
-        return "<DoubleJoystick %s %s>" % (self.left, self.right)
+class LCDNumber(Widget):
+    """数码管风格数字显示（PyQt LCDNumber）。"""
+
+    NODE_TYPE = "lcd"
+
+    def __init__(self, digits=4, parent=None):
+        super().__init__(parent=None)
+        _Bridge.widgetSetInt(self.id, "digits", int(digits))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setDigitCount(self, n):
+        _Bridge.widgetSetInt(self.id, "digits", int(n))
+
+    def digitCount(self):
+        return int(_Bridge.widgetInt(self.id, "digits"))
+
+    def display(self, value):
+        _Bridge.widgetSetValue(self.id, float(value))
+
+    def setValue(self, value):
+        self.display(value)
+
+    def value(self):
+        return float(_Bridge.widgetValue(self.id))
+
+    def intValue(self):
+        return int(round(self.value()))
+
+    # ---- 进制（PyQt 常量：Dec=10 / Hex=16 / Oct=8 / Bin=2）----
+    Dec = 10
+    Hex = 16
+    Oct = 8
+    Bin = 2
+
+    def setMode(self, mode):
+        mode = int(mode)
+        self._setInt("digitMode", mode if mode in (2, 8, 16) else 10)
+
+    def mode(self):
+        return self._getInt("digitMode")
+
+    def setDecMode(self):
+        self.setMode(self.Dec)
+
+    def setHexMode(self):
+        self.setMode(self.Hex)
+
+    def setOctMode(self):
+        self.setMode(self.Oct)
+
+    def setBinMode(self):
+        self.setMode(self.Bin)
 
 
-class ComboBox(_Widget):
-    """下拉框：点整行弹出选项列表。
+class ComboBox(Widget):
+    """下拉框（PyQt ComboBox）。点整行弹出选项。"""
 
-    - `.index`   当前选中下标
-    - `.value`   当前选中文本
-    - `.items`   选项列表
-    - `.set_items([...])` 改写选项（比如重新扫描相机）
+    NODE_TYPE = "combo"
 
-    控件是异步建到界面的，刚创建的一瞬间去读会拿到空值；所以本地留一份副本兜底。
-    """
+    def __init__(self, parent=None, items=None, index=0):
+        super().__init__(parent=None)
+        self._set_items(list(items or []), int(index))
+        if parent is not None:
+            self._attach_initial(parent)
 
-    __slots__ = ("_items", "_index")
+    def _set_items(self, items, index):
+        _Bridge.widgetSetItems(self.id, "\n".join(str(x) for x in items), int(index))
 
-    def __init__(self, wid, items=None, index=0):
-        super(ComboBox, self).__init__(wid)
-        self._items = list(items or [])
-        self._index = max(0, min(int(index), len(self._items) - 1)) if self._items else 0
+    def _items(self):
+        raw = str(_Bridge.widgetItemsOf(self.id))
+        return raw.split("\n") if raw else []
 
+    def addItem(self, text):
+        items = self._items()
+        items.append(str(text))
+        self._set_items(items, self.currentIndex())
+
+    def addItems(self, texts):
+        items = self._items()
+        items.extend(str(x) for x in texts)
+        self._set_items(items, self.currentIndex())
+
+    def insertItem(self, index, text):
+        items = self._items()
+        idx = max(0, min(int(index), len(items)))
+        items.insert(idx, str(text))
+        cur = self.currentIndex()
+        if idx <= cur:
+            cur += 1
+        self._set_items(items, cur)
+
+    def insertItems(self, index, texts):
+        items = self._items()
+        idx = max(0, min(int(index), len(items)))
+        insert = [str(x) for x in texts]
+        items[idx:idx] = insert
+        cur = self.currentIndex()
+        if idx <= cur:
+            cur += len(insert)
+        self._set_items(items, cur)
+
+    def removeItem(self, index):
+        idx = int(index)
+        items = self._items()
+        if not (0 <= idx < len(items)):
+            return
+        items.pop(idx)
+        cur = self.currentIndex()
+        if idx < cur:
+            cur -= 1
+        self._set_items(items, max(0, min(cur, len(items) - 1)))
+
+    def setItemText(self, index, text):
+        idx = int(index)
+        items = self._items()
+        if 0 <= idx < len(items):
+            items[idx] = str(text)
+            self._set_items(items, self.currentIndex())
+
+    def findText(self, text):
+        items = self._items()
+        try:
+            return items.index(str(text))
+        except ValueError:
+            return -1
+
+    def clear(self):
+        self._set_items([], 0)
+
+    def count(self):
+        return len(self._items())
+
+    def itemText(self, index):
+        items = self._items()
+        return items[int(index)] if 0 <= int(index) < len(items) else ""
+
+    def items(self):
+        return self._items()
+
+    def currentIndex(self):
+        return int(_Bridge.comboIndex(self.id))
+
+    def setCurrentIndex(self, index):
+        _Bridge.widgetSetIndex(self.id, int(index))
+
+    def currentText(self):
+        return str(_Bridge.comboText(self.id))
+
+    def setCurrentText(self, text):
+        items = self._items()
+        if str(text) in items:
+            self.setCurrentIndex(items.index(str(text)))
+
+    # 便捷别名（非 Qt 命名）：旧代码里常见的 .index / .value / set_items
     @property
     def index(self):
-        if _Bridge.comboItems(self.id):
-            return int(_Bridge.comboIndex(self.id))
-        return self._index
-
-    @property
-    def value(self):
-        text = str(_Bridge.comboText(self.id))
-        if text:
-            return text
-        return self._items[self._index] if self._items else ""
-
-    @property
-    def items(self):
-        raw = str(_Bridge.comboItems(self.id))
-        return raw.split("\n") if raw else list(self._items)
+        return self.currentIndex()
 
     @index.setter
     def index(self, i):
-        """脚本 / 网页都能改选中项。"""
-        self._index = max(0, int(i))
-        _Bridge.widgetSetIndex(self.id, int(i))
-
-    def set_items(self, items, index=0):
-        self._items = [str(x) for x in items]
-        self._index = max(0, min(int(index), len(self._items) - 1)) if self._items else 0
-        _Bridge.comboSetItems(self.id, "\n".join(self._items), self._index)
-        return self
-
-    def __repr__(self):
-        return "<ComboBox %r>" % self.value
-
-
-class ProgressBar(_Widget):
-    """进度条。`indeterminate=True` 时显示转圈（不知道具体进度）。"""
+        self.setCurrentIndex(int(i))
 
     @property
     def value(self):
-        return float(_Bridge.progressValue(self.id))
+        return self.currentText()
 
-    @value.setter
-    def value(self, v):
-        _Bridge.progressSet(self.id, float(v), False, False)
-
-    def set(self, value, indeterminate=None):
-        """更新进度；indeterminate 给 None 表示不改模式。"""
-        _Bridge.progressSet(
-            self.id, float(value), bool(indeterminate), indeterminate is not None)
+    def set_items(self, items, index=0):
+        self._set_items([str(x) for x in items], int(index))
         return self
+
+    @property
+    def currentIndexChanged(self):
+        return self._signal("currentIndexChanged")
+
+    @property
+    def currentTextChanged(self):
+        return self._signal("currentTextChanged")
+
+    @property
+    def activated(self):
+        return self._signal("activated")
+
+    def _signal_baseline(self, name, sig):
+        if name in ("currentIndexChanged", "activated") and sig._state is _UNSET:
+            sig._state = self.currentIndex()
+        elif name == "currentTextChanged" and sig._state is _UNSET:
+            sig._state = self.currentText()
+
+    def _signal_fire(self, name, sig):
+        if name in ("currentIndexChanged", "activated"):
+            cur = self.currentIndex()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        elif name == "currentTextChanged":
+            cur = self.currentText()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        return super()._signal_fire(name, sig)
 
     def __repr__(self):
-        return "<ProgressBar %.0f>" % self.value
+        return "<ComboBox %r>" % self.currentText()
 
 
-class Image(_Widget):
-    """静态图片显示（区别于 display 的连续视频）。
+class ListWidget(Widget):
+    """列表（PyQt ListWidget）：点击选项更新 currentRow。"""
 
-    `img.show(frame)` 支持 numpy 数组（BGR/gray）或 PNG 字节。
-    """
+    NODE_TYPE = "list"
 
-    def show(self, img):
-        if img is None:
-            return
-        if isinstance(img, (bytes, bytearray)):
-            data = bytes(img)
+    def __init__(self, parent=None, max_height=None):
+        super().__init__(parent=None)
+        if max_height is not None:
+            _Bridge.widgetSetInt(self.id, "maxHeight", int(max_height))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def _items(self):
+        raw = str(_Bridge.widgetItemsOf(self.id))
+        return raw.split("\n") if raw else []
+
+    def addItem(self, text):
+        items = self._items()
+        items.append(str(text))
+        _Bridge.widgetSetItems(self.id, "\n".join(items), self.currentRow())
+
+    def addItems(self, texts):
+        items = self._items()
+        items.extend(str(x) for x in texts)
+        _Bridge.widgetSetItems(self.id, "\n".join(items), self.currentRow())
+
+    def insertItem(self, row, text):
+        items = self._items()
+        idx = max(0, min(int(row), len(items)))
+        items.insert(idx, str(text))
+        cur = self.currentRow()
+        if cur >= idx and cur >= 0:
+            cur += 1
+        _Bridge.widgetSetItems(self.id, "\n".join(items), cur)
+
+    def takeItem(self, row):
+        """移除并返回该行文字。"""
+        idx = int(row)
+        items = self._items()
+        if not (0 <= idx < len(items)):
+            return None
+        text = items.pop(idx)
+        cur = self.currentRow()
+        if idx < cur:
+            cur -= 1
+        elif idx == cur:
+            cur = -1
+        _Bridge.widgetSetItems(self.id, "\n".join(items), cur)
+        if cur < 0:
+            _Bridge.widgetSetIndex(self.id, -1)
+        return text
+
+    def removeItem(self, row):
+        self.takeItem(row)
+
+    def findText(self, text):
+        items = self._items()
+        try:
+            return items.index(str(text))
+        except ValueError:
+            return -1
+
+    def clear(self):
+        _Bridge.widgetSetItems(self.id, "", 0)
+
+    def count(self):
+        return len(self._items())
+
+    def item(self, row):
+        items = self._items()
+        return items[int(row)] if 0 <= int(row) < len(items) else None
+
+    def items(self):
+        return self._items()
+
+    def currentRow(self):
+        return int(_Bridge.widgetIndex(self.id))
+
+    def setCurrentRow(self, row):
+        _Bridge.widgetSetIndex(self.id, int(row))
+
+    def currentItem(self):
+        return self.item(self.currentRow())
+
+    def setCurrentItem(self, text_or_index):
+        if isinstance(text_or_index, int):
+            self.setCurrentRow(text_or_index)
         else:
-            arr = np.asarray(img)
-            ok, buf = cv2.imencode(".png", arr)
-            if not ok:
-                raise RuntimeError("图片编码失败")
-            data = buf.tobytes()
-        with _widget_lock:
-            if self not in _widget_registry:
-                return self
-            _image_store[self.id] = data
-            _image_seq[self.id] = _image_seq.get(self.id, 0) + 1
-            _Bridge.imageSet(self.id, data)
-        return self
+            items = self._items()
+            if str(text_or_index) in items:
+                self.setCurrentRow(items.index(str(text_or_index)))
+
+    @property
+    def currentRowChanged(self):
+        return self._signal("currentRowChanged")
+
+    @property
+    def itemClicked(self):
+        return self._signal("itemClicked")
+
+    def _signal_baseline(self, name, sig):
+        if name == "currentRowChanged" and sig._state is _UNSET:
+            sig._state = self.currentRow()
+
+    def _signal_fire(self, name, sig):
+        if name == "currentRowChanged":
+            cur = self.currentRow()
+            if sig._state is _UNSET:
+                sig._state = cur
+                return False, ()
+            if cur != sig._state:
+                sig._state = cur
+                return True, (cur,)
+        elif name == "itemClicked":
+            if _Bridge.widgetItemClicked(self.id):
+                return True, (self.currentRow(),)
+        return super()._signal_fire(name, sig)
+
+    def __repr__(self):
+        return "<ListWidget %d items>" % self.count()
 
 
-class Plot(_Widget):
-    """折线图：最多三条曲线，自动缩放。
+class TableWidget(Widget):
+    """表格（PyQt TableWidget 的常用子集）。"""
+
+    NODE_TYPE = "table"
+
+    def __init__(self, rows=0, cols=0, parent=None, max_height=None):
+        super().__init__(parent=None)
+        self._rows = max(0, int(rows))
+        self._cols = max(0, int(cols))
+        self._header = []
+        self._cells = [["" for _ in range(self._cols)] for _ in range(self._rows)]
+        if max_height is not None:
+            _Bridge.widgetSetInt(self.id, "maxHeight", int(max_height))
+        self._push()
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def _push(self):
+        _Bridge.widgetSetTable(
+            self.id, int(self._rows), int(self._cols),
+            "\n".join(str(x) for x in self._header),
+            json.dumps(self._cells, ensure_ascii=False))
+
+    def _ensure(self, row, col):
+        while len(self._cells) <= row:
+            self._cells.append(["" for _ in range(self._cols)])
+            self._rows = len(self._cells)
+        for r in self._cells:
+            while len(r) <= col:
+                r.append("")
+        if col + 1 > self._cols:
+            self._cols = col + 1
+
+    def rowCount(self):
+        return int(self._rows)
+
+    def columnCount(self):
+        return int(self._cols)
+
+    def setRowCount(self, rows):
+        rows = max(0, int(rows))
+        while len(self._cells) < rows:
+            self._cells.append(["" for _ in range(self._cols)])
+        del self._cells[rows:]
+        self._rows = rows
+        self._push()
+
+    def setColumnCount(self, cols):
+        cols = max(0, int(cols))
+        for r in self._cells:
+            while len(r) < cols:
+                r.append("")
+            del r[cols:]
+        self._cols = cols
+        self._push()
+
+    def setHorizontalHeaderLabels(self, labels):
+        self._header = [str(x) for x in labels]
+        self._push()
+
+    def horizontalHeaderLabels(self):
+        return list(self._header)
+
+    def setItem(self, row, col, text):
+        r, c = int(row), int(col)
+        if r < 0 or c < 0:
+            raise IndexError("行/列不能为负")
+        self._ensure(r, c)
+        if hasattr(text, "text"):
+            text = text.text()
+        self._cells[r][c] = "" if text is None else str(text)
+        self._push()
+
+    def setCellText(self, row, col, text):
+        self.setItem(row, col, text)
+
+    def item(self, row, col):
+        r, c = int(row), int(col)
+        if 0 <= r < len(self._cells) and 0 <= c < len(self._cells[r]):
+            return self._cells[r][c]
+        return None
+
+    def cellText(self, row, col):
+        v = self.item(row, col)
+        return "" if v is None else v
+
+    def insertRow(self, row):
+        idx = max(0, min(int(row), self._rows))
+        self._cells.insert(idx, ["" for _ in range(self._cols)])
+        self._rows = len(self._cells)
+        self._push()
+
+    def removeRow(self, row):
+        idx = int(row)
+        if 0 <= idx < len(self._cells):
+            del self._cells[idx]
+            self._rows = len(self._cells)
+            self._push()
+
+    def insertColumn(self, col):
+        idx = max(0, min(int(col), self._cols))
+        for r in self._cells:
+            r.insert(idx, "")
+        if self._header:
+            self._header.insert(min(idx, len(self._header)), "")
+        self._cols += 1
+        self._push()
+
+    def removeColumn(self, col):
+        idx = int(col)
+        if not (0 <= idx < self._cols):
+            return
+        for r in self._cells:
+            if idx < len(r):
+                del r[idx]
+        if idx < len(self._header):
+            del self._header[idx]
+        self._cols -= 1
+        self._push()
+
+    def takeItem(self, row, col):
+        r, c = int(row), int(col)
+        if 0 <= r < len(self._cells) and 0 <= c < len(self._cells[r]):
+            old = self._cells[r][c]
+            self._cells[r][c] = ""
+            self._push()
+            return old
+        return None
+
+    def clear(self):
+        self._cells = [["" for _ in range(self._cols)] for _ in range(self._rows)]
+        self._header = []
+        self._push()
+
+    def clearContents(self):
+        self._cells = [["" for _ in range(self._cols)] for _ in range(self._rows)]
+        self._push()
+
+    def __repr__(self):
+        return "<TableWidget %dx%d>" % (self._rows, self._cols)
+
+
+class Plot(Widget):
+    """折线图：最多 5 条曲线，自动缩放。
 
     用法：
-        p = ansylab.plot("加速度", 200, channels=3)
-        while ...:
-            p.push(ax, ay, az)          # 2 个参数就画两条
+        p = Plot(points=200, channels=3, title="加速度")
+        p.push(ax, ay, az)
     """
 
-    __slots__ = ("_n", "_ch", "_plot", "_y", "_win", "_times")
+    NODE_TYPE = "plot"
 
-    def __init__(self, wid, points=200, channels=1, y_min=None, y_max=None, window=0.0):
-        super(Plot, self).__init__(wid)
-        self._n = int(points)
-        self._ch = int(channels)
+    def __init__(self, points=200, channels=1, y_min=None, y_max=None,
+                 window=0.0, title="", parent=None):
+        super().__init__(parent=None)
+        _Bridge.widgetSetInt(self.id, "plotPoints", int(points))
+        _Bridge.widgetSetInt(self.id, "plotChannels", int(channels))
+        if y_min is not None:
+            _Bridge.widgetSetFloat(self.id, "plotYMin", float(y_min))
+        if y_max is not None:
+            _Bridge.widgetSetFloat(self.id, "plotYMax", float(y_max))
+        if window:
+            _Bridge.widgetSetFloat(self.id, "plotWindow", float(window))
+        if title:
+            self.setLabel(str(title))
+        self._n = max(2, int(points))
+        self._ch = max(1, min(5, int(channels)))
         self._y = (y_min, y_max)
         self._win = float(window or 0.0)
-        # 本地留一份，网页取数据时直接从这儿读，不用回 Kotlin 拷
-        self._plot = collections.deque(maxlen=max(2, self._n))
-        # 每个点的到达时刻（秒），时间窗口模式要用
-        self._times = collections.deque(maxlen=max(2, self._n))
+        self._plot = collections.deque(maxlen=self._n)
+        self._times = collections.deque(maxlen=self._n)
+        if parent is not None:
+            self._attach_initial(parent)
 
     def push(self, *values):
         """推一个点：1~5 个数。"""
@@ -1108,6 +3095,13 @@ class Plot(_Widget):
         _Bridge.plotPush(self.id, vals)
         return self
 
+    def clear(self):
+        """清空曲线。"""
+        self._plot.clear()
+        self._times.clear()
+        _Bridge.plotClear(self.id)
+        return self
+
     def export_csv(self, path=None):
         """把当前曲线导出成 CSV（第一列是序号，后面每列一条线）。"""
         if not self._plot:
@@ -1115,7 +3109,6 @@ class Plot(_Widget):
         rows = list(self._plot)
         ch = max(len(r) for r in rows)
         if path:
-            # 显式指定目标时沿用覆盖写入，自动命名绝不覆盖已有文件。
             output = open(path, "w", encoding="utf-8")
         else:
             d = os.path.join(data_root(), "captures")
@@ -1139,7 +3132,6 @@ class Plot(_Widget):
         return path
 
     def window_points(self):
-        """按时间窗口裁剪后的点（window<=0 时返回全部）。"""
         rows = list(self._plot)
         if self._win <= 0 or not rows:
             return rows
@@ -1150,115 +3142,704 @@ class Plot(_Widget):
                 out.append(r)
         return out or rows[-1:]
 
+    def setPoints(self, points):
+        """最多保留的点数（2~5000）。"""
+        n = max(2, min(5000, int(points)))
+        self._n = n
+        self._plot = collections.deque(self._plot, maxlen=n)
+        self._times = collections.deque(self._times, maxlen=n)
+        _Bridge.widgetSetInt(self.id, "plotPoints", n)
+        return self
+
+    def points(self):
+        return int(self._n)
+
+    def setYRange(self, y_min, y_max):
+        """锁定 Y 轴范围；都传 None 恢复自动缩放。"""
+        self._y = (y_min, y_max)
+        _Bridge.widgetSetFloat(self.id, "plotYMin", float("nan") if y_min is None else float(y_min))
+        _Bridge.widgetSetFloat(self.id, "plotYMax", float("nan") if y_max is None else float(y_max))
+        return self
+
+    def setWindow(self, seconds):
+        """按时间窗口显示（秒）；0 表示按点数。"""
+        self._win = float(seconds or 0.0)
+        _Bridge.widgetSetFloat(self.id, "plotWindow", self._win)
+        return self
+
+    def __repr__(self):
+        return "<Plot %s>" % self.id
+
+
+class ImageWidget(Widget):
+    """图像显示控件（区别于视频）。setImage 支持 ndarray / PNG 字节 / Pixmap。"""
+
+    NODE_TYPE = "image"
+
+    def __init__(self, parent=None, height=None, title=""):
+        super().__init__(parent=None)
+        if height is not None:
+            _Bridge.widgetSetInt(self.id, "maxHeight", int(height))
+        if title:
+            self.setLabel(str(title))
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def setImage(self, img):
+        """显示一张图片（ndarray / PNG 字节 / Pixmap）。"""
+        if img is None:
+            return self
+        data = img.to_png() if isinstance(img, Pixmap) else _encode_image(img)
+        self._imageBytes(data)
+        return self
+
+    def setPixmap(self, pixmap):
+        return self.setImage(pixmap)
+
+    def pixmap(self):
+        data = _image_store.get(self.id)
+        return None if not data else Pixmap(data)
+
     def clear(self):
-        """清空曲线（保留下一个点从左边重新开始画）。"""
-        self._plot.clear()
-        self._times.clear()
-        _Bridge.plotClear(self.id)
+        """清空图片。"""
+        self._imageBytes(b"")
         return self
 
-    def __repr__(self):
-        return "<Plot %s>" % (self.id,)
+    # 旧 API 名字
+    show = setImage
 
 
-class CheckBox(_Widget):
-    """勾选框，值是 bool。"""
+class Joystick(Widget):
+    """单摇杆：`.x()` / `.y()` 归一化到 [-1, 1]，y 向上为正，松手回 0。"""
 
-    @property
+    NODE_TYPE = "joystick1"
+
+    def __init__(self, parent=None, label=""):
+        super().__init__(parent=None, label=label)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    def x(self):
+        return float(_Bridge.joystickX(self.id, False))
+
+    def y(self):
+        return float(_Bridge.joystickY(self.id, False))
+
     def value(self):
-        return bool(_Bridge.widgetBool(self.id))
+        return (self.x(), self.y())
 
-    @value.setter
-    def value(self, v):
-        _Bridge.widgetSetFlag(self.id, bool(v))
-
-    def __repr__(self):
-        return "<CheckBox %s>" % self.value
-
-
-class RadioGroup(_Widget):
-    """单选组：所有选项直接铺在界面上。"""
-
-    @property
-    def index(self):
-        return int(_Bridge.widgetIndex(self.id))
-
-    @property
-    def value(self):
-        return str(_Bridge.comboText(self.id))
-
-    @index.setter
-    def index(self, i):
-        """脚本 / 网页都能改选中项。"""
-        _Bridge.widgetSetIndex(self.id, int(i))
-
-    @property
-    def items(self):
-        raw = str(_Bridge.widgetItemsOf(self.id))
-        return raw.split("\n") if raw else []
-
-    def set_items(self, items, index=0):
-        _Bridge.widgetSetItems(self.id, "\n".join(str(x) for x in items), int(index))
-        return self
-
-    def __repr__(self):
-        return "<RadioGroup %r>" % self.value
-
-
-class TextField(_Widget):
-    """单行输入框（回车或点确定提交）。"""
-
-    @property
-    def value(self):
-        return str(_Bridge.widgetText(self.id))
-
-    @property
-    def submitted(self):
-        return bool(_Bridge.widgetSubmit(self.id))
-
-    def set_text(self, text):
-        _Bridge.widgetSetText(self.id, str(text))
-
-    def __repr__(self):
-        return "<TextField %r>" % self.value
-
-
-class Divider(_Widget):
-    """一条分隔线。"""
-
-
-class Header(_Widget):
-    """分组标题（比 label 醒目）。"""
-
-    @property
-    def text(self):
-        return str(_Bridge.widgetText(self.id))
-
-    @text.setter
-    def text(self, v):
-        _Bridge.widgetSetLabel(self.id, str(v))
-
-    def set(self, text):
-        self.text = text
-        return self
-
-    def __repr__(self):
-        return "<Header %r>" % self.text
+    def set(self, x, y):
+        """脚本设置的坐标保留到下次更新，远程输入另有失联保护。"""
+        _Bridge.widgetSetJoystickLocal(self.id, float(x), float(y), False)
 
 
 _display_widget = None
 
 
-def display(region="main"):
-    """创建视频显示控件并返回；重复调用返回同一个。
+class VideoWidget(Widget):
+    """视频显示控件。`show(frame)` 输出一帧（BGR/灰度/RGBA ndarray）。
 
-    显示画面一律走 `view.show(img)`，不再提供 imshow。
+    底层只有一条 native 零拷贝显示通道，整页共用一个 VideoWidget（重复创建返回同一实例）。
+    默认缩放 ScaleFit（完整显示整幅画面，不裁剪）；未设高度时控件高度跟随画面宽高比，
+    分辨率变化不会改变显示区域。可用 setScaleMode() 改为 ScaleCrop（裁切填满）/ ScaleStretch。
     """
-    global _display_widget
-    with _widget_lock:
+
+    NODE_TYPE = "display"
+
+    def __new__(cls, parent=None):
+        global _display_widget
         if _display_widget is None:
-            _display_widget = Display(str(_Bridge.addDisplay(str(region))))
+            obj = super().__new__(cls)
+            obj._setup(str(_Bridge.widgetNew("display")))
+            _display_widget = obj
+            if parent is None:
+                # 不指定父布局时默认挂到页面根布局并拉伸（和旧版 display() 一样开箱即用）
+                _root.addWidget(obj, 1)
         return _display_widget
+
+    def __init__(self, parent=None):
+        if parent is not None:
+            if isinstance(parent, Layout):
+                parent.addWidget(self)
+            elif isinstance(parent, Widget):
+                self._attach_to(parent)
+
+    def show(self, img):
+        if img is not None and self is _display_widget:
+            _present_frame(img)
+
+    def setScaleMode(self, mode):
+        """画面缩放：ScaleFit 完整显示（默认）/ ScaleCrop 裁切填满 / ScaleStretch 拉伸填满。"""
+        self._setInt("videoScale", int(mode))
+
+    def scaleMode(self):
+        return self._getInt("videoScale")
+
+
+def display(parent=None, region="main"):
+    """创建/取回视频显示控件（全局唯一），等同于 `VideoWidget(parent)`。
+
+    兼容旧版 `ansylab.display(region="main")` 写法，region 参数已忽略。
+    """
+    if isinstance(parent, str):   # 旧版把 region 当第一个位置参数传
+        parent = None
+    return VideoWidget(parent)
+
+
+# --------------------------------------------------------------------------- #
+# 旧版 API 兼容层（v1.9 的属性风格控件）
+#
+# 旧程序里常见的写法：
+#     info = ansylab.label("等待", region="main")
+#     s = ansylab.slider("阈值", 0, 1, 0.01, 0.5)
+#     s.value = 0.8
+#     if ansylab.button("重置").clicked: ...
+# 这些工厂函数保留下来，内部创建新的 PyQt 风格控件并挂到 root，
+# 返回的对象仍然提供 .value / .text / .index / .set_text() 等旧属性。
+# 新代码请直接使用 Label / Slider / PushButton 等类。
+# --------------------------------------------------------------------------- #
+class _OldWidget:
+    """旧版控件对象的公共部分：title/visible/enabled/remove 等属性风格接口。"""
+
+    def __init__(self, widget):
+        self._w = widget
+        self.id = widget.id
+
+    @property
+    def label(self):
+        return self._w.label
+
+    @label.setter
+    def label(self, text):
+        self._w.setLabel(text)
+
+    @property
+    def visible(self):
+        return self._w.isVisible()
+
+    @visible.setter
+    def visible(self, v):
+        self._w.setVisible(v)
+
+    def show(self):
+        self.visible = True
+        return self
+
+    def hide(self):
+        self.visible = False
+        return self
+
+    @property
+    def enabled(self):
+        return self._w.isEnabled()
+
+    @enabled.setter
+    def enabled(self, v):
+        self._w.setEnabled(v)
+
+    def enable(self):
+        self.enabled = True
+        return self
+
+    def disable(self):
+        self.enabled = False
+        return self
+
+    def remove(self):
+        self._w.remove()
+
+    def __getattr__(self, name):
+        return getattr(self._w, name)
+
+    def __repr__(self):
+        return "<%s %s>" % (type(self).__name__.lstrip("_"), self.id)
+
+
+class _OldSlider(_OldWidget):
+    @property
+    def value(self):
+        return self._w.value()
+
+    @value.setter
+    def value(self, v):
+        self._w.setValue(float(v))
+
+
+class _OldToggle(_OldWidget):
+    @property
+    def value(self):
+        return self._w.isChecked()
+
+    @value.setter
+    def value(self, v):
+        self._w.setChecked(bool(v))
+
+
+class _OldCheckBox(_OldToggle):
+    """旧 CheckBox：.value 读写勾选状态。"""
+
+
+class _OldButton(_OldWidget):
+    @property
+    def clicked(self):
+        return bool(self._w.clicked)
+
+
+class _OldLabel(_OldWidget):
+    def set(self, text):
+        self._w.setText(str(text))
+        return self
+
+    @property
+    def text(self):
+        return self._w.text()
+
+
+class _OldHeader(_OldLabel):
+    def set(self, text):
+        self._w.setText(str(text))
+        return self
+
+
+class _OldDisplay(_OldWidget):
+    def show(self, img):
+        self._w.show(img)
+
+
+class _OldTextInput(_OldWidget):
+    @property
+    def value(self):
+        return self._w.text()
+
+    @property
+    def submitted(self):
+        return bool(self._w.submitted)
+
+    def set_text(self, text):
+        self._w.setText(str(text))
+
+
+class _OldTextOutput(_OldWidget):
+    def set(self, text):
+        self._w.setText(str(text))
+        return self
+
+    def append(self, text):
+        self._w.append(str(text))
+        return self
+
+    @property
+    def text(self):
+        return self._w.text()
+
+
+class _OldTextField(_OldWidget):
+    @property
+    def value(self):
+        return self._w.text()
+
+    @property
+    def submitted(self):
+        return bool(self._w.submitted)
+
+    def set_text(self, text):
+        self._w.setText(str(text))
+
+
+class _OldJoystick(_OldWidget):
+    @property
+    def x(self):
+        return self._w.x()
+
+    @property
+    def y(self):
+        return self._w.y()
+
+    @property
+    def value(self):
+        return (self.x, self.y)
+
+    def set(self, x, y):
+        self._w.set(x, y)
+        return self
+
+
+class _OldDoubleJoystick(_OldWidget):
+    """兼容旧的 double_joystick()：内部是两个并排的 Joystick + HBoxLayout。"""
+
+    def __init__(self, box, left, right):
+        super().__init__(box)
+        self._left = left
+        self._right = right
+
+    @property
+    def label(self):
+        return self._w.title()
+
+    @label.setter
+    def label(self, text):
+        self._w.setTitle(str(text))
+
+    @property
+    def left(self):
+        return (self._left.x(), self._left.y())
+
+    @property
+    def right(self):
+        return (self._right.x(), self._right.y())
+
+    def set_left(self, x, y):
+        self._left.set(x, y)
+
+    def set_right(self, x, y):
+        self._right.set(x, y)
+
+
+class _OldComboBox(_OldWidget):
+    @property
+    def index(self):
+        return self._w.currentIndex()
+
+    @index.setter
+    def index(self, i):
+        self._w.setCurrentIndex(int(i))
+
+    @property
+    def value(self):
+        return self._w.currentText()
+
+    @property
+    def items(self):
+        return self._w.items()
+
+    def set_items(self, items, index=0):
+        self._w.set_items(items, index)
+        return self
+
+
+class _OldProgressBar(_OldWidget):
+    @property
+    def value(self):
+        return self._w.value()
+
+    @value.setter
+    def value(self, v):
+        self._w.setValue(float(v))
+
+    def set(self, value, indeterminate=None):
+        if indeterminate is not None:
+            self._w.setIndeterminate(bool(indeterminate))
+        self._w.setValue(float(value))
+        return self
+
+
+class _OldImage(_OldWidget):
+    def show(self, img):
+        self._w.setImage(img)
+        return self
+
+
+class _OldPlot(_OldWidget):
+    def push(self, *values):
+        self._w.push(*values)
+        return self
+
+    def clear(self):
+        self._w.clear()
+        return self
+
+    def export_csv(self, path=None):
+        return self._w.export_csv(path)
+
+    def window_points(self):
+        return self._w.window_points()
+
+
+class _OldRadioGroup(_OldWidget):
+    """兼容旧的 radio_group()：一个 GroupBox 里铺开若干 RadioButton。"""
+
+    def __init__(self, box, layout):
+        super().__init__(box)
+        self._layout = layout
+        self._btns = []
+        self._items = []
+
+    @property
+    def items(self):
+        return list(self._items)
+
+    @property
+    def index(self):
+        for i, b in enumerate(self._btns):
+            if b.isChecked():
+                return i
+        return 0 if self._items else -1
+
+    @index.setter
+    def index(self, i):
+        idx = int(i)
+        if 0 <= idx < len(self._btns):
+            self._btns[idx].setChecked(True)
+
+    @property
+    def value(self):
+        idx = self.index
+        return self._items[idx] if 0 <= idx < len(self._items) else ""
+
+    def set_items(self, items, index=0):
+        for b in self._btns:
+            b.remove()
+        self._btns = []
+        self._items = [str(x) for x in (items or [])]
+        base = self._layout.count()
+        for i, text in enumerate(self._items):
+            btn = RadioButton(text)
+            self._layout.insertWidget(base + i, btn)
+            self._btns.append(btn)
+        if self._btns:
+            idx = max(0, min(int(index), len(self._btns) - 1))
+            self._btns[idx].setChecked(True)
+        return self
+
+
+_legacy_display = None
+
+
+def slider(label, min=0.0, max=1.0, step=0.01, value=None, region="panel"):
+    """【旧版接口】创建拖动条（region 参数已忽略，按创建顺序排进页面布局）。"""
+    if value is None:
+        value = (min + max) / 2.0
+    w = Slider(Horizontal, minimum=float(min), maximum=float(max), step=float(step), value=float(value))
+    w.setLabel(str(label))
+    root.addWidget(w)
+    return _OldSlider(w)
+
+
+def button(label, region="panel"):
+    """【旧版接口】创建按钮。"""
+    w = PushButton(str(label))
+    root.addWidget(w)
+    return _OldButton(w)
+
+
+def toggle(label, value=False, region="panel"):
+    """【旧版接口】创建开关。"""
+    w = Switch(str(label), bool(value))
+    root.addWidget(w)
+    return _OldToggle(w)
+
+
+def label(text="", region="panel"):
+    """【旧版接口】创建一行文字。"""
+    w = Label(str(text))
+    root.addWidget(w)
+    return _OldLabel(w)
+
+
+def header(text="", region="panel"):
+    """【旧版接口】创建分组标题。"""
+    w = Header(str(text))
+    root.addWidget(w)
+    return _OldHeader(w)
+
+
+def divider(region="panel"):
+    """【旧版接口】创建分隔线。"""
+    w = Divider()
+    root.addWidget(w)
+    return _OldWidget(w)
+
+
+def text_input(label="", value="", max_height=120, region="panel"):
+    """【旧版接口】创建多行输入框（带「确定」按钮）。"""
+    w = TextEdit("", max_height=int(max_height))
+    if value:
+        w.setText(str(value))
+    w.setLabel(str(label))
+    root.addWidget(w)
+    return _OldTextInput(w)
+
+
+def text_output(text="", max_height=160, region="panel"):
+    """【旧版接口】创建多行输出框。"""
+    w = TextBrowser("", max_height=int(max_height))
+    if text:
+        w.setText(str(text))
+    root.addWidget(w)
+    return _OldTextOutput(w)
+
+
+def text_field(label="", value="", region="panel"):
+    """【旧版接口】创建单行输入框。"""
+    w = LineEdit("")
+    if value:
+        w.setText(str(value))
+    w.setLabel(str(label))
+    root.addWidget(w)
+    return _OldTextField(w)
+
+
+def joystick(label="", region="panel"):
+    """【旧版接口】创建单摇杆。"""
+    w = Joystick(label=str(label))
+    root.addWidget(w)
+    return _OldJoystick(w)
+
+
+def double_joystick(label="", region="panel"):
+    """【旧版接口】创建双摇杆：用一个水平布局装两个独立摇杆。"""
+    box = GroupBox(str(label))
+    row = HBoxLayout()
+    left = Joystick()
+    right = Joystick()
+    row.addWidget(left, 1)
+    row.addWidget(right, 1)
+    box.setLayout(row)
+    root.addWidget(box)
+    return _OldDoubleJoystick(box, left, right)
+
+
+def combo_box(label="", items=None, index=0, region="panel"):
+    """【旧版接口】创建下拉框。"""
+    w = ComboBox(items=list(items or []), index=int(index))
+    w.setLabel(str(label))
+    root.addWidget(w)
+    return _OldComboBox(w)
+
+
+def progress_bar(label="", value=0, max=100, indeterminate=False, region="panel"):
+    """【旧版接口】创建进度条。"""
+    w = ProgressBar(minimum=0, maximum=max, value=value)
+    if indeterminate:
+        w.setIndeterminate(True)
+    w.setLabel(str(label))
+    root.addWidget(w)
+    return _OldProgressBar(w)
+
+
+def image(label="", height=180, region="main"):
+    """【旧版接口】创建静态图像控件。"""
+    w = ImageWidget(height=int(height), title=str(label))
+    root.addWidget(w)
+    return _OldImage(w)
+
+
+def checkbox(label="", checked=False, region="panel"):
+    """【旧版接口】创建勾选框。"""
+    w = CheckBox(str(label), checked=bool(checked))
+    root.addWidget(w)
+    return _OldCheckBox(w)
+
+
+def radio_group(label="", items=None, index=0, region="panel"):
+    """【旧版接口】创建单选组（垂直铺开的一组 RadioButton）。"""
+    box = GroupBox(str(label))
+    layout = VBoxLayout(box)
+    root.addWidget(box)
+    rg = _OldRadioGroup(box, layout)
+    rg.set_items(items or [], index)
+    return rg
+
+
+def plot(label="", points=200, channels=1, region="panel",
+         y_min=None, y_max=None, window=0.0):
+    """【旧版接口】创建折线图。"""
+    w = Plot(points=points, channels=channels, y_min=y_min, y_max=y_max,
+             window=window, title=str(label))
+    root.addWidget(w)
+    return _OldPlot(w)
+
+
+# ------------------------------------------------ 页面根布局
+
+
+class _RootLayout(VBoxLayout):
+    """页面根布局的 Python 镜像：id 固定为 "root"，不需要调用 layoutNew。"""
+
+    def __init__(self):
+        self.id = "root"
+        self.children = []
+        self.parent = None
+        self._signals = {}
+        self._kind = "layout"
+        self._spacing = 6
+        self._margins = (10, 10, 10, 10)
+        self._col_stretch = {}
+        self._row_stretch = {}
+
+
+_root = _RootLayout()
+# 页面根布局（VBoxLayout 语义）：所有控件最终都挂在这棵树上
+root = _root
+
+
+def probe_model(path):
+    """探测一个 ONNX 能否被 NPU 完整接管（测试用）。
+
+    返回 dict：result = ok / strict_fail（会话建不起来：QNN 后端没启动或图被分段）/
+    run_fail（会话建好但执行崩，通常是 HTP 固件报错）。
+    """
+    raw = str(_Bridge.probeModel(str(path)))
+    out = {}
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def npu_diag(path):
+    """逐条跑 QNN 配置阶梯，返回多行报告（测试用，换机型排障先跑它）。
+
+    输出包含：本机 SoC / 架构 / 页大小 / 随包 skel、原生自检结果，
+    以及每组配置的建会话耗时与失败原因。最后一条故意用不存在的库路径，
+    用来确认「彻底失败」时的报错形态。
+    """
+    return str(_Bridge.yoloDiag(str(path)))
+
+
+def npu_quick():
+    """NPU 环境快速体检（不建推理会话），返回多行文本。
+
+    只报「这台机器的 NPU 环境长什么样」：SoC / Hexagon 架构 / 页大小 /
+    随包 skel / skel 拷贝目录 / stub 预载 / ADSP 路径 / 原生自检。
+    200 ms 以内，适合一打开程序就显示。
+    """
+    return str(_Bridge.npuQuick())
+
+
+def save_text(name, text):
+    """把文本存成文件，返回路径（失败返回空串）。
+
+    优先写到 `/sdcard/Android/data/<包名>/files/`：不需要任何权限，
+    手机上的文件管理器 / USB 连电脑都能直接拿到，方便把排障报告发出去。
+    没有外部存储时退回数据根目录。
+    """
+    base = ""
+    try:
+        base = str(_Bridge.externalFilesDir())
+    except Exception:
+        base = ""
+    if not base:
+        base = data_root()
+    try:
+        path = os.path.join(base, str(name))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(text))
+        return path
+    except Exception:
+        return ""
+
+
+def data_root():
+    """应用数据根目录（<package>/files/ansylab）。"""
+    try:
+        r = str(_Bridge.dataRoot())
+        if r:
+            return r
+    except Exception:
+        pass
+    return os.path.expanduser("~")
 
 
 def _web_password():
@@ -1333,204 +3914,37 @@ def _shutdown_web():
             pass
 
 
-def clear_widgets():
-    """清空控件区（程序页每次进入时会自动清一次）。"""
+def _reset_widget_tree():
+    """新会话 / clear_widgets：清空 Python 侧镜像。"""
     global _display_widget
     with _widget_lock:
-        _Bridge.clearWidgets()
-        _display_widget = None
-        # WebServer 持有同一个列表，必须原地清空。
         _widget_registry.clear()
+        _poll_owners.clear()
         _image_store.clear()
         _image_seq.clear()
-        web = _web
-        if web is not None:
-            web.forget_widget(None, display=True)
+        _display_widget = None
+        _root.children.clear()
 
 
-def slider(label, min=0.0, max=1.0, step=0.01, value=None, region="panel"):
-    """创建拖动条。value 默认取 min 与 max 的中点。
-
-    region="main" 放在固定区，"panel"（默认）放在可折叠区。
-    """
-    if value is None:
-        value = (min + max) / 2.0
-    return Slider(_Bridge.addSlider(str(label), float(min), float(max),
-                                    float(step), float(value), str(region)))
+def clear_widgets():
+    """清空页面上的所有控件和布局（程序页每次进入时会自动清一次）。"""
+    _Bridge.clearWidgets()
+    _reset_widget_tree()
+    web = _web
+    if web is not None:
+        web.forget_widget(None, display=True)
 
 
-def button(label, region="panel"):
-    """创建按钮。"""
-    return Button(_Bridge.addButton(str(label), str(region)))
+def exec_():
+    """事件循环（类似 PyQt 的 app.exec_()）：持续派发信号直到脚本被停止。"""
+    _check_stop()
+    while running():
+        process_events()
+        time.sleep(0.005)
+    return 0
 
 
-def toggle(label, value=False, region="panel"):
-    """创建开关。"""
-    return Toggle(_Bridge.addToggle(str(label), bool(value), str(region)))
-
-
-def label(text="", region="panel"):
-    """创建一行文字。"""
-    return Label(_Bridge.addLabel(str(text), str(region)))
-
-
-def text_input(label="", value="", max_height=120, region="panel"):
-    """创建多行文本输入框（带「确定」按钮）。
-
-    max_height 单位是 dp，内容超过它之后输入框内部可上下滚动。
-    """
-    return TextInput(_Bridge.addTextInput(
-        str(label), str(value), int(max_height), str(region)))
-
-
-def text_output(text="", max_height=160, region="panel"):
-    """创建多行文本输出框；超过 max_height（dp）之后可上下滚动。"""
-    return TextOutput(_Bridge.addTextOutput(
-        str(text), int(max_height), str(region)))
-
-
-def joystick(label="", region="panel"):
-    """创建单摇杆（占一整行）。x 向右为正，y 向上为正，范围 [-1, 1]。"""
-    return Joystick(_Bridge.addJoystick(str(label), str(region)))
-
-
-def double_joystick(label="", region="panel"):
-    """创建双摇杆（两个摇杆并排占一行）。"""
-    return DoubleJoystick(_Bridge.addDoubleJoystick(str(label), str(region)))
-
-
-def combo_box(label="", items=None, index=0, region="panel"):
-    """创建下拉框。items 是字符串列表（元素里不要带换行）。"""
-    items = list(items or [])
-    wid = _Bridge.addCombo(
-        str(label), "\n".join(str(x) for x in items), int(index), str(region))
-    return ComboBox(wid, items, index)
-
-
-# ---------------------------------------------------------------- 第二批控件
-def progress_bar(label="", value=0, max=100, indeterminate=False, region="panel"):
-    """进度条。indeterminate=True 显示转圈。"""
-    return ProgressBar(_Bridge.addProgress(
-        str(label), float(value), float(max), bool(indeterminate), str(region)))
-
-
-def image(label="", height=180, region="main"):
-    """静态图片显示。height 是 dp。"""
-    return Image(_Bridge.addImage(str(label), int(height), str(region)))
-
-
-def checkbox(label="", checked=False, region="panel"):
-    """勾选框。"""
-    return CheckBox(_Bridge.addCheckbox(str(label), bool(checked), str(region)))
-
-
-def radio_group(label="", items=None, index=0, region="panel"):
-    """单选组（选项全部铺开，不用点开）。"""
-    items = list(items or [])
-    wid = _Bridge.addRadio(
-        str(label), "\n".join(str(x) for x in items), int(index), str(region))
-    return RadioGroup(wid)
-
-
-def text_field(label="", value="", region="panel"):
-    """单行输入框（回车/确定提交）。"""
-    return TextField(_Bridge.addTextField(str(label), str(value), str(region)))
-
-
-def probe_model(path):
-    """探测一个 ONNX 能否被 NPU 完整接管（测试用）。
-
-    返回 dict：result = ok / strict_fail（会话建不起来：QNN 后端没启动或图被分段）/
-    run_fail（会话建好但执行崩，通常是 HTP 固件报错）。
-    """
-    raw = str(_Bridge.probeModel(str(path)))
-    out = {}
-    for part in raw.split(";"):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-
-def npu_diag(path):
-    """逐条跑 QNN 配置阶梯，返回多行报告（测试用，换机型排障先跑它）。
-
-    输出包含：本机 SoC / 架构 / 页大小 / 随包 skel、原生自检结果，
-    以及每组配置的建会话耗时与失败原因。最后一条故意用不存在的库路径，
-    用来确认「彻底失败」时的报错形态。
-    """
-    return str(_Bridge.yoloDiag(str(path)))
-
-
-def npu_quick():
-    """NPU 环境快速体检（不建推理会话），返回多行文本。
-
-    只报「这台机器的 NPU 环境长什么样」：SoC / Hexagon 架构 / 页大小 /
-    随包 skel / skel 拷贝目录 / stub 预载 / ADSP 路径 / 原生自检。
-    200 ms 以内，适合一打开程序就显示。
-    """
-    return str(_Bridge.npuQuick())
-
-
-def save_text(name, text):
-    """把文本存成文件，返回路径（失败返回空串）。
-
-    优先写到 `/sdcard/Android/data/<包名>/files/`：不需要任何权限，
-    手机上的文件管理器 / USB 连电脑都能直接拿到，方便把排障报告发出去。
-    没有外部存储时退回数据根目录。
-    """
-    base = ""
-    try:
-        base = str(_Bridge.externalFilesDir())
-    except Exception:
-        base = ""
-    if not base:
-        base = data_root()
-    try:
-        path = os.path.join(base, str(name))
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(str(text))
-        return path
-    except Exception:
-        return ""
-
-
-def data_root():
-    """应用数据根目录（<package>/files/ansylab）。"""
-    try:
-        r = str(_Bridge.dataRoot())
-        if r:
-            return r
-    except Exception:
-        pass
-    return os.path.expanduser("~")
-
-
-def plot(label="", points=200, channels=1, region="panel",
-         y_min=None, y_max=None, window=0.0):
-    """折线图控件。
-
-    - `p.push(x)` / `p.push(x, y)` / `p.push(x, y, z)`
-    - `y_min`/`y_max`：锁定 Y 轴范围（都给才生效）
-    - `window`：按时间窗口显示，单位秒（0 = 按点数）
-    - `p.export_csv()`：导出当前数据
-    """
-    wid = _Bridge.addPlot(
-        str(label), int(points), int(channels), str(region),
-        float("nan") if y_min is None else float(y_min),
-        float("nan") if y_max is None else float(y_max),
-        float(window or 0.0))
-    return Plot(wid, points, channels, y_min, y_max, window)
-
-
-def divider(region="panel"):
-    """一条分隔线。"""
-    return Divider(_Bridge.addDivider(str(region)))
-
-
-def header(text="", region="panel"):
-    """分组标题。"""
-    return Header(_Bridge.addHeader(str(text), str(region)))
+exec = exec_
 
 
 # --------------------------------------------------------------------------- #
@@ -1707,6 +4121,178 @@ def imu():
 def imu_available():
     """列出本机可用的传感器，形如 "accel=lsm6dso Accelerometer@xxxHz"。"""
     return str(_Bridge.imuAvailable())
+
+
+# --------------------------------------------------------------------------- #
+# 磁力计（独立接口，也可通过 imu.enable("mag") 使用）
+# --------------------------------------------------------------------------- #
+class Magnetometer:
+    """磁力计：地磁三轴、磁场强度、倾斜补偿后的磁航向角与磁倾角。
+
+    用法：
+        mag = ansylab.Magnetometer()
+        err = mag.start(rate_hz=50)      # 空串表示成功
+        if not err:
+            print(mag.field, mag.strength, mag.heading, mag.inclination)
+        mag.close()
+
+    校准（硬铁偏移 + 软铁比例）：
+        offset, scale = ansylab.Magnetometer.compute_calibration(samples)  # 转一圈收集的样本
+        mag.set_calibration(offset, scale)
+        # 或者手动：mag.set_calibration((ox, oy, oz), (sx, sy, sz))
+        # 恢复系统原始读数：mag.reset_calibration()
+    """
+
+    def __init__(self):
+        self._rate = 0
+
+    def start(self, rate_hz=50):
+        """开始采集（同时注册加速度计做倾斜补偿），返回空串表示成功。"""
+        _check_stop()
+        _track(self)
+        self._rate = int(rate_hz)
+        err = _Bridge.magStart(self._rate)
+        return "" if err is None else str(err)
+
+    # 与 Imu 相同的命名
+    def enable(self, rate_hz=50):
+        return self.start(rate_hz)
+
+    @property
+    def running(self):
+        return bool(_Bridge.magRunning())
+
+    @property
+    def rate_hz(self):
+        return self._rate
+
+    @property
+    def field(self):
+        """校准后的磁场 (x, y, z)，单位 μT；尚未收到传感器数据时返回 ()。
+        默认取系统校准值；调用 set_calibration() 后改为「raw 叠加用户校准参数」。"""
+        return tuple(float(v) for v in _Bridge.magValue())
+
+    @property
+    def magnetic_field(self):
+        return self.field
+
+    @property
+    def raw(self):
+        """未校准的原始磁场 (x, y, z)，单位 μT。"""
+        return tuple(float(v) for v in _Bridge.magRaw())
+
+    @property
+    def bias(self):
+        """系统估计的硬铁偏置 (x, y, z)。没有未校准传感器时返回 ()。"""
+        return tuple(float(v) for v in _Bridge.magBias())
+
+    @property
+    def strength(self):
+        """磁场总强度 |B|，单位 μT（地球表面约 25~65 μT）。"""
+        f = self.field
+        return math.sqrt(sum(v * v for v in f)) if len(f) == 3 else 0.0
+
+    magnitude = strength
+
+    @property
+    def heading(self):
+        """倾斜补偿后的磁航向角（0~360°），正北为 0、顺时针增大。
+        需要加速度计数据；暂时拿不到时返回 nan。"""
+        return float(_Bridge.magHeading())
+
+    azimuth = heading
+
+    @property
+    def inclination(self):
+        """磁倾角（°），向下为正；拿不到时返回 nan。"""
+        return float(_Bridge.magInclination())
+
+    @property
+    def accuracy(self):
+        """精度：0=不可信 1=低 2=中 3=高。"""
+        return int(_Bridge.magAccuracy())
+
+    def read(self):
+        """一次取全部读数，返回 dict（字段：field/raw/strength/heading/inclination/accuracy）。"""
+        return {
+            "field": self.field,
+            "raw": self.raw,
+            "strength": self.strength,
+            "heading": self.heading,
+            "inclination": self.inclination,
+            "accuracy": self.accuracy,
+        }
+
+    def set_calibration(self, offset=(0.0, 0.0, 0.0), scale=(1.0, 1.0, 1.0)):
+        """设置硬铁偏移（μT）和软铁比例（约 1.0）。返回 self 便于链式调用。"""
+        off = list(offset) + [0.0, 0.0, 0.0]
+        sc = list(scale) + [1.0, 1.0, 1.0]
+        ox, oy, oz = (float(x) for x in off[:3])
+        sx, sy, sz = (float(x) if float(x) > 0 else 1.0 for x in sc[:3])
+        _Bridge.magSetCalibration(ox, oy, oz, sx, sy, sz)
+        self._off = (ox, oy, oz)
+        self._sc = (sx, sy, sz)
+        return self
+
+    def get_calibration(self):
+        return {"offset": getattr(self, "_off", (0.0, 0.0, 0.0)),
+                "scale": getattr(self, "_sc", (1.0, 1.0, 1.0))}
+
+    def reset_calibration(self):
+        """清除自定义校准，恢复原始读数。"""
+        _Bridge.magResetCalibration()
+        self._off = (0.0, 0.0, 0.0)
+        self._sc = (1.0, 1.0, 1.0)
+        return self
+
+    @staticmethod
+    def compute_calibration(samples):
+        """根据一圈旋转收集到的磁场样本计算硬铁偏移与软铁比例。
+
+        samples: [(x, y, z), ...]
+        返回 (offset, scale)，可直接传给 set_calibration()。
+        """
+        pts = [tuple(float(v) for v in s[:3]) for s in samples if len(s) >= 3]
+        if len(pts) < 2:
+            raise ValueError("至少需要两个样本")
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        zs = [p[2] for p in pts]
+        off = ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, (min(zs) + max(zs)) / 2.0)
+        rx = max(1e-6, (max(xs) - min(xs)) / 2.0)
+        ry = max(1e-6, (max(ys) - min(ys)) / 2.0)
+        rz = max(1e-6, (max(zs) - min(zs)) / 2.0)
+        avg = (rx + ry + rz) / 3.0
+        return off, (avg / rx, avg / ry, avg / rz)
+
+    def close(self):
+        if _untrack(self):
+            _Bridge.magStop()
+
+    def disable(self):
+        self.close()
+
+    def stop(self):
+        self.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __repr__(self):
+        return "<Magnetometer running=%s rate=%dHz>" % (self.running, self._rate)
+
+
+def magnetometer():
+    """创建磁力计对象（需要自己调 start()）。"""
+    return Magnetometer()
+
+
+def magnetometer_available():
+    """列出本机磁力计/加速度计及最大采样率；没有磁力计时返回空串。"""
+    return str(_Bridge.magAvailable())
 
 
 # --------------------------------------------------------------------------- #

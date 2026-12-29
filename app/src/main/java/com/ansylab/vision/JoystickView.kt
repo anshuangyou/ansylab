@@ -63,11 +63,11 @@ class JoystickView @JvmOverloads constructor(
     private fun dp(v: Float) = v * resources.displayMetrics.density
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val size = min(
-            MeasureSpec.getSize(widthMeasureSpec),
-            MeasureSpec.getSize(heightMeasureSpec)
-        ).coerceAtLeast(dp(80f).toInt())
-        setMeasuredDimension(size, size)
+        // 宽度跟随父容器（并排 / 窄列里自动缩小），上限 160dp，始终是正方形
+        val cap = dp(160f).toInt()
+        val specW = MeasureSpec.getSize(widthMeasureSpec)
+        val w = if (specW > 0) min(specW, cap) else dp(120f).toInt()
+        setMeasuredDimension(w, w)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

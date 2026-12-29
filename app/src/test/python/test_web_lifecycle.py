@@ -30,8 +30,8 @@ class WebLifecycleTest(unittest.TestCase):
         self.bridge.widgetIsEnabled.return_value = True
         self.bridge.widgetIsVisible.return_value = True
         self.bridge.widgetLabelOf.return_value = "test"
-        self.bridge.widgetRegion.return_value = "panel"
-        self.bridge.addDisplay.side_effect = ["first", "second", "third"]
+        self.ids = iter(["first", "photo", "second", "img1", "third"])
+        self.bridge.widgetNew.side_effect = lambda kind: next(self.ids)
         modules = patch.dict(sys.modules, java=types.SimpleNamespace(jclass=lambda n: self.bridge),
                              cv2=Mock(), numpy=Mock())
         modules.start()
@@ -162,12 +162,13 @@ class WebLifecycleTest(unittest.TestCase):
         one = self.app.display()
         for _ in range(9):
             self.assertIs(self.app.display(), one)
-        self.assertEqual(self.bridge.addDisplay.call_count, 1)
-        photo = self.app.Image("photo")
-        photo.show(b"A")
-        self.assertEqual(self.app._image_seq["photo"], 1)
+        self.assertEqual(self.bridge.widgetNew.call_count, 1)
+        self.assertEqual(self.bridge.widgetNew.call_args.args[0], "display")
+        photo = self.app.ImageWidget()
+        photo.setImage(b"A")
+        self.assertEqual(self.app._image_seq[photo.id], 1)
         photo.remove()
-        photo.show(b"late")
+        photo.setImage(b"late")
         self.assertFalse(self.app._image_store or self.app._image_seq)
         one.remove()
         two = self.app.display()
@@ -178,8 +179,8 @@ class WebLifecycleTest(unittest.TestCase):
             two.show(b"new")
             present.assert_called_once_with(b"new")
         self.assertIs(s.registry, self.app._widget_registry)
-        self.assertEqual(s.registry, [two])
-        self.app.Image("new").show(b"img")
+        self.assertEqual([w for w in s.registry if w.id == two.id], [two])
+        self.app.ImageWidget().setImage(b"img")
         self.app.clear_widgets()
         self.assertFalse(s.registry or self.app._image_seq or self.app._image_store)
         self.assertFalse(s.apply("first", "click", True)[0])
@@ -187,7 +188,8 @@ class WebLifecycleTest(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", s.port, timeout=2)
         self.addCleanup(conn.close)
         conn.request("GET", "/api/widgets")
-        self.assertEqual([v["id"] for v in json.loads(conn.getresponse().read())], [third.id])
+        body = json.loads(conn.getresponse().read())
+        self.assertEqual(body["tree"]["children"][0]["node"]["id"], third.id)
         self.assertEqual(third.id, "third")
 
 
