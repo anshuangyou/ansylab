@@ -3,58 +3,51 @@ package com.ansylab.vision
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
-import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.ViewCompat
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import com.ansylab.vision.databinding.FragmentHomeBinding
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 /**
  * 主页：4 列图标网格。
  *
  * 每个图标对应 files/apps/ 下的一个文件夹，文件夹名就是程序名。
  * 右上角「+」支持两种导入：项目文件夹 / 项目压缩包。
- * 长按图标 5 秒进入「卸载模式」，图标右上角出现 ×。
+ * 长按由系统识别，拖动排序同时进入「卸载模式」，图标右上角出现 ×。
  */
 class HomeFragment : Fragment() {
 
     private var _binding: FragmentHomeBinding? = null
     private val binding get() = _binding!!
 
-    private val adapter = AppGridAdapter(
-        onClick = { app ->
-            if (selectMode) {
-                exitSelectMode()
-            } else {
-                (activity as? MainActivity)?.openApp(app)
-            }
-        },
-        onRemove = { app -> confirmRemove(app) },
-        onLongPress = { enterSelectMode() },
-        onDragStart = { enterSelectMode() }
-    )
+    private lateinit var adapter: AppGridAdapter
+    private lateinit var worker: ExecutorService
+    private lateinit var reloads: HomeReload
+    private var dragHelper: ItemTouchHelper? = null
+    private var importedName: String? = null
 
     /** 卸载模式：每个图标右上角显示 ×。 */
     private var selectMode = false
 
     /** 拖拽排序：长按起拖、松手保存顺序。 */
     private val dragCallback = object :
-        androidx.recyclerview.widget.ItemTouchHelper.SimpleCallback(
-            androidx.recyclerview.widget.ItemTouchHelper.UP or
-                androidx.recyclerview.widget.ItemTouchHelper.DOWN or
-                androidx.recyclerview.widget.ItemTouchHelper.START or
-                androidx.recyclerview.widget.ItemTouchHelper.END,
+        ItemTouchHelper.SimpleCallback(
+            ItemTouchHelper.UP or ItemTouchHelper.DOWN or
+                ItemTouchHelper.START or ItemTouchHelper.END,
             0
         ) {
 
@@ -62,10 +55,7 @@ class HomeFragment : Fragment() {
             rv: RecyclerView,
             holder: RecyclerView.ViewHolder,
             target: RecyclerView.ViewHolder
-        ): Boolean {
-            adapter.moveItem(holder.bindingAdapterPosition, target.bindingAdapterPosition)
-            return true
-        }
+        ): Boolean = adapter.moveItem(holder.bindingAdapterPosition, target.bindingAdapterPosition)
 
         override fun onSwiped(holder: RecyclerView.ViewHolder, direction: Int) = Unit
 
@@ -73,8 +63,11 @@ class HomeFragment : Fragment() {
 
         override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
             super.onSelectedChanged(viewHolder, actionState)
-            if (actionState == androidx.recyclerview.widget.ItemTouchHelper.ACTION_STATE_DRAG) {
+            if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
+                reloads.beginDrag()
                 viewHolder?.itemView?.let {
+                    // 长按后直接抬手也应停留在选择模式，不能再派发一次单击。
+                    it.findViewById<View>(R.id.appCell).isPressed = false
                     it.alpha = 0.85f
                     it.scaleX = 1.06f
                     it.scaleY = 1.06f
@@ -84,15 +77,7 @@ class HomeFragment : Fragment() {
                 // 拖动中不能整表刷新（会打断 ItemTouchHelper），
                 // 只改标志并把已绑定 holder 的 × 直接显示出来。
                 // 注意 fragment 自己的 selectMode 也要置上，否则空白处点击不会退出。
-                selectMode = true
-                adapter.setSelectMode(true, notify = false)
-                _binding?.let { b ->
-                    for (i in 0 until b.appGrid.childCount) {
-                        b.appGrid.getChildAt(i)
-                            .findViewById<android.widget.ImageView>(R.id.removeBadge)
-                            ?.visibility = View.VISIBLE
-                    }
-                }
+                setSelectMode(true)
             }
         }
 
@@ -103,9 +88,9 @@ class HomeFragment : Fragment() {
             viewHolder.itemView.scaleY = 1f
             viewHolder.itemView.elevation = 0f
             // 松手：把当前顺序存下来，下次进来保持一致
-            val ctx = _binding?.root?.context ?: return
-            Storage.setAppOrder(ctx, adapter.names())
-            adapter.setSelectMode(true)
+            if (_binding?.appGrid !== rv) return
+            Storage.setAppOrder(rv.context, adapter.names())
+            if (reloads.finishDrag()) reload()
         }
     }
 
@@ -129,6 +114,11 @@ class HomeFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        worker = Executors.newSingleThreadExecutor { task -> Thread(task, "ansylab-home") }
+        reloads = HomeReload()
+        adapter = AppGridAdapter(worker, { selectMode }, { app ->
+            if (selectMode) exitSelectMode() else (activity as? MainActivity)?.openApp(app)
+        }, ::confirmRemove)
         binding.appGrid.layoutManager = GridLayoutManager(requireContext(), COLUMNS)
         binding.appGrid.adapter = adapter
         binding.btnImport.setOnClickListener { showImportMenu() }
@@ -155,10 +145,8 @@ class HomeFragment : Fragment() {
 
         // 长按图标 → 浮起可拖动；拖动时顺带进入卸载模式（显示 ×），
         // 松手后停在卸载模式，点空白处退出。
-        androidx.recyclerview.widget.ItemTouchHelper(dragCallback)
-            .attachToRecyclerView(binding.appGrid)
-
-        reload()
+        dragHelper = ItemTouchHelper(dragCallback).apply { attachToRecyclerView(binding.appGrid) }
+        // 初次进入由 onResume 统一加载，避免连续枚举文件夹和重复绑定图标。
     }
 
     override fun onResume() {
@@ -261,23 +249,24 @@ class HomeFragment : Fragment() {
             Toast.makeText(requireContext(), getString(R.string.import_failed, errorMessage), Toast.LENGTH_SHORT).show()
             return
         }
+        importedName = app.name
         reload()
         Toast.makeText(requireContext(), getString(R.string.imported, app.name), Toast.LENGTH_SHORT).show()
     }
 
     // ---------------------------------------------------------------- 卸载
 
-    private fun enterSelectMode() {
-        if (selectMode) return
-        selectMode = true
-        adapter.setSelectMode(true)
+    private fun setSelectMode(on: Boolean) {
+        if (selectMode == on) return
+        selectMode = on
+        val grid = _binding?.appGrid ?: return
+        for (i in 0 until grid.childCount) {
+            val holder = grid.getChildViewHolder(grid.getChildAt(i)) as? AppGridAdapter.Holder
+            holder?.showBadge(on)
+        }
     }
 
-    private fun exitSelectMode() {
-        if (!selectMode) return
-        selectMode = false
-        adapter.setSelectMode(false)
-    }
+    private fun exitSelectMode() = setSelectMode(false)
 
     private fun confirmRemove(app: AppEntry) {
         AlertDialog.Builder(requireContext())
@@ -293,24 +282,35 @@ class HomeFragment : Fragment() {
                         getString(R.string.removed, app.name)
                     } else getString(R.string.remove_failed)
                     Toast.makeText(requireContext(), text, Toast.LENGTH_SHORT).show()
-                    if (adapter.itemCount == 0) exitSelectMode()
                 }
             }
             .show()
     }
 
     fun reload() {
-        if (_binding == null) return
-        val apps = AppRepository.list(requireContext())
-        adapter.submit(apps)
-        binding.emptyHint.visibility = if (apps.isEmpty()) View.VISIBLE else View.GONE
-        binding.appGrid.visibility = if (apps.isEmpty()) View.GONE else View.VISIBLE
-        if (apps.isEmpty() && selectMode) exitSelectMode()
+        val page = _binding ?: return
+        val token = reloads.request() ?: return
+        val ctx = page.root.context.applicationContext
+        worker.execute {
+            val apps = AppRepository.list(ctx).map { HomeTile(it) }
+            ctx.mainExecutor.execute update@{
+                if (_binding !== page || !reloads.accept(token)) return@update
+                adapter.submit(apps, importedName)
+                importedName = null
+                page.emptyHint.visibility = if (apps.isEmpty()) View.VISIBLE else View.GONE
+                page.appGrid.visibility = if (apps.isEmpty()) View.GONE else View.VISIBLE
+                if (apps.isEmpty()) exitSelectMode()
+            }
+        }
     }
 
     override fun onDestroyView() {
         conflictDialog?.dismiss()
         conflictDialog = null
+        dragHelper?.attachToRecyclerView(null)
+        dragHelper = null
+        binding.appGrid.adapter = null
+        worker.shutdownNow()
         super.onDestroyView()
         _binding = null
     }
@@ -318,104 +318,104 @@ class HomeFragment : Fragment() {
     companion object {
         private const val COLUMNS = 4
 
-        /** 长按多久进入卸载模式。 */
-        private const val LONG_PRESS_MS = 3000L
-
         private class AppGridAdapter(
-            val onClick: (AppEntry) -> Unit,
-            val onRemove: (AppEntry) -> Unit,
-            val onLongPress: () -> Unit,
-            val onDragStart: () -> Unit
+            private val worker: ExecutorService,
+            private val selecting: () -> Boolean,
+            private val onClick: (AppEntry) -> Unit,
+            private val onRemove: (AppEntry) -> Unit
         ) : RecyclerView.Adapter<AppGridAdapter.Holder>() {
 
-            private val items = mutableListOf<AppEntry>()
-            private var selectMode = false
+            private val items = HomeGrid()
 
-            fun submit(list: List<AppEntry>) {
-                items.clear()
-                items.addAll(list)
-                notifyDataSetChanged()
-            }
-
-            fun setSelectMode(on: Boolean, notify: Boolean = true) {
-                selectMode = on
-                if (notify) notifyDataSetChanged()
+            fun submit(list: List<HomeTile>, imported: String?) {
+                items.replace(list, imported)?.dispatchUpdatesTo(this)
             }
 
             /** 拖动排序：交换两项。 */
-            fun moveItem(from: Int, to: Int) {
-                if (from < 0 || to < 0 || from >= items.size || to >= items.size) return
-                val item = items.removeAt(from)
-                items.add(to, item)
+            fun moveItem(from: Int, to: Int): Boolean {
+                if (!items.move(from, to)) return false
                 notifyItemMoved(from, to)
+                return true
             }
 
-            fun names(): List<String> = items.map { it.name }
-
-            fun onDragStart() = onLongPress()
+            fun names(): List<String> = items.names()
 
             override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
                 val v = LayoutInflater.from(parent.context)
                     .inflate(R.layout.item_app, parent, false)
-                return Holder(v)
+                return Holder(v, onClick, onRemove)
             }
 
             override fun onBindViewHolder(holder: Holder, position: Int) {
-                holder.bind(items[position], selectMode, onClick, onRemove, onLongPress)
+                holder.bind(items[position], selecting(), worker)
+            }
+
+            override fun onViewAttachedToWindow(holder: Holder) {
+                // 缓存中的 holder 重新上屏时可能不会再次 bind。
+                holder.showBadge(selecting())
+            }
+
+            override fun onViewRecycled(holder: Holder) {
+                holder.recycle()
             }
 
             override fun getItemCount(): Int = items.size
 
-            class Holder(view: View) : RecyclerView.ViewHolder(view) {
+            class Holder(
+                view: View,
+                onClick: (AppEntry) -> Unit,
+                onRemove: (AppEntry) -> Unit
+            ) : RecyclerView.ViewHolder(view) {
                 private val cell: View = view.findViewById(R.id.appCell)
                 private val icon: ImageView = view.findViewById(R.id.appIcon)
                 private val name: TextView = view.findViewById(R.id.appName)
                 private val badge: ImageView = view.findViewById(R.id.removeBadge)
+                private var bound: HomeTile? = null
+                private var task: Future<*>? = null
 
-                private val handler = Handler(Looper.getMainLooper())
-                private var longPressTask: Runnable? = null
+                init {
+                    cell.setOnClickListener { bound?.app?.let(onClick) }
+                    badge.setOnClickListener { bound?.app?.let(onRemove) }
+                    // 普通点击交给 View，长按由 ItemTouchHelper 处理。读屏用户可直接打开同一确认框。
+                    ViewCompat.addAccessibilityAction(cell, view.context.getString(R.string.remove_app)) { _, _ ->
+                        val app = bound?.app ?: return@addAccessibilityAction false
+                        onRemove(app)
+                        true
+                    }
+                }
 
-                fun bind(
-                    app: AppEntry,
-                    selectMode: Boolean,
-                    onClick: (AppEntry) -> Unit,
-                    onRemove: (AppEntry) -> Unit,
-                    onLongPress: () -> Unit
-                ) {
-                    name.text = app.name
-                    val bmp = app.icon?.let { BitmapFactory.decodeFile(it.absolutePath) }
-                    if (bmp != null) icon.setImageBitmap(bmp) else icon.setImageResource(R.drawable.ic_app_default)
+                fun showBadge(on: Boolean) {
+                    badge.visibility = if (on) View.VISIBLE else View.GONE
+                }
 
-                    badge.visibility = if (selectMode) View.VISIBLE else View.GONE
-
-                    cell.setOnClickListener { onClick(app) }
-                    badge.setOnClickListener { onRemove(app) }
-
-                    // 长按 5 秒才进入卸载模式（系统默认的 ~500ms 太容易误触）
-                    cell.setOnTouchListener { v, e ->
-                        when (e.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
-                                cancelLongPress()
-                                val task = Runnable {
-                                    v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                                    onLongPress()
-                                }
-                                longPressTask = task
-                                handler.postDelayed(task, LONG_PRESS_MS)
-                                false
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                cancelLongPress()
-                                false
-                            }
-                            else -> false
+                fun bind(tile: HomeTile, selectMode: Boolean, worker: ExecutorService) {
+                    recycle()
+                    bound = tile
+                    name.text = tile.app.name
+                    badge.contentDescription = itemView.context.getString(R.string.remove_title, tile.app.name)
+                    showBadge(selectMode)
+                    val path = tile.app.icon?.absolutePath ?: return
+                    val size = icon.layoutParams.width
+                    val main = itemView.context.mainExecutor
+                    task = worker.submit {
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(path, opts)
+                        if (opts.outWidth <= 0 || opts.outHeight <= 0) return@submit
+                        opts.inSampleSize = iconSampleSize(opts.outWidth, opts.outHeight, size)
+                        opts.inJustDecodeBounds = false
+                        val bmp = BitmapFactory.decodeFile(path, opts) ?: return@submit
+                        main.execute {
+                            // 旧图标解码期间，网格可能已复用此 holder 或覆盖安装了同名程序。
+                            if (bound === tile) icon.setImageBitmap(bmp)
                         }
                     }
                 }
 
-                private fun cancelLongPress() {
-                    longPressTask?.let { handler.removeCallbacks(it) }
-                    longPressTask = null
+                fun recycle() {
+                    task?.cancel(false)
+                    task = null
+                    bound = null
+                    icon.setImageResource(R.drawable.ic_app_default)
                 }
             }
         }

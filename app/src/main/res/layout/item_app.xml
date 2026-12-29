@@ -8,6 +8,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="?attr/selectableItemBackground"
+        android:focusable="true"
         android:gravity="center_horizontal"
         android:orientation="vertical"
         android:paddingTop="10dp"
@@ -18,6 +19,7 @@
             android:layout_width="56dp"
             android:layout_height="56dp"
             android:contentDescription="@string/app_icon"
+            android:importantForAccessibility="no"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_app_default" />
 
@@ -35,7 +37,7 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <!-- 长按 5 秒后出现的卸载角标 -->
+    <!-- 系统识别长按后出现的卸载角标 -->
     <ImageView
         android:id="@+id/removeBadge"
         android:layout_width="26dp"
@@ -45,6 +47,7 @@
         android:layout_marginEnd="6dp"
         android:background="@drawable/bg_badge"
         android:contentDescription="@string/remove_app"
+        android:focusable="true"
         android:padding="5dp"
         android:src="@drawable/ic_close"
         android:visibility="gone" />
