@@ -116,6 +116,95 @@ class WebLayoutTest(unittest.TestCase):
             self.assertTrue(self.srv.apply(field.id, "set_text", "ok")[0])
             self.assertTrue(self.bridge.widgetSubmit(field.id))
 
+    def test_read_only_meters_share_native_ranges_and_history(self):
+        a = self.app
+        gauge = a.Gauge("温度", -20, 80, 12.34, "℃", 2, parent=a.root)
+        line = a.Sparkline("压力", 0, 10, 5, "kPa", 1, parent=a.root)
+        self.bridge.sparklinePoints = lambda wid: [1., 4., 5.] if wid == line.id else []
+        first, second = [c["node"] for c in self.srv.widgets_json()["tree"]["children"]]
+        self.assertEqual([first[k] for k in ("type", "label", "min", "max", "value", "unit", "decimals")],
+                         ["Gauge", "温度", -20., 80., 12.34, "℃", 2])
+        self.assertNotIn("points", first)
+        self.assertEqual(second["points"], [1., 4., 5.])
+        for widget in (gauge, line):
+            self.assertFalse(self.srv.apply(widget.id, "set_value", 8)[0])
+        self.assertEqual((gauge.value(), line.value()), (12.34, 5.))
+
+    def test_downsampled_plots_keep_original_time_span(self):
+        chart = self.app.Plot(points=200, parent=self.app.root)
+        self.bridge.plotPush = lambda wid, pts: None
+        for i in range(200):
+            chart.push(i)
+        n = self.srv.widgets_json()["tree"]["children"][0]["node"]
+        self.assertEqual((n["count"], n["max"], len(n["points"])), (200, 200, 64))
+        self.assertEqual((n["points"][0], n["points"][-1]), ([0.], [199.]))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for web rendering tests")
+    def test_meters_and_live_form_dom(self):
+        # Run the shipped builders. Fake only the DOM and the form submission sink.
+        script = self.web.PAGE.split("<script>")[1].split("</script>")[0]
+        code = script[script.index("const nodes ="):script.index("let toastTimer")]
+        code += script[script.index("function svgElement("):script.index("function rebuild(")]
+        harness = r"""
+const assert = require('node:assert/strict');
+const element = tag => ({
+  tag, style:{}, dataset:{}, attrs:{}, events:{}, children:[],
+  classList:{toggle(){}, add(){}, remove(){}},
+  setAttribute(k, v){this.attrs[k]=String(v);},
+  removeAttribute(k){delete this.attrs[k];},
+  addEventListener(k, cb){this.events[k]=cb;},
+  appendChild(e){this.children.push(e);},
+  querySelectorAll(){return [];},
+});
+const document = {createElement:element, createElementNS:(ns, tag)=>element(tag)};
+const sent = [];
+const send = (...args) => {sent.push(args); return Promise.resolve(true);};
+const gauge = {type:'Gauge', id:'g', label:'温度', value:5, min:-10, max:20, decimals:2, unit:'℃'};
+const g = renderNode(gauge);
+const arc = g.children[1].children[1];
+assert.equal(g.attrs['aria-valuetext'], '5.00 ℃');
+assert.equal(arc.attrs['stroke-dasharray'], '50 100');
+updateTree({...gauge, value:-10});
+assert.equal(arc.style.display, 'none');
+updateTree({...gauge, value:20, unit:'V', decimals:0});
+assert.equal(arc.attrs['stroke-dasharray'], '100 100');
+assert.equal(g.attrs['aria-valuetext'], '20 V');
+const line = {...gauge, type:'Sparkline', id:'s', points:[-10,5,20]};
+const spark = renderNode(line).children[1];
+const path = spark.children[2];
+assert.match(path.attrs.d, /M2.00 68.00 L120.00 36.00 L238.00 4.00/);
+updateTree({...line, points:[5]});
+assert.ok(!/NaN|Infinity/.test(path.attrs.d));
+updateTree({...line, points:[]});
+assert.equal(path.attrs.d, '');
+assert.equal(spark.children[1].attrs.d, '');
+const spin = {type:'DoubleSpinBox', id:'spin', value:0.5, decimals:2, visible:false};
+const layout = {id:'form', kind:'layout', type:'form', children:[{title:'读数', node:spin}]};
+const row = renderNode(layout).children[0];
+assert.equal(row.style.display, 'none');
+updateTree({...spin, visible:true, label:'速度', prefix:'v', suffix:'km/h'});
+assert.equal(row.style.display, '');
+const box = row.children[1];
+assert.equal(box._title.textContent, '速度');
+assert.equal(box.children[1].children[0].textContent, 'v');
+assert.equal(box.children[1].children[1].value, '0.50');
+assert.equal(box.children[1].children[2].textContent, 'km/h');
+for (const type of ['LineEdit','TextEdit']) {
+  const text = {type, id:type, text:'old'};
+  const [input, confirm] = renderNode(text).children[1].children;
+  input.value = 'new'; input.events.input();
+  updateTree(text);
+  confirm.events.click();
+  assert.deepEqual(sent.at(-1), [type,'set_text','new']);
+  updateTree({...text, readOnly:true});
+  assert.equal(confirm.hidden, true);
+  assert.equal(input.value, 'old');
+}
+"""
+        proc = subprocess.run(["node", "-"], input=code + harness, capture_output=True,
+                              encoding="utf8", timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     @unittest.skipUnless(shutil.which("node"), "Node.js required for web rendering tests")
     def test_live_client_updates_without_rebuilding(self):
         a = self.app

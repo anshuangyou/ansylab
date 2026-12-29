@@ -15,6 +15,72 @@ class WidgetStoreTest {
         return id
     }
 
+    @Test fun pausedPlotRespectsNewTimeAndPointLimits() {
+        val id = add("root", "plot")
+        val m = store.find(id)!!
+        for (i in 0..6) {
+            m.plotData.addLast(floatArrayOf(i.toFloat()))
+            m.plotTimes.addLast(i * 1000L)
+        }
+        store.setFloatProp(id, "plotWindow", 3.0)
+        assertEquals(listOf(3f, 4f, 5f, 6f), store.plotSnapshot(id).map { it.first() })
+        store.setIntProp(id, "plotPoints", 2)
+        assertEquals(listOf(5f, 6f), store.plotSnapshot(id).map { it.first() })
+    }
+
+    @Test fun metersKeepFiniteBoundedSamplesAndAllowRepeats() {
+        val id = add("root", "sparkline")
+        store.setRange(id, -30.0, 50.0, 1.0)
+        repeat(100) { store.setValueLive(id, it - 40.0) }
+        store.setValueLive(id, Double.NaN)
+        val values = store.sparklinePoints(id)
+        assertEquals(60, values.size)
+        assertEquals(0.0, values.first(), 0.0)
+        assertEquals(50.0, values[58], 0.0)
+        assertEquals(50.0, values[59], 0.0)
+        store.clearPlot(id)
+        assertTrue(store.sparklinePoints(id).isEmpty())
+        assertEquals(50.0, store.value(id), 0.0)
+        val gauge = add("root", "gauge")
+        store.setRange(gauge, -20.0, 80.0, 1.0)
+        store.setValueLive(gauge, -50.0)
+        assertEquals(-20.0, store.value(gauge), 0.0)
+        assertEquals(.25f, meterFraction(5.0, -20.0, 80.0), .00001f)
+        assertEquals(0f, meterFraction(Double.NaN, -20.0, 80.0), .00001f)
+        assertEquals(1f, meterFraction(500.0, -20.0, 80.0), .00001f)
+    }
+
+    @Test fun lateSubmitCannotOverwriteHiddenFieldAndLengthDoesNotSplitSurrogates() {
+        val id = add("root", "text_field")
+        store.setText(id, "中\uD83D\uDE00A")
+        store.setIntProp(id, "maxLength", 2)
+        assertEquals("中", store.textValue(id))
+        store.submitText(id, "ABC")
+        assertTrue(store.takeSubmit(id))
+        assertEquals("AB", store.textValue(id))
+        store.setVisible(id, false)
+        store.submitText(id, "late")
+        assertFalse(store.takeSubmit(id))
+        assertEquals("AB", store.textValue(id))
+    }
+
+    @Test fun readOnlyClearsPendingConfirmAndRejectsLocalEdits() {
+        for (type in listOf("text_input", "text_field")) {
+            val id = add("root", type)
+            store.setInputText(id, "ok")
+            store.markSubmitted(id)
+            store.setBoolProp(id, "readOnly", true)
+            assertFalse(store.takeSubmit(id))
+            store.setInputText(id, "ignored")
+            store.submitText(id, "ignored")
+            store.markSubmitted(id)
+            assertEquals("ok", store.textValue(id))
+            assertFalse(store.takeSubmit(id))
+            store.setText(id, "script")
+            assertEquals("script", store.textValue(id))
+        }
+    }
+
     @Test fun movingOffPageCancelsMotionAndPendingInput() {
         for (type in listOf("tabs", "stacked", "stack")) {
             val tabs = add("root", type)

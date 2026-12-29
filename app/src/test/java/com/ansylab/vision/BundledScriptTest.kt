@@ -42,6 +42,48 @@ class BundledScriptTest {
         assertFalse(entry.exists())
     }
 
+    @Test fun sensorRetainsTheOriginalImuBackupAndRespectsDeletion() {
+        val apps = tmp.newFolder("apps")
+        assertFalse(BundledScript.imuWasRemoved(apps, emptySet()))
+        assertTrue(BundledScript.imuWasRemoved(apps, setOf("imu")))
+        val imu = File(apps, "imu").apply { mkdir() }
+        val entry = File(imu, "main.py").apply { writeText("v1") }
+        val icon = File(imu, "icon.png").apply { writeText("icon") }
+        assertFalse(BundledScript.imuWasRemoved(apps, setOf("imu")))
+        val known = BundledScript.refresh(entry, entry.readBytes(), null)!!
+        assertTrue(BundledScript.archiveOriginalImu(apps, known, icon.readBytes()))
+        assertFalse(imu.exists())
+        val backup = File(tmp.root, ".demo-backup/imu")
+        assertEquals("v1", File(backup, "main.py").readText())
+        assertEquals("icon", File(backup, "icon.png").readText())
+        assertTrue(imu.mkdir())
+        entry.writeText("v1")
+        icon.writeText("icon")
+        assertFalse(BundledScript.archiveOriginalImu(apps, known, icon.readBytes()))
+        assertTrue(entry.exists())
+    }
+
+    @Test fun sensorNeverArchivesAnImportedOrEditedImuOrExtraFiles() {
+        val apps = tmp.newFolder("apps")
+        val imu = File(apps, "imu").apply { mkdir() }
+        val entry = File(imu, "main.py").apply { writeText("v1") }
+        val icon = File(imu, "icon.png").apply { writeText("icon") }
+        val known = BundledScript.refresh(entry, entry.readBytes(), null)!!
+        fun archive(hash: String = known) = BundledScript.archiveOriginalImu(apps, hash, "icon".toByteArray())
+        assertFalse(archive("imported"))
+        assertFalse(archive(""))
+        entry.writeText("my script")
+        assertFalse(archive())
+        entry.writeText("v1")
+        icon.writeText("mine")
+        assertFalse(archive())
+        icon.writeText("icon")
+        val extra = File(imu, "my.py").apply { writeText("extra") }
+        assertFalse(archive())
+        assertEquals("extra", extra.readText())
+        assertEquals("v1", entry.readText())
+    }
+
     @Test fun interruptedModelRepairCanRetryAndNeverReplacesFiles() {
         val folder = tmp.newFolder("yolo")
         val entry = File(folder, "main.py").apply { writeText("v1") }

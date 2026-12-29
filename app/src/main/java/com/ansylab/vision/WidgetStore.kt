@@ -46,6 +46,8 @@ object WidgetStore {
     const val TYPE_SPINBOX = "spinbox"
     const val TYPE_DIAL = "dial"
     const val TYPE_LCD = "lcd"
+    const val TYPE_GAUGE = "gauge"
+    const val TYPE_SPARKLINE = "sparkline"
     const val TYPE_LIST = "list"
     const val TYPE_TABLE = "table"
 
@@ -196,6 +198,8 @@ object WidgetStore {
         val plotData = java.util.ArrayDeque<FloatArray>()
         /** 与 plotData 对应的时间戳（毫秒），用于时间窗口。 */
         val plotTimes = java.util.ArrayDeque<Long>()
+        // 原生和网页共用同一份历史。每次 setValue 记录一点，包括连续相同的读数。
+        val samples = if (type == TYPE_SPARKLINE) java.util.ArrayDeque<Double>(60) else null
 
         @Volatile var clicked: Boolean = false
         @Volatile var submitted: Boolean = false
@@ -596,11 +600,19 @@ object WidgetStore {
 
     // ------------------------------------------------------------ 控件属性（脚本侧，带通知）
 
+    // 与 Android LengthFilter 和网页 maxlength 一致，以 UTF-16 长度计，不截断代理对。
+    private fun boundedText(m: Model, text: String): String {
+        val end = m.maxLength
+        if (m.type != TYPE_TEXT_FIELD || end <= 0 || text.length <= end) return text
+        return text.substring(0, if (text[end - 1].isHighSurrogate()) end - 1 else end)
+    }
+
     fun setText(id: String, text: String) {
         val m = find(id) ?: return
         synchronized(lock) {
-            if (m.text == text) return
-            m.text = text
+            val value = boundedText(m, text)
+            if (m.text == value) return
+            m.text = value
         }
         liveChanged(id)
     }
@@ -615,26 +627,37 @@ object WidgetStore {
     }
 
     fun setValueLive(id: String, v: Double) {
+        if (!v.isFinite()) return
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
             m.number = clampFor(m, v)
+            m.samples?.let {
+                if (it.size >= 60) it.removeFirst()
+                it.addLast(m.number)
+            }
         }
         liveChanged(id)
     }
 
+    fun sparklinePoints(id: String): DoubleArray = synchronized(lock) {
+        (nodes[id] as? Model)?.samples?.toDoubleArray() ?: DoubleArray(0)
+    }
+
     private fun clampFor(m: Model, v: Double): Double {
         val clampable = m.type == TYPE_SLIDER || m.type == TYPE_PROGRESS ||
+            m.type == TYPE_GAUGE || m.type == TYPE_SPARKLINE ||
             m.type == TYPE_SPINBOX || m.type == TYPE_DIAL
         if (!clampable || !v.isFinite()) return v
         return v.coerceIn(m.min, m.max)
     }
 
     fun setRange(id: String, min: Double, max: Double, step: Double) {
+        if (!min.isFinite() || !max.isFinite() || !(max - min).isFinite()) return
         val m = find(id) ?: return
         synchronized(lock) {
             m.min = min
             m.max = if (max > min) max else min + 1e-6
-            m.step = if (step > 0) step else 1.0
+            m.step = if (step.isFinite() && step > 0) step else 1.0
             m.number = clampFor(m, m.number)
         }
         liveChanged(id)
@@ -681,7 +704,7 @@ object WidgetStore {
         synchronized(lock) {
             when (key) {
                 "orientation" -> { if (m.orientation == value) return; m.orientation = value; if (m.type == TYPE_SPLITTER) structural = true }
-                "decimals" -> m.decimals = value
+                "decimals" -> m.decimals = value.coerceIn(-1, 15)
                 "digits" -> m.digits = value.coerceIn(1, 12)
                 "align" -> m.align = value.coerceIn(0, 2)
                 "maxHeight" -> m.maxHeightDp = if (value >= 0) value else m.maxHeightDp
@@ -691,7 +714,10 @@ object WidgetStore {
                 "maxHeightPx" -> m.maxHeight = value
                 "plotPoints" -> m.plotMax = if (value > 1) value else 200
                 "plotChannels" -> m.plotChannels = value.coerceIn(1, 5)
-                "maxLength" -> m.maxLength = value.coerceAtLeast(0)
+                "maxLength" -> {
+                    m.maxLength = value.coerceAtLeast(0)
+                    m.text = boundedText(m, m.text)
+                }
                 "echoMode" -> m.echoMode = value.coerceIn(0, 3)
                 "digitMode" -> m.digitMode = if (value == 2 || value == 8 || value == 16) value else 10
                 "videoScale" -> m.videoScale = value.coerceIn(0, 2)
@@ -778,7 +804,11 @@ object WidgetStore {
                     if (!value) m.flag = false
                     if (value && m.type == TYPE_GROUPBOX && !m.flag) clearInputLocked(m)
                 }
-                "readOnly" -> { if (m.readOnly == value) return; m.readOnly = value }
+                "readOnly" -> {
+                    if (m.readOnly == value) return
+                    m.readOnly = value
+                    if (value) m.submitted = false
+                }
                 "inverted" -> { if (m.inverted == value) return; m.inverted = value }
                 "wrapping" -> { if (m.wrapping == value) return; m.wrapping = value }
                 "notches" -> { if (m.notches == value) return; m.notches = value }
@@ -805,11 +835,24 @@ object WidgetStore {
     fun setInputText(id: String, text: String) {
         val m = find(id) ?: return
         synchronized(lock) {
-            if (!acceptsInputLocked(m)) return
-            if (m.text == text) return
-            m.text = text
+            if (m.readOnly || !acceptsInputLocked(m)) return
+            val value = boundedText(m, text)
+            if (m.text == value) return
+            m.text = value
         }
         bump()
+    }
+
+    /** 在同一个锁内复核页面状态、保存用户输入、提交，避免切页后收到旧文本。 */
+    fun submitText(id: String, text: String) {
+        synchronized(lock) {
+            val m = nodes[id] as? Model ?: return
+            if (m.readOnly || !acceptsInputLocked(m)) return
+            if (m.type != TYPE_TEXT_FIELD && m.type != TYPE_TEXT_INPUT) return
+            m.text = boundedText(m, text)
+            m.submitted = true
+        }
+        liveChanged(id)
     }
 
     /** 界面里选了某一项（下拉/单选/列表通用）。 */
@@ -909,6 +952,7 @@ object WidgetStore {
 
     fun clearPlot(id: String) {
         val m = find(id) ?: return
+        synchronized(lock) { m.samples?.clear() }
         synchronized(m) {
             m.plotData.clear()
             m.plotTimes.clear()
@@ -918,7 +962,20 @@ object WidgetStore {
 
     fun plotSnapshot(id: String): List<FloatArray> {
         val m = find(id) ?: return emptyList()
-        synchronized(m) { return m.plotData.toList() }
+        synchronized(m) {
+            // setWindow / setPoints 后即使暂停采集，也应立刻按新范围显示。
+            var skip = (m.plotData.size - m.plotMax).coerceAtLeast(0)
+            if (m.plotWindowSec > 0 && m.plotTimes.isNotEmpty()) {
+                val cutoff = m.plotTimes.last - (m.plotWindowSec * 1000).toLong()
+                var expired = 0
+                for (t in m.plotTimes) {
+                    if (t >= cutoff) break
+                    expired++
+                }
+                skip = maxOf(skip, expired)
+            }
+            return m.plotData.drop(skip)
+        }
     }
 
     // ------------------------------------------------------------ 可见 / 可用 / 标签
@@ -951,6 +1008,7 @@ object WidgetStore {
     }
 
     fun setProgress(id: String, value: Double, indeterminate: Boolean? = null) {
+        if (!value.isFinite()) return
         val m = find(id) ?: return
         m.number = clampFor(m, value)
         if (indeterminate != null) m.indeterminate = indeterminate
@@ -1030,6 +1088,7 @@ object WidgetStore {
     // ------------------------------------------------------------ 界面 → 状态
 
     fun setNumber(id: String, v: Double) {
+        if (!v.isFinite()) return
         val m = find(id) ?: return
         synchronized(lock) {
             if (!acceptsInputLocked(m)) return
@@ -1070,7 +1129,7 @@ object WidgetStore {
     fun markSubmitted(id: String) {
         synchronized(lock) {
             val m = nodes[id] as? Model ?: return
-            if (acceptsInputLocked(m)) m.submitted = true
+            if (!m.readOnly && acceptsInputLocked(m)) m.submitted = true
         }
     }
 

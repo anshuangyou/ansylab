@@ -21,6 +21,8 @@ import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.TableLayout
+import android.widget.TableRow
 import androidx.appcompat.content.res.AppCompatResources
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
@@ -66,6 +68,7 @@ object WidgetViews {
     private val EXPANDING_TYPES = setOf(
         WidgetStore.TYPE_SLIDER, WidgetStore.TYPE_PROGRESS, WidgetStore.TYPE_TEXT_FIELD,
         WidgetStore.TYPE_TEXT_INPUT, WidgetStore.TYPE_TEXT_OUTPUT, WidgetStore.TYPE_COMBO,
+        WidgetStore.TYPE_GAUGE, WidgetStore.TYPE_SPARKLINE,
         WidgetStore.TYPE_PLOT, WidgetStore.TYPE_IMAGE, WidgetStore.TYPE_DISPLAY,
         WidgetStore.TYPE_LIST, WidgetStore.TYPE_TABLE, WidgetStore.TYPE_SPINBOX,
         WidgetStore.TYPE_SCROLLAREA, WidgetStore.TYPE_PAGE, WidgetStore.TYPE_GROUPBOX,
@@ -85,10 +88,10 @@ object WidgetViews {
         return ContextCompat.getDrawable(ctx, tv.resourceId)
     }
 
-    private fun card(ctx: Context): LinearLayout = LinearLayout(ctx).apply {
+    private fun section(ctx: Context): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
-        setPadding(dp(ctx, 14f), dp(ctx, 10f), dp(ctx, 14f), dp(ctx, 10f))
+        // 布局、分组与只读数据显示在同一平面，仅可编辑区和按钮保留底色。
+        setPadding(0, dp(ctx, 3f), 0, dp(ctx, 3f))
     }
 
     private fun caption(ctx: Context, text: String): TextView = TextView(ctx).apply {
@@ -124,7 +127,7 @@ object WidgetViews {
         }
         val root = WidgetStore.findLayout(WidgetStore.ROOT_ID) ?: return container
         host.registerView(WidgetStore.ROOT_ID, container)
-        applyLayoutMargins(ctx, root, container, defaultPad = 10)
+        applyLayoutMargins(ctx, root, container, defaultPad = 16)
         val spacingPx = dpI(ctx, if (root.spacingDp >= 0) root.spacingDp else 6)
         var index = 0
         for (c in WidgetStore.childrenOf(root.id)) {
@@ -295,6 +298,8 @@ object WidgetViews {
         return grid
     }
 
+    private class FormRow(ctx: Context) : LinearLayout(ctx)
+
     private fun formLayout(ctx: Context, layout: WidgetStore.LayoutModel, host: Host): LinearLayout {
         val form = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         applyLayoutMargins(ctx, layout, form)
@@ -303,9 +308,10 @@ object WidgetViews {
         for (c in WidgetStore.childrenOf(layout.id)) {
             if (c.kind == WidgetStore.KIND_SPACER) continue
             val view = renderChildView(ctx, c, host) ?: continue
-            val row = LinearLayout(ctx).apply {
+            val row = FormRow(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                visibility = view.visibility
             }
             val hasLabel = c.title.isNotEmpty()
             if (hasLabel) {
@@ -315,6 +321,7 @@ object WidgetViews {
                     setTextColor(ctx.getColor(R.color.ink_secondary))
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = dp(ctx, 112f)
                     minWidth = dp(ctx, 72f)
                 }
                 val lp = LinearLayout.LayoutParams(
@@ -392,7 +399,9 @@ object WidgetViews {
     fun applyEnabledTree(host: Host, node: WidgetStore.Node) {
         val view = host.viewOf(node.id) ?: return
         val en = effectiveEnabled(node)
-        view.alpha = if (en) 1f else 0.4f
+        // 只在叶节点降亮度，避免多层父控件透明度相乘。
+        view.alpha = if (en || node is WidgetStore.LayoutModel ||
+            WidgetStore.isContainerType(node.type)) 1f else 0.48f
         setEnabledDeep(view, en)
         if (node is WidgetStore.LayoutModel || (node is WidgetStore.Model && WidgetStore.isContainerType(node.type))) {
             for (c in WidgetStore.childrenOf(node.id)) {
@@ -407,12 +416,14 @@ object WidgetViews {
         val v = host.viewOf(m.id) ?: return
         val hiddenByStack = v.tag == TAG_STACK_HIDDEN
         v.visibility = if (m.visible && !hiddenByStack) View.VISIBLE else View.GONE
+        (v.parent as? FormRow)?.visibility = v.visibility
         val curTip = v.tooltipText?.toString() ?: ""
         if (curTip != m.tooltip) v.tooltipText = m.tooltip.takeIf { it.isNotEmpty() }
         val minW = if (m.minWidth > 0) dpI(ctx, m.minWidth) else 0
         val minH = when {
             m.minHeight > 0 -> dpI(ctx, m.minHeight)
-            m.type == WidgetStore.TYPE_TOGGLE -> dp(ctx, 48f)
+            m.type == WidgetStore.TYPE_TOGGLE || m.type == WidgetStore.TYPE_BUTTON ||
+                m.type == WidgetStore.TYPE_CHECKBOX || m.type == WidgetStore.TYPE_RADIO -> dp(ctx, 48f)
             m.type == WidgetStore.TYPE_DISPLAY -> dp(ctx, 120f)
             m.type == WidgetStore.TYPE_DIVIDER -> dp(ctx, 1f)
             else -> 0
@@ -457,6 +468,7 @@ object WidgetViews {
                 WidgetStore.TYPE_PROGRESS -> renderProgress(ctx, m, host)
                 WidgetStore.TYPE_SPINBOX -> renderSpinBox(ctx, m, host)
                 WidgetStore.TYPE_DIAL -> renderDial(ctx, m, host)
+                WidgetStore.TYPE_GAUGE, WidgetStore.TYPE_SPARKLINE -> renderMeter(ctx, m, host)
                 WidgetStore.TYPE_LCD -> renderLcd(ctx, m, host)
                 WidgetStore.TYPE_LIST -> renderList(ctx, m, host)
                 WidgetStore.TYPE_TABLE -> renderTable(ctx, m, host)
@@ -478,7 +490,7 @@ object WidgetViews {
         // Label 既可以显示文字，也可以用 setPixmap() 显示图片（PyQt 风格）
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 4f), dp(ctx, 2f), dp(ctx, 4f), dp(ctx, 2f))
+            setPadding(0, dp(ctx, 2f), 0, dp(ctx, 2f))
         }
         val tv = TextView(ctx).apply {
             text = m.text
@@ -530,7 +542,8 @@ object WidgetViews {
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(ctx, 4f), dp(ctx, 8f), dp(ctx, 4f), dp(ctx, 2f))
+            isAccessibilityHeading = true
+            setPadding(0, dp(ctx, 10f), 0, dp(ctx, 2f))
         }
         fun apply() {
             tv.text = m.text
@@ -553,7 +566,7 @@ object WidgetViews {
     private fun renderButton(ctx: Context, m: WidgetStore.Model, host: Host): View {
         val checkedBg = android.graphics.drawable.GradientDrawable().apply {
             cornerRadius = dp(ctx, 10f).toFloat()
-            setColor(ctx.getColor(R.color.ink))
+            setColor(ctx.getColor(R.color.widget_accent))
         }
         val tv = TextView(ctx).apply {
             text = m.text
@@ -582,10 +595,10 @@ object WidgetViews {
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
+            foreground = selectableForeground(ctx)
             isClickable = true
             isFocusable = true
-            setPadding(dp(ctx, 14f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
+            setPadding(0, dp(ctx, 4f), 0, dp(ctx, 4f))
             minimumHeight = dp(ctx, 48f)
         }
         val label = TextView(ctx).apply {
@@ -687,7 +700,7 @@ object WidgetViews {
     }
 
     private fun renderSlider(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val head = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -742,7 +755,7 @@ object WidgetViews {
     }
 
     private fun renderProgress(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val head = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -754,6 +767,8 @@ object WidgetViews {
         root.addView(head)
         val bar = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = PROGRESS_SCALE
+            progressTintList = android.content.res.ColorStateList.valueOf(ctx.getColor(R.color.widget_accent))
+            indeterminateTintList = progressTintList
             isIndeterminate = m.indeterminate
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 8f)
@@ -765,8 +780,8 @@ object WidgetViews {
             return if (span > 0) ((m.number - m.min) / span).coerceIn(0.0, 1.0) else 0.0
         }
         fun text(): String {
-            if (m.indeterminate) return "进行中"
             if (!m.progressTextVisible) return ""
+            if (m.indeterminate) return "进行中"
             val pct = fraction() * 100.0
             return m.progressFormat
                 .replace("%p", "%.0f".format(pct))
@@ -790,7 +805,7 @@ object WidgetViews {
     }
 
     private fun renderSpinBox(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val row = LinearLayout(ctx).apply {
@@ -805,7 +820,7 @@ object WidgetViews {
         val edit = EditText(ctx).apply {
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 15f
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_input)
             setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
             gravity = Gravity.CENTER
             isSingleLine = true
@@ -818,7 +833,20 @@ object WidgetViews {
         }
         fun fmt(v: Double): String {
             val d = m.decimals
-            return if (d >= 0) "%.${d}f".format(v) else "%.0f".format(v)
+            val pattern = if (d >= 0) "%." + d + "f" else "%.0f"
+            return String.format(java.util.Locale.ROOT, pattern, v)
+        }
+        var formatting = false
+        fun refreshEdit(v: Double) {
+            val formatted = fmt(v)
+            if (edit.text.toString() == formatted) return
+            formatting = true
+            try {
+                edit.setText(formatted)
+                edit.setSelection(edit.text.length)
+            } finally {
+                formatting = false
+            }
         }
         fun setValueFrom(v: Double, writeEdit: Boolean) {
             val clamped = v.coerceIn(m.min, m.max)
@@ -826,10 +854,7 @@ object WidgetViews {
             val snapped = if (span > 0) m.min + ((clamped - m.min) / span).let { kotlin.math.round(it) } * span else clamped
             val safe = snapped.coerceIn(m.min, m.max)
             WidgetStore.setNumber(m.id, safe)
-            if (writeEdit) {
-                edit.setText(fmt(safe))
-                edit.setSelection(edit.text.length)
-            }
+            if (writeEdit) refreshEdit(safe)
         }
         val minus = TextView(ctx).apply {
             text = "−"
@@ -873,15 +898,19 @@ object WidgetViews {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
             override fun afterTextChanged(s: android.text.Editable?) {
+                if (formatting) return
                 val txt = s?.toString()?.trim() ?: return
                 if (txt.isEmpty() || txt == "-" || txt == ".") return
-                val v = txt.toDoubleOrNull() ?: return
+                val v = txt.replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() } ?: return
                 if (v != WidgetStore.value(m.id)) {
                     val clamped = v.coerceIn(m.min, m.max)
                     WidgetStore.setNumber(m.id, clamped)
                 }
             }
         })
+        edit.setOnFocusChangeListener { _, focused ->
+            if (!focused) refreshEdit(WidgetStore.value(m.id))
+        }
         fun apply() {
             title.text = m.label
             title.visibility = if (m.label.isEmpty()) View.GONE else View.VISIBLE
@@ -889,8 +918,7 @@ object WidgetViews {
             prefixTv.visibility = if (m.prefix.isEmpty()) View.GONE else View.VISIBLE
             suffixTv.text = m.suffix
             suffixTv.visibility = if (m.suffix.isEmpty()) View.GONE else View.VISIBLE
-            val txt = fmt(WidgetStore.value(m.id))
-            if (!edit.isFocused && edit.text.toString() != txt) edit.setText(txt)
+            if (!edit.isFocused) refreshEdit(WidgetStore.value(m.id))
             applyCommon(ctx, host, m)
         }
         host.live(m.id) { apply() }
@@ -899,7 +927,7 @@ object WidgetViews {
     }
 
     private fun renderDial(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val head = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -942,17 +970,35 @@ object WidgetViews {
         return root
     }
 
+    private fun renderMeter(ctx: Context, m: WidgetStore.Model, host: Host): View {
+        val root = section(ctx)
+        val title = caption(ctx, m.label).apply { gravity = Gravity.CENTER }
+        val meter = MeterView(ctx)
+        root.addView(title)
+        root.addView(meter, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        fun update() {
+            title.text = m.label
+            title.visibility = if (m.label.isEmpty()) View.GONE else View.VISIBLE
+            meter.refresh(m)
+            applyCommon(ctx, host, m)
+        }
+        host.live(m.id) { update() }
+        update()
+        return root
+    }
+
     private fun renderLcd(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val tv = TextView(ctx).apply {
             typeface = Typeface.MONOSPACE
             textSize = 28f
-            setTextColor(ctx.getColor(R.color.ink))
             gravity = Gravity.CENTER
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_clickable_row)
-            setPadding(dp(ctx, 8f), dp(ctx, 8f), dp(ctx, 8f), dp(ctx, 8f))
+            setTextColor(ctx.getColor(R.color.widget_accent))
+            setPadding(dp(ctx, 4f), dp(ctx, 4f), dp(ctx, 4f), dp(ctx, 4f))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(ctx, 6f) }
@@ -985,7 +1031,7 @@ object WidgetViews {
     // ------------------------------------------------------------ 文本输入
 
     private fun renderLineEdit(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val row = LinearLayout(ctx).apply {
@@ -1001,11 +1047,11 @@ object WidgetViews {
             setSelection(text.length)
             setTextColor(ctx.getColor(R.color.ink))
             textSize = 14f
-            background = null
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_input)
             isSingleLine = true
             hint = m.placeholder.ifEmpty { "输入内容" }
             setHintTextColor(ctx.getColor(R.color.ink_disabled))
-            setPadding(dp(ctx, 2f), dp(ctx, 8f), dp(ctx, 2f), dp(ctx, 8f))
+            setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
@@ -1055,11 +1101,12 @@ object WidgetViews {
                 edit.filters = if (m.maxLength > 0) arrayOf(android.text.InputFilter.LengthFilter(m.maxLength)) else emptyArray()
             }
             val editable = !m.readOnly
+            confirm.visibility = if (editable) View.VISIBLE else View.GONE
             edit.isFocusable = editable
             edit.isFocusableInTouchMode = editable
             edit.isCursorVisible = editable
             val t = m.text
-            if (edit.text.toString() != t && (!edit.isFocused || t.isEmpty())) {
+            if (edit.text.toString() != t) {
                 edit.setText(t)
                 edit.setSelection(edit.text.length)
             }
@@ -1071,7 +1118,7 @@ object WidgetViews {
     }
 
     private fun renderTextEdit(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val edit = EditText(ctx).apply {
@@ -1081,7 +1128,7 @@ object WidgetViews {
             textSize = 14f
             hint = m.placeholder.ifEmpty { "多行输入" }
             setHintTextColor(ctx.getColor(R.color.ink_disabled))
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
+            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_input)
             setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -1106,7 +1153,7 @@ object WidgetViews {
             gravity = Gravity.CENTER
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = dp(ctx, 10f).toFloat()
-                setColor(ctx.getColor(R.color.ink))
+                setColor(ctx.getColor(R.color.widget_accent))
             }
             isClickable = true
             isFocusable = false
@@ -1126,11 +1173,12 @@ object WidgetViews {
             val lp = edit.layoutParams as LinearLayout.LayoutParams
             if (lp.height != targetH) { lp.height = targetH; edit.layoutParams = lp; edit.isVerticalScrollBarEnabled = m.maxHeightDp > 0 }
             val editable = !m.readOnly
+            confirm.visibility = if (editable) View.VISIBLE else View.GONE
             edit.isFocusable = editable
             edit.isFocusableInTouchMode = editable
             edit.isCursorVisible = editable
             val t = m.text
-            if (edit.text.toString() != t && (!edit.isFocused || t.isEmpty())) {
+            if (edit.text.toString() != t) {
                 edit.setText(t)
                 edit.setSelection(edit.text.length)
             }
@@ -1142,7 +1190,7 @@ object WidgetViews {
     }
 
     private fun renderTextBrowser(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val scroll = ScrollView(ctx).apply {
@@ -1184,7 +1232,7 @@ object WidgetViews {
     }
 
     private fun renderCombo(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val row = LinearLayout(ctx).apply {
@@ -1244,7 +1292,7 @@ object WidgetViews {
     // ------------------------------------------------------------ 列表 / 表格
 
     private fun renderList(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val scroll = ScrollView(ctx).apply {
@@ -1270,7 +1318,8 @@ object WidgetViews {
                     foreground = selectableForeground(ctx)
                     setTextColor(ctx.getColor(if (i == current) R.color.ink else R.color.ink_secondary))
                     setTypeface(typeface, if (i == current) Typeface.BOLD else Typeface.NORMAL)
-                    background = if (i == current) AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row) else null
+                    isSelected = i == current
+                    if (isSelected) setBackgroundColor(ctx.getColor(R.color.widget_selected))
                 }
                 tv.setOnClickListener {
                     WidgetStore.setComboIndex(m.id, i)
@@ -1305,7 +1354,7 @@ object WidgetViews {
     }
 
     private fun renderTable(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val hScroll = HorizontalScrollView(ctx).apply {
@@ -1314,7 +1363,8 @@ object WidgetViews {
             ).apply { topMargin = dp(ctx, 4f) }
         }
         val vScroll = ScrollView(ctx)
-        val grid = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val grid = TableLayout(ctx).apply { isStretchAllColumns = true }
+        hScroll.isFillViewport = true
         vScroll.addView(grid)
         hScroll.addView(vScroll)
         root.addView(hScroll)
@@ -1328,14 +1378,14 @@ object WidgetViews {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(ctx, 8f), dp(ctx, 7f), dp(ctx, 8f), dp(ctx, 7f))
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
+            if (header) setBackgroundColor(ctx.getColor(R.color.widget_fill))
         }
         fun rebuild() {
             grid.removeAllViews()
             val cols = m.tableCols
             if (cols <= 0) return
             if (m.tableHeader.isNotEmpty()) {
-                val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                val row = TableRow(ctx)
                 for (c in 0 until cols) {
                     row.addView(cellView(m.tableHeader.getOrElse(c) { "" }, true))
                 }
@@ -1344,7 +1394,8 @@ object WidgetViews {
             val cellsAll = WidgetStore.tableCellsOf(m.id)
             for (r in 0 until m.tableRows) {
                 val cells = cellsAll.getOrNull(r)
-                val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                val row = TableRow(ctx)
+                if (r % 2 == 1) row.setBackgroundColor(ctx.getColor(R.color.surface))
                 for (c in 0 until cols) {
                     row.addView(cellView(cells?.getOrNull(c) ?: "", false))
                 }
@@ -1369,10 +1420,11 @@ object WidgetViews {
     // ------------------------------------------------------------ 图表 / 图片 / 视频
 
     private fun renderPlot(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val pv = PlotView(ctx).apply {
+            bind(m)
             minimumHeight = dp(ctx, 150f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 160f)
@@ -1382,20 +1434,25 @@ object WidgetViews {
         fun apply() {
             title.text = m.label
             title.visibility = if (m.label.isEmpty()) View.GONE else View.VISIBLE
-            pv.setData(
-                WidgetStore.plotSnapshot(m.id), m.plotChannels, m.plotMax,
-                m.plotYMin, m.plotYMax, m.plotWindowSec,
-                WidgetStore.plotTimes(m.id)
-            )
+            pv.invalidate()
             applyCommon(ctx, host, m)
         }
-        host.live(m.id) { apply() }
+        var pending = false
+        host.live(m.id) {
+            if (!pending) {
+                pending = true
+                root.postOnAnimation {
+                    pending = false
+                    if (host.viewOf(m.id) === root) apply()
+                }
+            }
+        }
         apply()
         return root
     }
 
     private fun renderImage(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val iv = ImageView(ctx).apply {
@@ -1462,7 +1519,7 @@ object WidgetViews {
     // ------------------------------------------------------------ 摇杆
 
     private fun renderJoystick(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val root = card(ctx)
+        val root = section(ctx)
         val title = caption(ctx, m.label)
         root.addView(title)
         val valueTv = smallValue(ctx, "")
@@ -1532,8 +1589,7 @@ object WidgetViews {
     private fun renderGroupBox(ctx: Context, m: WidgetStore.Model, host: Host): View {
         val box = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
-            setPadding(dp(ctx, 12f), dp(ctx, 10f), dp(ctx, 12f), dp(ctx, 12f))
+            setPadding(0, dp(ctx, 8f), 0, dp(ctx, 4f))
         }
         val head = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1546,7 +1602,8 @@ object WidgetViews {
         }
         val title = TextView(ctx).apply {
             text = m.text
-            textSize = 14f
+            textSize = 15f
+            isAccessibilityHeading = true
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ctx.getColor(R.color.ink))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1563,7 +1620,7 @@ object WidgetViews {
         }
         fun apply() {
             title.text = m.text
-            title.visibility = if (m.text.isEmpty() && !m.checkable) View.GONE else View.VISIBLE
+            head.visibility = if (m.text.isEmpty() && !m.checkable) View.GONE else View.VISIBLE
             cb.visibility = if (m.checkable) View.VISIBLE else View.GONE
             if (cb.isChecked != m.flag) cb.isChecked = m.flag
             head.isClickable = m.checkable
@@ -1582,7 +1639,15 @@ object WidgetViews {
     }
 
     private fun renderScrollArea(ctx: Context, m: WidgetStore.Model, host: Host): View {
-        val outer = ScrollView(ctx).apply {
+        val outer = object : ScrollView(ctx) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val bounded = m.maxHeightDp > 0 && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.EXACTLY
+                val spec = if (bounded) MeasureSpec.makeMeasureSpec(
+                    resolveSize(dpI(ctx, m.maxHeightDp), heightMeasureSpec), MeasureSpec.EXACTLY
+                ) else heightMeasureSpec
+                super.onMeasure(widthMeasureSpec, spec)
+            }
+        }.apply {
             isVerticalScrollBarEnabled = true
             isFillViewport = false
         }
@@ -1602,13 +1667,14 @@ object WidgetViews {
     private fun renderTabs(ctx: Context, m: WidgetStore.Model, host: Host): View {
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_row)
-            setPadding(dp(ctx, 8f), dp(ctx, 6f), dp(ctx, 8f), dp(ctx, 8f))
+            setPadding(0, 0, 0, dp(ctx, 6f))
         }
         val tabBar = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         val hBar = HorizontalScrollView(ctx).apply { isHorizontalScrollBarEnabled = false }
         hBar.addView(tabBar)
         root.addView(hBar)
+        root.addView(View(ctx).apply { setBackgroundColor(ctx.getColor(R.color.line)) },
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 1f))
         val content = FrameLayout(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1630,10 +1696,12 @@ object WidgetViews {
             }
             val tab = TextView(ctx).apply {
                 text = c.title.ifEmpty { "页 ${i + 1}" }
-                textSize = 13f
-                setPadding(dp(ctx, 12f), dp(ctx, 7f), dp(ctx, 12f), dp(ctx, 7f))
+                textSize = 14f
+                gravity = Gravity.CENTER
+                minimumHeight = dp(ctx, 46f)
+                setPadding(dp(ctx, 12f), 0, dp(ctx, 12f), 0)
                 isClickable = true
-                isFocusable = false
+                isFocusable = true
                 foreground = selectableForeground(ctx)
                 setOnClickListener { WidgetStore.setStackIndex(m.id, i) }
             }
@@ -1644,8 +1712,21 @@ object WidgetViews {
             val idx = WidgetStore.stackIndex(m.id)
             tabViews.forEachIndexed { i, tv ->
                 val active = i == idx
-                tv.setTextColor(ctx.getColor(if (active) R.color.ink else R.color.ink_secondary))
-                tv.setTypeface(tv.typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+                tv.isSelected = active
+                tv.setTextColor(ctx.getColor(if (active) R.color.widget_accent else R.color.ink_secondary))
+                tv.setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+                tv.background = if (active) AppCompatResources.getDrawable(ctx, R.drawable.bg_widget_tab) else null
+            }
+            // 脚本或网页切到屏幕外的页签时，把选中项完整滚入可见区。
+            tabViews.getOrNull(idx)?.let { tab ->
+                hBar.post {
+                    if (tab.isSelected) {
+                        val left = tab.left
+                        val right = tab.right - hBar.width
+                        if (left < hBar.scrollX) hBar.scrollTo(left, 0)
+                        else if (right > hBar.scrollX) hBar.scrollTo(right, 0)
+                    }
+                }
             }
             pageViews.forEachIndexed { i, (v, pid) ->
                 val node = WidgetStore.findNode(pid)

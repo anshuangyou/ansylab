@@ -6,7 +6,7 @@
     - 控件：Label / PushButton / CheckBox / RadioButton / Switch / ComboBox /
             Slider / SpinBox / DoubleSpinBox / Dial / LCDNumber / LineEdit /
             TextEdit / TextBrowser / ProgressBar / ListWidget / TableWidget /
-            Plot / ImageWidget / VideoWidget / Joystick（两个并排）
+            Gauge / Sparkline / Plot / ImageWidget / Joystick（两个并排）
     - 信号：clicked.connect / valueChanged.connect / toggled.connect ...
 """
 
@@ -27,7 +27,7 @@ def make_image(w=280, h=120):
 
 
 def main():
-    # 全局状态：顶部视频 + 状态行（视频 stretch=1 占满剩余高度）
+    # 全局状态和事件记录
     status = ansylab.Label("就绪")
     log = ansylab.TextBrowser("", max_height=72)
 
@@ -41,38 +41,37 @@ def main():
     # ======================= 页 1：布局 =======================
     layout_page = ansylab.VBoxLayout()
 
-    form_box = ansylab.GroupBox("FormLayout 表单布局")
+    form_box = ansylab.GroupBox("表单")
     form = ansylab.FormLayout(form_box)
     line = ansylab.LineEdit("hello", placeholder="单行输入")
     text_in = ansylab.TextEdit("", max_height=64, placeholder="多行输入")
-    form.addRow("单行输入 LineEdit", line)
-    form.addRow("多行输入 TextEdit", text_in)
+    form.addRow("单行输入", line)
+    form.addRow("多行输入", text_in)
     layout_page.addWidget(form_box)
 
-    grid_box = ansylab.GroupBox("GridLayout 网格布局")
+    grid_box = ansylab.GroupBox("网格")
     grid = ansylab.GridLayout(grid_box)
     spin = ansylab.SpinBox(minimum=0, maximum=100, value=30)
     dspin = ansylab.DoubleSpinBox(minimum=0.0, maximum=10.0, value=1.5, step=0.1, decimals=2)
     lcd = ansylab.LCDNumber(4)
-    grid.addWidget(ansylab.Label("整数 SpinBox"), 0, 0)
+    grid.addWidget(ansylab.Label("整数"), 0, 0)
     grid.addWidget(spin, 0, 1)
-    grid.addWidget(ansylab.Label("浮点 DoubleSpinBox"), 1, 0)
+    grid.addWidget(ansylab.Label("小数"), 1, 0)
     grid.addWidget(dspin, 1, 1)
-    grid.addWidget(ansylab.Label("数码 LCDNumber"), 2, 0)
+    grid.addWidget(ansylab.Label("数码管"), 2, 0)
     grid.addWidget(lcd, 2, 1)
     grid.setColumnStretch(1, 1)
     layout_page.addWidget(grid_box)
 
-    row_box = ansylab.GroupBox("HBoxLayout 水平布局")
+    row_box = ansylab.GroupBox("操作")
     row = ansylab.HBoxLayout(row_box)
     reset_btn = ansylab.PushButton("重置")
     echo_btn = ansylab.PushButton("记录状态")
     row.addWidget(reset_btn, 1)
     row.addWidget(echo_btn, 1)
-    row.addStretch(1)
     layout_page.addWidget(row_box)
 
-    scroll_box = ansylab.GroupBox("ScrollArea 滚动区域")
+    scroll_box = ansylab.GroupBox("滚动区域")
     scroll_layout = ansylab.VBoxLayout(scroll_box)
     scroll = ansylab.ScrollArea(height=110)
     scroll_inner = ansylab.VBoxLayout(scroll)
@@ -161,16 +160,40 @@ def main():
     dual_row.addWidget(stick_right, 1)
     stick_page.addLayout(dual_row)
 
+    # 仪表与声音共用同一频率。只在用户按下试听时播放短提示音。
+    meters = ansylab.VBoxLayout(spacing=10)
+    frequency = ansylab.Gauge("提示音频率", 200, 1600, 880, "Hz", 0, parent=meters)
+    tone = ansylab.Slider(ansylab.Horizontal, minimum=200, maximum=1600, value=880, step=10)
+    meters.addWidget(tone)
+    history = ansylab.Sparkline("最近 60 次调节", 200, 1600, 880, "Hz", 0, parent=meters)
+    audition = ansylab.PushButton("试听 150 毫秒", parent=meters)
+    speaker = None
+
+    def play_tone():
+        nonlocal speaker
+        try:
+            if speaker is None:
+                speaker = ansylab.Speaker(volume=0.3)
+            speaker.beep(tone.value(), 150)
+            add_log("提示音 %.0f Hz" % tone.value())
+        except Exception as exc:
+            add_log("无法播放提示音 %s" % exc)
+
+    tone.valueChanged.connect(frequency.setValue)
+    tone.valueChanged.connect(history.setValue)
+    audition.clicked.connect(play_tone)
+
     # ======================= 组装页面 =======================
     tabs = ansylab.TabWidget()
+    tabs.addTab(meters, "仪表")
     tabs.addTab(layout_page, "布局")
     tabs.addTab(choice_page, "选择")
-    tabs.addTab(value_page, "数值与图表")
+    tabs.addTab(value_page, "图表")
     tabs.addTab(stick_page, "摇杆")
 
     page = ansylab.VBoxLayout()
+    page.addWidget(tabs)
     page.addWidget(status)
-    page.addWidget(tabs, 1)
     page.addWidget(ansylab.Header("事件日志"))
     page.addWidget(log)
     ansylab.root.addLayout(page)
@@ -205,8 +228,14 @@ def main():
         progress = (progress + 1.5) % 100
         prog.setValue(progress)
         plot.push(math.sin(t * 2.0), math.cos(t * 2.0))
-        status.setText("滑块 %.0f · 旋钮 %.0f · 进度 %.0f%% · 摇杆 %+.2f,%+.2f"
-                       % (slider.value(), dial.value(), progress, stick.x(), stick.y()))
+        index = tabs.currentIndex()
+        if index == 0:
+            status.setText("拖动滑块调节频率，点击试听。")
+        elif index == 4:
+            status.setText("摇杆 X %+.2f  Y %+.2f" % (stick.x(), stick.y()))
+        else:
+            status.setText("滑块 %.0f · 旋钮 %.0f · 进度 %.0f%%"
+                           % (slider.value(), dial.value(), progress))
         t += 0.05
         ansylab.sleep(0.05)
 

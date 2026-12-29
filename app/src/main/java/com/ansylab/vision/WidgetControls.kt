@@ -98,11 +98,11 @@ class FastSliderView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeWidth = 3f * density
-        color = context.getColor(R.color.ink)
+        color = context.getColor(R.color.widget_accent)
     }
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = context.getColor(R.color.ink)
+        color = context.getColor(R.color.widget_accent)
     }
     private val thumbRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -253,11 +253,11 @@ class DialView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeWidth = strokeW
-        color = context.getColor(R.color.ink)
+        color = context.getColor(R.color.widget_accent)
     }
     private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = context.getColor(R.color.ink)
+        color = context.getColor(R.color.widget_accent)
     }
     private val knobInner = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL

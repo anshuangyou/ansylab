@@ -25,11 +25,6 @@ class PlotView @JvmOverloads constructor(
         strokeWidth = dp(0.8f)
         color = context.getColor(R.color.line)
     }
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1f)
-        color = context.getColor(R.color.line)
-    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = context.getColor(R.color.ink_secondary)
         textSize = dp(10f)
@@ -73,37 +68,28 @@ class PlotView @JvmOverloads constructor(
     private var yMinFixed: Float? = null
     private var yMaxFixed: Float? = null
     private var windowSec = 0f
-    private var times: List<Long> = emptyList()
+    private var source: WidgetStore.Model? = null
     private val path = Path()
+    private val readout = StringBuilder()
+    private val names = arrayOf("x", "y", "z", "c4", "c5")
+    private val valueFormat = java.text.DecimalFormat("0.00")
 
     private fun dp(v: Float) = v * resources.displayMetrics.density
 
-    /** 传进来的每项是 [x] 或 [x,y] 或 [x,y,z]。 */
-    fun setData(
-        points: List<FloatArray>, channelCount: Int, window: Int = 0,
-        yMin: Float? = null, yMax: Float? = null, windowSeconds: Float = 0f,
-        timeStamps: List<Long> = emptyList()
-    ) {
-        // 时间窗口：只保留最近 windowSeconds 秒内的点
-        if (windowSeconds > 0f && timeStamps.size == points.size && timeStamps.isNotEmpty()) {
-            val cutoff = timeStamps.last() - (windowSeconds * 1000).toLong()
-            var i = 0
-            while (i < timeStamps.size && timeStamps[i] < cutoff) i++
-            data = if (i > 0) points.subList(i, points.size) else points
-            times = if (i > 0) timeStamps.subList(i, timeStamps.size) else timeStamps
-        } else {
-            data = points
-            times = timeStamps
-        }
-        channels = channelCount.coerceIn(1, 5)
-        if (window > 1) maxPoints = window
-        yMinFixed = yMin
-        yMaxFixed = yMax
-        windowSec = windowSeconds
+    fun bind(model: WidgetStore.Model) {
+        source = model
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
+        // 只在真正绘制时复制可见曲线。隐藏页仍保留每次采样，切回即可显示。
+        val model = source ?: return
+        data = WidgetStore.plotSnapshot(model.id)
+        channels = model.plotChannels
+        maxPoints = model.plotMax
+        yMinFixed = model.plotYMin
+        yMaxFixed = model.plotYMax
+        windowSec = model.plotWindowSec
         val padL = dp(6f)
         val padR = dp(6f)
         val padT = dp(16f)
@@ -112,12 +98,11 @@ class PlotView @JvmOverloads constructor(
         val h = height - padT - padB
         if (w <= 0 || h <= 0) return
 
-        // 网格 + 外框
-        for (i in 1..3) {
+        // 横向参考线
+        for (i in 0..4) {
             val y = padT + h * i / 4f
             canvas.drawLine(padL, y, padL + w, y, gridPaint)
         }
-        canvas.drawRect(padL, padT, padL + w, padT + h, borderPaint)
 
         if (data.size < 2) {
             canvas.drawText("等待数据…", padL + dp(6f), padT + dp(14f), textPaint)
@@ -177,12 +162,11 @@ class PlotView @JvmOverloads constructor(
 
         // 右上角显示最新值
         val lastPoint = data.last()
-        val sb = StringBuilder()
-        val names = arrayOf("x", "y", "z", "c4", "c5")
+        val sb = readout.apply { setLength(0) }
         for (c in 0 until min(channels, lastPoint.size)) {
             if (c > 0) sb.append("  ")
             sb.append(names[c]).append('=')
-            sb.append(String.format("%.2f", lastPoint[c]))
+            sb.append(valueFormat.format(lastPoint[c]))
         }
         canvas.drawText(sb.toString(), padL + dp(4f), padT - dp(5f), textPaint)
     }

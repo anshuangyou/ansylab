@@ -173,6 +173,13 @@ def _widget_props(node, t, bridge, a):
     if t == "LCDNumber":
         return dict(value=float(node.value()), digits=int(bridge.widgetInt(wid, "digits")),
                     mode=int(bridge.widgetInt(wid, "digitMode")))
+    if t in ("Gauge", "Sparkline"):
+        lo, hi, _step = _range_of(bridge, wid)
+        data = dict(value=float(node.value()), min=lo, max=hi,
+                    unit=str(node.unit()), decimals=int(node.decimals()))
+        if t == "Sparkline":
+            data["points"] = list(node.points())
+        return data
     if t == "ProgressBar":
         lo, hi, _step = _range_of(bridge, wid)
         fmt = str(bridge.widgetStr(wid, "format"))
@@ -205,7 +212,7 @@ def _widget_props(node, t, bridge, a):
                     maxLength=int(bridge.widgetInt(wid, "maxLength")),
                     echoMode=int(bridge.widgetInt(wid, "echoMode")))
     if t in ("TextEdit", "PlainTextEdit", "TextBrowser"):
-        return dict(text=str(node.text()),
+        return dict(text=str(node.text()), maxHeight=int(bridge.widgetInt(wid, "maxHeight")),
                     placeholder=str(bridge.widgetStr(wid, "placeholder")),
                     readOnly=bool(bridge.widgetBoolProp(wid, "readOnly")))
     if t == "ComboBox":
@@ -216,14 +223,16 @@ def _widget_props(node, t, bridge, a):
                     maxHeight=int(bridge.widgetInt(wid, "maxHeight")))
     if t == "TableWidget":
         return dict(rows=int(node.rowCount()), cols=int(node.columnCount()),
+                    maxHeight=int(bridge.widgetInt(wid, "maxHeight")),
                     header=list(node.horizontalHeaderLabels()),
                     cells=[list(r) for r in getattr(node, "_cells", [])])
     if t == "Plot":
         rows = node.window_points() if hasattr(node, "window_points") else []
+        count = len(rows)
         rows = _downsample(rows, 64)
         y0, y1 = getattr(node, "_y", (None, None))
         return dict(channels=int(getattr(node, "_ch", 1)),
-                    max=int(getattr(node, "_n", 200)),
+                    max=int(getattr(node, "_n", 200)), count=count,
                     window=float(getattr(node, "_win", 0.0) or 0.0),
                     yMin=(None if y0 is None else float(y0)),
                     yMax=(None if y1 is None else float(y1)),
@@ -1005,6 +1014,7 @@ LOGIN = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AnsyLab</title>
+<link rel="icon" href="data:,">
 <style>
 *{box-sizing:border-box}
 body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
@@ -1065,131 +1075,157 @@ PAGE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AnsyLab</title>
+<link rel="icon" href="data:,">
 <style>
+:root{color-scheme:light dark;--bg:#fff;--ink:#152a28;--muted:#526765;--line:#dce6e4;
+ --field:#f4f8f7;--accent:#00796b;--soft:#e2f4ef;--on:#fff;--off:#afbfbc;--track:#e2ebe9}
+@media(prefers-color-scheme:dark){
+ :root{--bg:#101917;--ink:#e3eeeb;--muted:#a3b9b3;--line:#2b403b;--field:#1a2926;
+ --accent:#69d8c1;--soft:#173933;--on:#0a2924;--off:#596d68;--track:#2b403b}
+}
 *{box-sizing:border-box}
-body{margin:0;background:#fff;color:#111;
- font:15px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
- -webkit-text-size-adjust:100%}
-header{padding:14px 18px;border-bottom:1px solid #e6e6e6;
- display:flex;align-items:center;gap:12px}
-header h1{margin:0;font-size:17px;font-weight:600;letter-spacing:.5px}
-#stat{margin-left:auto;color:#888;font-size:12px}
-main{max-width:960px;margin:0 auto;padding:16px}
-#view{width:100%;background:#000;border-radius:10px;display:none}
-#vtools{display:none;gap:8px;align-items:center;margin:8px 0 4px}
-#vtools button{padding:7px 14px;font-size:13px;min-width:0;flex:0 0 auto}
-#vtools button:disabled{color:#bbb;border-color:#eee;cursor:default}
-#vtip{color:#888;font-size:12px;margin-left:4px}
-.regionhead{margin:16px 0 2px;font-size:12px;color:#999;letter-spacing:.5px}
+body{margin:0;background:var(--bg);color:var(--ink);-webkit-text-size-adjust:100%;
+ font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header,main{width:min(100%,920px);margin:auto;padding-inline:clamp(14px,4vw,32px)}
+header{padding-block:16px 12px;display:flex;align-items:center;gap:12px}
+header h1{margin:0;font-size:19px;letter-spacing:-.4px;font-weight:650}
+#stat{margin-left:auto;color:var(--muted);font-size:13px;display:flex;align-items:center;gap:7px}
+#stat::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--off)}
+#stat.online::before{background:var(--accent)}
+main{padding-block:6px 32px}
+#view{width:100%;background:#000;border-radius:8px;display:none}
+#vtools{display:none;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+#vtools button{padding:7px 12px;font-size:13px}
+#vtools button:disabled{opacity:.5;cursor:default}
+#vtip,.videohint{color:var(--muted);font-size:13px}
+.videohint{text-align:center}
 #toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);
- background:#111;color:#fff;padding:10px 18px;border-radius:10px;font-size:13px;
+ background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:8px;font-size:13px;
  opacity:0;pointer-events:none;transition:opacity .2s;max-width:80vw;z-index:99}
-#toast.show{opacity:.92}
+#toast.show{opacity:.95}
 
-.card{border:1px solid #e6e6e6;border-radius:10px;padding:12px 14px;margin:8px 0}
-.card.pad0{padding:0;border:0}
-.title{font-size:13px;color:#555;margin-bottom:8px}
-.row{display:flex;align-items:center;gap:12px}
-.name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
-.val{color:#666;font-variant-numeric:tabular-nums;font-size:13px}
-
-h3{margin:22px 0 6px;font-size:13px;color:#888;font-weight:500}
-hr{border:0;border-top:1px solid #e6e6e6;margin:12px 0}
-
-/* 文本 */
-pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:13px;color:#333;
+/* 控件、分组和布局共享一个平面。仅用标题与留白划分区域。 */
+#widgets{overflow-wrap:anywhere}
+.field{min-width:0;padding-block:3px}
+.title{font-size:13px;color:var(--muted);margin-bottom:5px}
+.row,.opt,.formrow,.gtitle{display:flex;align-items:center;gap:10px;min-width:0}
+.name{flex:1;min-width:0;text-align:left;font-size:14px}
+.val{color:var(--muted);font-variant-numeric:tabular-nums;font-size:13px}
+h3,.gtitle{margin:12px 0 6px;font-weight:600;font-size:15px}
+hr{border:0;border-top:1px solid var(--line);width:100%;margin:8px 0}
+pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:13px;color:var(--muted);
  max-height:220px;overflow:auto;font-family:inherit}
-input[type=text],textarea{border:1px solid #e6e6e6;border-radius:10px;padding:9px 12px;
- font-size:14px;outline:none;background:#fff;color:#111;font-family:inherit;width:100%}
-textarea{resize:vertical;min-height:64px}
-input[type=text]:focus,textarea:focus{border-color:#bbb}
-
-/* 按钮 */
-button{background:#fff;color:#111;border:1px solid #e6e6e6;border-radius:10px;
- padding:9px 18px;font-size:14px;cursor:pointer;font-family:inherit;
- white-space:nowrap;flex:0 0 auto;min-width:72px;
- user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
-button:active{background:#f2f2f2}
-button.wide{width:100%;padding:11px}
-#widgets [aria-disabled="true"]{opacity:.5;pointer-events:none}
-
-/* 开关 */
-.switch{width:46px;height:26px;border-radius:13px;background:#cfcfcf;position:relative;
- transition:background .15s;cursor:pointer;flex:0 0 auto}
-.switch.on{background:#111}
-.switch .thumb{position:absolute;top:2px;left:2px;width:22px;height:22px;border-radius:50%;
+input,textarea,select,button{font:inherit;color:inherit;min-width:0;accent-color:var(--accent)}
+input:not([type=range]),textarea,select{border:1px solid var(--line);border-radius:7px;
+ padding:8px 10px;font-size:14px;background:var(--field);width:100%}
+textarea{resize:vertical;min-height:64px;display:block}
+select{cursor:pointer}
+.name:not(:empty)+select{max-width:60%}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-1px}
+input[readonly],textarea[readonly]{color:var(--muted)}
+button{background:var(--soft);color:var(--accent);border:0;border-radius:7px;
+ padding:9px 16px;font-size:14px;font-weight:550;cursor:pointer;
+ flex:0 0 auto;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+button:active{filter:brightness(.9)}
+button.wide{width:100%;padding:10px}
+button[aria-pressed="true"]{color:var(--on);background:var(--accent)}
+#widgets [aria-disabled="true"]{pointer-events:none;opacity:.5}
+#widgets [aria-disabled="true"] [aria-disabled="true"]{opacity:1}
+.opt,.listrow{color:inherit;font-weight:400;background:none;border-radius:0;
+ width:100%;text-align:left;padding:9px 0;min-height:40px}
+.opt{flex:0 1 auto}
+.switch{width:44px;height:26px;border-radius:14px;background:var(--off);position:relative;
+ transition:background .15s;flex:none}
+.switch.on{background:var(--accent)}
+.switch .thumb{position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;
  background:#fff;transition:left .15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
-.switch.on .thumb{left:22px}
-
-/* 单选 / 勾选 */
-.opt{display:flex;align-items:center;gap:10px;padding:7px 0;cursor:pointer;
- user-select:none;-webkit-user-select:none}
-.dot{width:16px;height:16px;border:1.5px solid #999;border-radius:50%;
- position:relative;flex:0 0 auto}
-.dot.on{border-color:#111}
-.dot.on:after{content:"";position:absolute;inset:3px;border-radius:50%;background:#111}
-.box{width:16px;height:16px;border:1.5px solid #999;border-radius:3px;
- position:relative;flex:0 0 auto}
-.box.on{border-color:#111;background:#111}
-.box.on:after{content:"";position:absolute;left:4px;top:1px;width:4px;height:9px;
- border:2px solid #fff;border-top:0;border-left:0;transform:rotate(42deg)}
-
-/* 下拉 */
-select{border:1px solid #e6e6e6;border-radius:8px;padding:8px 10px;font-size:14px;
- background:#fff;color:#111;font-family:inherit;max-width:60%}
-
-/* 滑块 */
-input[type=range]{width:100%;accent-color:#111;margin:10px 0 2px}
-
-/* 进度条 */
-.shot{display:block;width:100%;border-radius:8px;margin-top:6px;background:#fafafa}
-.plot{display:block;width:100%;height:auto;margin-top:6px;background:#fff;border-radius:6px}
-.bar{position:relative;height:8px;background:#eee;border-radius:4px;overflow:hidden;margin-top:10px}
-.bar>i{display:block;height:100%;background:#111;transition:width .12s linear}
+.switch.on .thumb{left:21px}
+.dot,.box{width:17px;height:17px;border:1.5px solid var(--muted);position:relative;flex:none}
+.dot{border-radius:50%}
+.dot.on{border-color:var(--accent)}
+.dot.on:after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--accent)}
+.box{border-radius:4px}
+.box.on{border-color:var(--accent);background:var(--accent)}
+.box.on:after{content:"";position:absolute;left:5px;top:1px;width:4px;height:9px;
+ border:2px solid var(--on);border-top:0;border-left:0;transform:rotate(42deg)}
+input[type=range]{width:100%;margin:6px 0 0;min-height:24px;cursor:pointer}
+.shot{display:block;width:100%;border-radius:6px;margin-top:6px;background:var(--field)}
+.plot{display:block;width:100%;height:auto;margin-top:6px}
+.bar{position:relative;height:7px;background:var(--track);border-radius:4px;overflow:hidden;margin-top:8px}
+.bar>i{display:block;height:100%;background:var(--accent);transition:width .12s linear}
 .bar.ind>i{width:35%;animation:slide 1.15s infinite linear}
 @keyframes slide{0%{transform:translateX(-110%)}100%{transform:translateX(320%)}}
 
+/* 仪表与趋势图 */
+.gauge{text-align:center}
+.gauge svg{display:block;width:min(100%,260px);margin:auto}
+.gauge text{fill:var(--muted);font-size:12px}
+.gauge .gauge-readout{fill:var(--ink);font-size:26px;font-weight:600}
+.sparkline svg{display:block;width:100%;height:72px;margin-top:6px}
+.sparkline .val{color:var(--accent);font-size:17px;font-weight:600}
+.gauge,.sparkline{font-variant-numeric:tabular-nums}
+.track{stroke:var(--track)}
+.mark{stroke:var(--muted)}
+.trace{stroke:var(--accent);stroke-linecap:round;stroke-linejoin:round}
+.tint{fill:var(--accent)}
+
 /* 摇杆 */
-.pads{display:flex;flex-wrap:wrap;gap:20px;align-items:center;justify-content:center;
- margin-top:10px}
-.padwrap{display:flex;flex-direction:column;align-items:center;gap:8px;flex:0 0 auto}
-.pad{position:relative;width:120px;height:120px;border:1.5px solid #111;border-radius:50%;
- background:#fff;cursor:pointer;touch-action:none;flex:0 0 auto;
- user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
- -webkit-tap-highlight-color:transparent}
-.pad:before,.pad:after{content:"";position:absolute;background:#e6e6e6;pointer-events:none}
+.pads,.padwrap{display:flex;align-items:center;justify-content:center}
+.padwrap{flex-direction:column;gap:6px;width:100%}
+.pad{position:relative;width:min(128px,100%);aspect-ratio:1;border:1.5px solid var(--accent);
+ border-radius:50%;background:var(--field);cursor:pointer;touch-action:none;
+ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+.pad:before,.pad:after{content:"";position:absolute;background:var(--line);pointer-events:none}
 .pad:before{left:8%;right:8%;top:calc(50% - .5px);height:1px}
 .pad:after{top:8%;bottom:8%;left:calc(50% - .5px);width:1px}
 .knob{position:absolute;left:50%;top:50%;width:32%;height:32%;border-radius:50%;
- background:#111;transform:translate(-50%,-50%);pointer-events:none;transition:none}
+ background:var(--accent);transform:translate(-50%,-50%);pointer-events:none;z-index:1}
 body.dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
-/* ---- 布局树 ---- */
-.lay{display:flex;flex-direction:column;gap:6px;min-width:0}
+
+/* 布局树 */
+.lay,.scrollbox{display:flex;flex-direction:column;gap:6px;min-width:0}
 .lay.hrow{flex-direction:row;align-items:center}
-.lay.grid{display:grid;gap:6px}
-.lay.form{display:flex;flex-direction:column;gap:8px}
+.lay.hrow>button{width:auto;flex-shrink:1}
+.lay.grid{display:grid;align-items:center}
+.lay.form{gap:8px}
 .lay.stack{position:relative}
-.formrow{display:flex;align-items:center;gap:10px;min-width:0}
-.flabel{color:#666;font-size:13px;min-width:72px;flex:0 0 auto}
+.flabel{color:var(--muted);font-size:13px;flex:0 0 30%;max-width:180px}
 .spacer{flex:1 1 0;min-width:0;min-height:0}
-.groupbox{border:1px solid #e6e6e6;border-radius:10px;padding:10px 12px;margin:4px 0}
-.gtitle{font-weight:600;font-size:14px;margin-bottom:6px}
-.scrollbox{border:1px solid #e6e6e6;border-radius:10px;padding:8px;overflow:auto;display:flex;flex-direction:column;gap:6px}
-.tabs{border:1px solid #e6e6e6;border-radius:10px;padding:8px}
-.tabbar{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}
-.tab{border:0;background:#f4f4f4;border-radius:8px;padding:6px 12px;font-size:13px;color:#666;min-width:0;flex:0 0 auto}
-.tab.on{background:#111;color:#fff}
-.list{display:flex;flex-direction:column;border:1px solid #e6e6e6;border-radius:10px;overflow:auto;max-height:200px}
-.listrow{padding:9px 12px;border-bottom:1px solid #f0f0f0;font-size:14px;cursor:pointer}
-.listrow:last-child{border-bottom:0}
-.listrow.on{background:#f4f4f4;font-weight:600}
+.groupbox,.tabs{min-width:0}
+.groupbox .groupbox .gtitle{font-size:14px;color:var(--muted)}
+.scrollbox{overflow:auto;overscroll-behavior:contain}
+.scrollbox>*{flex-shrink:0}
+.tabbar{display:flex;gap:clamp(12px,4vw,26px);overflow-x:auto;margin-bottom:8px;
+ border-bottom:1px solid var(--line);scrollbar-width:thin}
+.tab{border-bottom:3px solid transparent;background:none;border-radius:0;white-space:nowrap;
+ padding:10px 2px 9px;color:var(--muted)}
+.tab.on{color:var(--accent);border-color:currentColor;font-weight:650}
+.tab:focus-visible,.listrow:focus-visible{outline-offset:-2px}
+.list{overflow:auto;max-height:200px}
+.listrow{display:block;padding-inline:10px;border-radius:5px}
+.listrow.on{background:var(--soft);color:var(--accent);font-weight:600}
 table.tbl{border-collapse:collapse;width:100%;font-size:13px}
-table.tbl td,table.tbl th{border:1px solid #e6e6e6;padding:6px 8px;text-align:left;white-space:nowrap}
-table.tbl th{background:#fafafa;color:#666;font-weight:600}
-.lcd{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:26px;letter-spacing:2px;background:#111;color:#8ef58e;border-radius:8px;padding:8px 12px;text-align:center}
-.videohint{border:1px dashed #ddd;border-radius:10px;padding:10px;color:#aaa;font-size:12px;text-align:center}
+table.tbl td,table.tbl th{border-bottom:1px solid var(--line);padding:7px 10px;text-align:left;white-space:nowrap}
+table.tbl th{background:var(--field);color:var(--muted);font-weight:600}
+.lcd{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:24px;letter-spacing:2px;
+ background:#102824;color:#85ecd1;border-radius:6px;padding:5px 10px;text-align:center;white-space:pre;overflow:auto}
+@media(max-width:480px){
+ .formrow{flex-direction:column;align-items:stretch;gap:3px}
+ .flabel{flex:auto;max-width:none}
+ .formrow>[data-nid]{flex:none!important}
+ .row{gap:6px}
+ button{padding-inline:10px}
+ input:not([type=range]),textarea,select{font-size:16px}
+ .tabbar{scrollbar-width:none}
+ .tabbar::-webkit-scrollbar{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+ .bar>i,.switch,.switch .thumb{transition:none}
+ .bar.ind>i{animation:none}
+}
 </style></head><body>
-<header><h1>AnsyLab</h1><span id="stat">连接中…</span></header>
+<header><h1>AnsyLab</h1><span id="stat" role="status">连接中…</span></header>
 <main>
   <img id="view" alt="camera" style="display:none">
   <div id="vtools">
@@ -1200,7 +1236,7 @@ table.tbl th{background:#fafafa;color:#666;font-weight:600}
     <span id="vtip"></span>
   </div>
   <div id="widgets"></div>
-  <div id="toast"></div>
+  <div id="toast" role="status"></div>
 </main>
 <script>
 const TOKEN = new URLSearchParams(location.search).get('t') || '';
@@ -1261,7 +1297,14 @@ function el(tag, cls, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
-function card() { return el('div', 'card'); }
+function field(w) {
+  const c = el('div', 'field');
+  if (w) {
+    c._title = el('div', 'title');
+    c.appendChild(c._title);
+  }
+  return c;
+}
 
 let toastTimer = 0;
 function toast(msg) {
@@ -1299,144 +1342,201 @@ async function send(id, action, value, control) {
 
 // ---------------------------------------------------------------- 控件构建
 // 每种控件返回 {root, update(n), dispose?}。布局/容器由 renderNode 递归构建。
-function titleOf(w, fallback) {
-  const t = w.label || '';
-  return t || fallback || '';
+function svgElement(name, attrs = {}) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [key, value] of Object.entries(attrs)) e.setAttribute(key, value);
+  return e;
 }
 
-function buildToggle(w) {
-  const c = card(), row = el('div', 'row');
-  const name = el('span', 'name', w.text || w.label || '开关');
-  row.appendChild(name);
-  const sw = el('div', 'switch' + (w.value ? ' on' : ''));
-  sw.appendChild(el('div', 'thumb'));
-  row.appendChild(sw);
+function buildMeter(w) {
+  const gauge = w.type === 'Gauge';
+  const c = field();
+  c.classList.add(gauge ? 'gauge' : 'sparkline');
+  c.setAttribute('role', gauge ? 'meter' : 'img');
+  const row = el('div', gauge ? 'title' : 'row');
+  const title = el('span', gauge ? '' : 'name');
+  row.appendChild(title);
+  const svg = svgElement('svg', {'aria-hidden': 'true', fill: 'none'});
   c.appendChild(row);
-  let val = !!w.value;
-  row.style.cursor = 'pointer';
-  row.addEventListener('click', () => { send(w.id, 'set_flag', !val); });
-  return {
-    root: c,
-    update(n) { val = !!n.value; sw.classList.toggle('on', val); name.textContent = n.text || n.label || '开关'; }
-  };
+  c.appendChild(svg);
+
+  let value, low, high, arc, area, line;
+  if (gauge) {
+    svg.setAttribute('viewBox', '0 0 240 140');
+    const path = {d: 'M22 108 A98 98 0 0 1 218 108', 'stroke-width': 12, 'stroke-linecap': 'round'};
+    svg.appendChild(svgElement('path', {...path, class: 'track'}));
+    arc = svgElement('path', {...path, class: 'trace', pathLength: 100});
+    svg.appendChild(arc);
+    for (let i = 0; i <= 10; i++) {
+      svg.appendChild(svgElement('line', {class: 'mark', x1: 34, y1: 108, x2: i % 5 ? 38 : 43,
+                                          y2: 108, transform: 'rotate(' + (18 * i) + ' 120 108)'}));
+    }
+    value = svgElement('text', {class: 'gauge-readout', x: 120, y: 102, 'text-anchor': 'middle'});
+    low = svgElement('text', {x: 12, y: 132});
+    high = svgElement('text', {x: 228, y: 132, 'text-anchor': 'end'});
+    svg.appendChild(value);
+    svg.appendChild(low);
+    svg.appendChild(high);
+  } else {
+    value = el('span', 'val');
+    row.appendChild(value);
+    svg.setAttribute('viewBox', '0 0 240 72');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.appendChild(svgElement('path', {class: 'track', d: 'M0 36 H240', 'stroke-dasharray': '3 4'}));
+    area = svgElement('path', {class: 'tint', opacity: .12});
+    line = svgElement('path', {class: 'trace', 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke'});
+    svg.appendChild(area);
+    svg.appendChild(line);
+  }
+
+  function draw(n) {
+    if (n._hidden) return;
+    const lo = Number(n.min), hi = Number(n.max), v = Number(n.value);
+    const fraction = p => hi > lo ? Math.max(0, Math.min(1, (p - lo) / (hi - lo))) : 0;
+    const digits = Math.max(0, Math.min(10, Number(n.decimals) || 0));
+    const text = v.toFixed(digits) + (n.unit ? ' ' + n.unit : '');
+    if (title.textContent !== n.label) title.textContent = n.label || '';
+    if (value.textContent !== text) value.textContent = text;
+    if (gauge) {
+      c.setAttribute('aria-label', n.label || '仪表盘');
+      c.setAttribute('aria-valuemin', lo);
+      c.setAttribute('aria-valuemax', hi);
+      c.setAttribute('aria-valuenow', v);
+      c.setAttribute('aria-valuetext', text);
+      value.style.fontSize = Math.min(26, 202 / Math.max(1, text.length)) + 'px';
+      low.textContent = lo;
+      high.textContent = hi;
+      arc.setAttribute('stroke-dasharray', (100 * fraction(v)) + ' 100');
+      arc.style.display = v <= lo ? 'none' : '';
+    } else {
+      c.setAttribute('aria-label', (n.label || '趋势图') + ' ' + text);
+      const pts = n.points || [];
+      const coords = pts.map((p, i) => {
+        const x = pts.length === 1 ? 238 : 2 + 236 * i / (pts.length - 1);
+        return x.toFixed(2) + ' ' + (68 - 64 * fraction(p)).toFixed(2);
+      });
+      const path = coords.length ? 'M' + coords.join(' L') + (coords.length === 1 ? ' h0.1' : '') : '';
+      line.setAttribute('d', path);
+      area.setAttribute('d', coords.length > 1 ? path + ' L238 72 H2 Z' : '');
+    }
+  }
+  return {root: c, update: draw};
 }
 
-function buildCheckbox(w) {
-  const row = el('div', 'opt');
-  const box = el('span', 'box' + (w.value ? ' on' : ''));
-  const name = el('span', 'name', w.text || w.label || '勾选');
-  row.appendChild(box);
-  row.appendChild(name);
-  let val = !!w.value;
-  row.addEventListener('click', () => { send(w.id, 'set_flag', !val); });
-  return {root: row, update(n) { val = !!n.value; box.classList.toggle('on', val); name.textContent = n.text || n.label || '勾选'; }};
-}
-
-function buildRadio(w) {
-  const row = el('div', 'opt');
-  const dot = el('span', 'dot' + (w.value ? ' on' : ''));
-  const name = el('span', 'name', w.text || w.label || '选项');
-  row.appendChild(dot);
-  row.appendChild(name);
-  row.addEventListener('click', () => { if (!w.value) send(w.id, 'set_flag', true); });
-  return {root: row, update(n) { w = n; dot.classList.toggle('on', !!n.value); name.textContent = n.text || n.label || '选项'; }};
+function buildOption(w) {
+  const toggle = w.type === 'Switch', radio = w.type === 'RadioButton';
+  const row = el('button', 'opt');
+  row.type = 'button';
+  row.setAttribute('role', toggle ? 'switch' : radio ? 'radio' : 'checkbox');
+  const mark = el('span', toggle ? 'switch' : radio ? 'dot' : 'box');
+  const name = el('span', 'name');
+  if (toggle) {
+    mark.appendChild(el('span', 'thumb'));
+    row.appendChild(name);
+    row.appendChild(mark);
+  } else {
+    row.appendChild(mark);
+    row.appendChild(name);
+  }
+  let val = false;
+  row.addEventListener('click', () => {
+    if (!radio || !val) send(w.id, 'set_flag', !val);
+  });
+  return {root: row, update(n) {
+    val = !!n.value;
+    row.setAttribute('aria-checked', String(val));
+    mark.classList.toggle('on', val);
+    name.textContent = n.text || n.label || (toggle ? '开关' : radio ? '选项' : '勾选');
+  }};
 }
 
 function buildButton(w) {
-  const b = el('button', 'wide', w.text || w.label || '点击');
+  const b = el('button', 'wide');
   b.addEventListener('click', () => send(w.id, 'click', 0));
-  const paint = n => {
+  return {root: b, update(n) {
     b.textContent = n.text || n.label || '点击';
-    const on = !!n.checkable && !!n.checked;
-    b.style.background = on ? '#111' : '';
-    b.style.color = on ? '#fff' : '';
-    b.setAttribute('aria-pressed', n.checkable ? String(!!n.checked) : '');
-  };
-  paint(w);
-  return {root: b, update: paint};
+    if (n.checkable) b.setAttribute('aria-pressed', String(!!n.checked));
+    else b.removeAttribute('aria-pressed');
+  }};
 }
 
 function buildSlider(w) {
-  const c = card();
-  const row = el('div', 'row');
-  const nm = el('span', 'name', w.label || '');
-  const val = el('span', 'val', Number(w.value).toFixed(2));
+  const c = field(), row = el('div', 'row');
+  const nm = el('span', 'name'), val = el('span', 'val');
   row.appendChild(nm); row.appendChild(val);
   const r = el('input');
   r.type = 'range';
-  r.min = w.min; r.max = w.max; r.step = w.step; r.value = w.value;
-  r.style.direction = w.inverted ? 'rtl' : '';
   c.appendChild(row); c.appendChild(r);
-  const fire = () => { val.textContent = Number(r.value).toFixed(2); send(w.id, 'set_value', Number(r.value)); };
-  r.addEventListener('input', () => { val.textContent = Number(r.value).toFixed(2); });
-  r.addEventListener('change', fire);
+  let dragging = false;
+  const paint = () => { val.textContent = r.value; };
+  // Focus can outlive a drag indefinitely. Only protect the live gesture.
+  r.addEventListener('pointerdown', () => { dragging = true; });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
+    r.addEventListener(event, () => { dragging = false; });
+  }
+  r.addEventListener('input', paint);
+  r.addEventListener('change', () => {
+    dragging = false;
+    send(w.id, 'set_value', Number(r.value));
+  });
   return {
     root: c,
     update(n) {
       nm.textContent = n.label || '';
-      nm.style.display = n.label ? '' : 'none';
       const vertical = Number(n.orientation) === 1;
+      r.setAttribute('aria-label', n.label || (n.type === 'Dial' ? '旋钮' : '滑块'));
+      r.setAttribute('aria-orientation', vertical ? 'vertical' : 'horizontal');
       r.style.writingMode = vertical ? 'vertical-lr' : '';
       r.style.direction = vertical !== !!n.inverted ? 'rtl' : '';
       r.style.width = vertical ? 'auto' : '';
       r.style.height = vertical ? '140px' : '';
-      if (document.activeElement === r) return;
+      if (n._inactive) dragging = false;
+      if (dragging) return;
       r.min = n.min; r.max = n.max; r.step = n.step; r.value = n.value;
-      val.textContent = Number(n.value).toFixed(2);
+      paint();
     }
   };
 }
 
 function buildSpinBox(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const row = el('div', 'row');
-  if (w.prefix) row.appendChild(el('span', 'val', w.prefix));
+  const prefix = el('span', 'val'), suffix = el('span', 'val');
   const inp = el('input');
   inp.type = 'number';
-  inp.min = w.min; inp.max = w.max; inp.step = w.step; inp.value = w.value;
   inp.style.textAlign = 'center';
-  row.appendChild(inp);
-  if (w.suffix) row.appendChild(el('span', 'val', w.suffix));
+  row.appendChild(prefix); row.appendChild(inp); row.appendChild(suffix);
   c.appendChild(row);
-  inp.addEventListener('change', () => { if (inp.value !== '') send(w.id, 'set_value', Number(inp.value)); });
+  inp.addEventListener('change', () => {
+    if (inp.value !== '') send(w.id, 'set_value', Number(inp.value));
+  });
+  inp.addEventListener('keydown', ev => {
+    if (!w.wrapping) return;
+    const up = ev.key === 'ArrowUp' && Number(inp.value) >= w.max;
+    const down = ev.key === 'ArrowDown' && Number(inp.value) <= w.min;
+    if (up || down) {
+      ev.preventDefault();
+      inp.value = up ? w.min : w.max;
+      send(w.id, 'set_value', Number(inp.value));
+    }
+  });
   return {
     root: c,
     update(n) {
-      const kids = c.children;
-      if (kids[0] && kids[0].classList.contains('title')) kids[0].textContent = n.label || '';
+      w = n;
+      prefix.hidden = !n.prefix; prefix.textContent = n.prefix || '';
+      suffix.hidden = !n.suffix; suffix.textContent = n.suffix || '';
+      inp.setAttribute('aria-label', n.label || '数值');
+      inp.min = n.min; inp.max = n.max; inp.step = n.step;
       if (document.activeElement !== inp) {
-        inp.min = n.min; inp.max = n.max; inp.step = n.step; inp.value = n.value;
+        inp.value = Number(n.value).toFixed(Math.max(0, Math.min(10, n.decimals || 0)));
       }
     }
   };
 }
 
-function buildDial(w) {
-  const c = card();
-  const row = el('div', 'row');
-  const nm = el('span', 'name', w.label || '');
-  const val = el('span', 'val', Number(w.value).toFixed(1));
-  row.appendChild(nm); row.appendChild(val);
-  const r = el('input');
-  r.type = 'range';
-  r.min = w.min; r.max = w.max; r.step = w.step; r.value = w.value;
-  c.appendChild(row); c.appendChild(r);
-  r.addEventListener('input', () => { val.textContent = Number(r.value).toFixed(1); });
-  r.addEventListener('change', () => send(w.id, 'set_value', Number(r.value)));
-  return {
-    root: c,
-    update(n) {
-      nm.textContent = n.label || ''; nm.style.display = n.label ? '' : 'none';
-      if (document.activeElement !== r) { r.min = n.min; r.max = n.max; r.step = n.step; r.value = n.value; }
-      val.textContent = Number(n.value).toFixed(1);
-    }
-  };
-}
-
 function buildLcd(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const d = el('div', 'lcd', '');
   c.appendChild(d);
   const fmt = n => {
@@ -1454,7 +1554,7 @@ function buildLcd(w) {
 }
 
 function buildSelect(w) {
-  const c = card(), row = el('div', 'row');
+  const c = field(), row = el('div', 'row');
   const nm = el('span', 'name', w.label || '');
   row.appendChild(nm);
   const sel = el('select');
@@ -1468,7 +1568,6 @@ function buildSelect(w) {
       sel.appendChild(o);
     });
   };
-  fill(w.items || [], w.index);
   sel.addEventListener('change', () => send(w.id, 'set_index', Number(sel.value)));
   return {
     root: c,
@@ -1476,66 +1575,58 @@ function buildSelect(w) {
       nm.textContent = n.label || ''; nm.style.display = n.label ? '' : 'none';
       const sig = JSON.stringify(n.items || []);
       if (sig !== sel._sig) { sel._sig = sig; fill(n.items || [], n.index); }
-      else if (document.activeElement !== sel) sel.value = n.index;
+      if (sel.selectedIndex !== n.index) sel.selectedIndex = n.index;
+      sel.setAttribute('aria-label', n.label || '选项');
     }
   };
 }
 
 function buildText(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
-  const row = el('div', 'row');
-  const inp = el('input');
-  inp.type = (w.echoMode && w.echoMode !== 0) ? 'password' : 'text';
-  inp.value = w.text || '';
-  inp.placeholder = w.placeholder || '输入内容';
-  if (w.maxLength > 0) inp.maxLength = w.maxLength;
-  inp.readOnly = !!w.readOnly;
-  const btn = el('button', '', '确定');
-  const submit = () => { if (!inp.readOnly) send(w.id, 'set_text', inp.value); };
-  btn.addEventListener('click', submit);
-  inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  const single = w.type === 'LineEdit';
+  const c = field(w);
+  const row = el('div', single ? 'row' : 'lay');
+  const inp = el(single ? 'input' : 'textarea');
+  const btn = el('button', single ? '' : 'wide', '确定');
   row.appendChild(inp); row.appendChild(btn);
   c.appendChild(row);
-  return {
-    root: c,
-    update(n) {
-      inp.type = (n.echoMode && n.echoMode !== 0) ? 'password' : 'text';
-      if (n.maxLength > 0) inp.maxLength = n.maxLength; else inp.removeAttribute('maxlength');
-      inp.readOnly = !!n.readOnly;
-      inp.placeholder = n.placeholder || '输入内容';
-      btn.hidden = inp.readOnly;
-      if (document.activeElement !== inp) inp.value = n.text || '';
-    }
+  // A state push may arrive between blur and the confirm click.
+  let draft = false;
+  inp.addEventListener('input', () => { draft = true; });
+  const submit = async () => {
+    if (inp.readOnly) return;
+    const text = inp.value;
+    if (await send(w.id, 'set_text', text) && inp.value === text) draft = false;
   };
-}
-
-function buildTextArea(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
-  const ta = el('textarea');
-  ta.value = w.text || '';
-  ta.placeholder = w.placeholder || '';
-  ta.readOnly = !!w.readOnly;
-  const btn = el('button', 'wide', '确定');
-  btn.style.marginTop = '8px';
-  btn.addEventListener('click', () => send(w.id, 'set_text', ta.value));
-  c.appendChild(ta); c.appendChild(btn);
+  btn.addEventListener('click', submit);
+  inp.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (single && e.key === 'Enter') submit();
+    if (e.key === 'Escape') { draft = false; inp.value = w.text || ''; }
+  });
   return {
     root: c,
     update(n) {
-      ta.readOnly = !!n.readOnly;
-      ta.placeholder = n.placeholder || '';
-      btn.hidden = ta.readOnly;
-      if (document.activeElement !== ta) ta.value = n.text || '';
+      w = n;
+      if (single) {
+        const mode = n.echoMode ? 'password' : 'text';
+        if (inp.type !== mode) inp.type = mode;
+        if (n.maxLength > 0) inp.maxLength = n.maxLength; else inp.removeAttribute('maxlength');
+      } else {
+        inp.style.maxHeight = n.maxHeight > 0 ? n.maxHeight + 'px' : '';
+      }
+      inp.readOnly = !!n.readOnly;
+      inp.placeholder = n.placeholder || (single ? '输入内容' : '');
+      inp.setAttribute('aria-label', n.label || inp.placeholder || '多行输入');
+      btn.hidden = inp.readOnly;
+      if (inp.readOnly) draft = false;
+      if (!draft && inp.value !== (n.text || '')) inp.value = n.text || '';
     }
   };
 }
 
 function buildOutput(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
-  const pre = el('pre', '', w.text || '');
+  const c = field(w);
+  const pre = el('pre');
   pre.style.whiteSpace = 'pre-wrap';
   pre.style.wordBreak = 'break-all';
   c.appendChild(pre);
@@ -1543,6 +1634,8 @@ function buildOutput(w) {
     root: c,
     update(n) {
       const t = n.text == null ? '' : String(n.text);
+      pre.style.maxHeight = n.maxHeight > 0 ? n.maxHeight + 'px' : '';
+      if (pre.textContent === t) return;
       pre.textContent = t;
       pre.scrollTop = pre.scrollHeight;
     }
@@ -1550,8 +1643,9 @@ function buildOutput(w) {
 }
 
 function buildProgress(w) {
-  const c = card(), row = el('div', 'row');
-  row.appendChild(el('span', 'name', w.label || ''));
+  const c = field(), row = el('div', 'row');
+  const name = el('span', 'name');
+  row.appendChild(name);
   const val = el('span', 'val', '');
   row.appendChild(val);
   c.appendChild(row);
@@ -1561,6 +1655,7 @@ function buildProgress(w) {
   return {
     root: c,
     update(n) {
+      name.textContent = n.label || '';
       const ind = !!n.indeterminate;
       bar.classList.toggle('ind', ind);
       if (ind) {
@@ -1579,20 +1674,22 @@ function buildProgress(w) {
 }
 
 function buildPlot(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const cv = el('canvas', 'plot');
   cv.width = 640; cv.height = 260;
   c.appendChild(cv);
   const ctx = cv.getContext('2d');
-  const COLORS = ['#111111', '#e05252', '#4a90d9', '#2e9e5b', '#d98324'];
+  const dark = window.matchMedia('(prefers-color-scheme: dark)');
 
   function draw(n) {
+    if (n._hidden) return;
     const pts = n.points || [];
     const ch = Math.max(1, Math.min(5, n.channels || 1));
     const W = cv.width, H = cv.height;
     ctx.clearRect(0, 0, W, H);
-    ctx.strokeStyle = '#e6e6e6';
+    const COLORS = dark.matches ? ['#69d8c1', '#ff8982', '#79baf5', '#c1d997', '#fab762']
+                                : ['#00796b', '#d94743', '#276fca', '#709319', '#ce7a0a'];
+    ctx.strokeStyle = dark.matches ? '#2b403b' : '#dce6e4';
     ctx.lineWidth = 1;
     for (let i = 1; i <= 3; i++) {
       const y = H * i / 4;
@@ -1621,8 +1718,9 @@ function buildPlot(w) {
     lo -= pad; hi += pad;
     const span = hi - lo;
     const maxPts = Math.max(2, n.max || 200);
-    const spanPts = (n.window > 0) ? Math.max(2, pts.length) : maxPts;
-    const stepX = W / (spanPts - 1);
+    // 抽稀后保留原始采样点的时间跨度，满窗口时末点应在右边缘。
+    const fraction = n.window > 0 ? 1 : Math.min(1, ((n.count || pts.length) - 1) / (maxPts - 1));
+    const stepX = W * fraction / (pts.length - 1);
 
     for (let k = 0; k < ch; k++) {
       ctx.beginPath();
@@ -1647,18 +1745,16 @@ function buildPlot(w) {
       if (k) txt += '  ';
       txt += names[k] + '=' + Number(lastP[k]).toFixed(2);
     }
-    ctx.fillStyle = '#666';
+    ctx.fillStyle = dark.matches ? '#a3b9b3' : '#526765';
     ctx.font = '18px sans-serif';
     ctx.fillText(txt, 8, 22);
   }
 
-  draw(w);
   return {root: c, update: draw};
 }
 
 function buildImage(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const img = el('img', 'shot');
   c.appendChild(img);
   let seq = -1;
@@ -1684,8 +1780,7 @@ let axisSeq = 0;
 const activePads = new Set();
 
 function buildJoystick(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const wrap = el('div', 'pads');
   const updaters = [];
 
@@ -1809,38 +1904,45 @@ function buildJoystick(w) {
 }
 
 function buildList(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const box = el('div', 'list');
   c.appendChild(box);
   let sig = '';
-  const fill = (items, index) => {
-    box.innerHTML = '';
-    (items || []).forEach((it, i) => {
-      const row = el('div', 'listrow' + (i === index ? ' on' : ''), it);
-      row.addEventListener('click', () => send(w.id, 'set_index', i));
-      box.appendChild(row);
-    });
-  };
-  fill(w.items || [], w.index);
-  sig = JSON.stringify(w.items || []) + '#' + w.index;
+  let selected = -1;
   return {
     root: c,
     update(n) {
       box.style.maxHeight = n.maxHeight > 0 ? n.maxHeight + 'px' : '';
-      const s = JSON.stringify(n.items || []) + '#' + n.index;
-      if (s !== sig) { sig = s; fill(n.items || [], n.index); }
+      const s = JSON.stringify(n.items || []);
+      if (s !== sig) {
+        sig = s;
+        selected = -1;
+        box.innerHTML = '';
+        (n.items || []).forEach((item, i) => {
+          const row = el('button', 'listrow', item);
+          row.addEventListener('click', () => send(w.id, 'set_index', i));
+          box.appendChild(row);
+        });
+      }
+      if (selected !== n.index) {
+        box.children[selected]?.classList.remove('on');
+        box.children[n.index]?.classList.add('on');
+        selected = n.index;
+      }
     }
   };
 }
 
 function buildTable(w) {
-  const c = card();
-  if (hasLabel(w)) c.appendChild(el('div', 'title', w.label));
+  const c = field(w);
   const wrap = el('div');
   wrap.style.overflowX = 'auto';
   c.appendChild(wrap);
   const draw = n => {
+    wrap.style.maxHeight = n.maxHeight > 0 ? n.maxHeight + 'px' : '';
+    const sig = JSON.stringify([n.cols, n.header, n.cells]);
+    if (sig === wrap._sig) return;
+    wrap._sig = sig;
     wrap.innerHTML = '';
     const tbl = el('table', 'tbl');
     const cols = n.cols || 0;
@@ -1860,10 +1962,6 @@ function buildTable(w) {
   };
   draw(w);
   return {root: c, update: draw};
-}
-
-function hasLabel(w) {
-  return !!(w && w.label);
 }
 
 const BUILDERS = {
@@ -1894,20 +1992,22 @@ const BUILDERS = {
   },
   Divider: w => ({root: el('hr'), update() {}}),
   PushButton: buildButton,
-  Switch: buildToggle,
-  CheckBox: buildCheckbox,
-  RadioButton: buildRadio,
+  Switch: buildOption,
+  CheckBox: buildOption,
+  RadioButton: buildOption,
   Slider: buildSlider,
   SpinBox: buildSpinBox,
   DoubleSpinBox: buildSpinBox,
-  Dial: buildDial,
+  Dial: buildSlider,
   LCDNumber: buildLcd,
+  Gauge: buildMeter,
+  Sparkline: buildMeter,
   ComboBox: buildSelect,
   ListWidget: buildList,
   TableWidget: buildTable,
   LineEdit: buildText,
-  TextEdit: buildTextArea,
-  PlainTextEdit: buildTextArea,
+  TextEdit: buildText,
+  PlainTextEdit: buildText,
   TextBrowser: buildOutput,
   ProgressBar: buildProgress,
   Plot: buildPlot,
@@ -1919,13 +2019,19 @@ const BUILDERS = {
 // ---------------------------------------------------------------- 布局树渲染
 
 function applyDisplay(ele, w) {
-  ele.style.display = (ele._stackHidden || (w && w.visible === false)) ? 'none' : '';
+  const hidden = ele._stackHidden || (w && w.visible === false);
+  ele.style.display = hidden ? 'none' : '';
+  if (ele._formRow) ele._formRow.style.display = hidden ? 'none' : '';
 }
 
 function updateCommon(n, w) {
   if (!n || !w) return;
   applyDisplay(n.root, w);
   n.root.title = w.tooltip || '';
+  if (n.root._title) {
+    n.root._title.hidden = !w.label;
+    if (n.root._title.textContent !== (w.label || '')) n.root._title.textContent = w.label || '';
+  }
   const disabled = w._inactive || w.enabled === false;
   if (disabled !== n.disabled) {
     if (disabled && n.dispose) n.dispose();
@@ -1944,7 +2050,7 @@ function isExpandingNode(node) {
   if (!node) return false;
   if (node.kind === 'layout') return node.type !== 'form';
   const t = node.type;
-  return ['Slider', 'ProgressBar', 'LineEdit', 'TextEdit', 'PlainTextEdit',
+  return ['Gauge', 'Sparkline', 'Slider', 'ProgressBar', 'LineEdit', 'TextEdit', 'PlainTextEdit',
           'TextBrowser', 'ComboBox', 'Plot', 'ImageWidget', 'ListWidget',
           'TableWidget', 'SpinBox', 'DoubleSpinBox', 'ScrollArea', 'Widget',
           'GroupBox', 'TabWidget', 'StackedWidget', 'Splitter'].indexOf(t) >= 0;
@@ -2038,6 +2144,8 @@ function renderLayout(node) {
       const row = el('div', 'formrow');
       if (c.title) row.appendChild(el('div', 'flabel', c.title));
       const ele = renderChild(c, 'form', node);
+      ele._formRow = row;
+      applyDisplay(ele, c.node);
       ele.style.flex = '1 1 0';
       ele.style.minWidth = '0';
       row.appendChild(ele);
@@ -2084,12 +2192,23 @@ function renderChildrenVbox(container, node, gap) {
 function renderTabs(node) {
   const root = el('div', 'tabs');
   const bar = el('div', 'tabbar');
+  bar.setAttribute('role', 'tablist');
   root.appendChild(bar);
   const pages = [];
   const tabs = [];
   (node.children || []).forEach((c, i) => {
     const tab = el('button', 'tab', c.title || ('页 ' + (i + 1)));
     tab.type = 'button';
+    tab.setAttribute('role', 'tab');
+    tab.addEventListener('keydown', ev => {
+      const delta = ev.key === 'ArrowLeft' ? -1 : ev.key === 'ArrowRight' ? 1 : 0;
+      if (delta) {
+        ev.preventDefault();
+        const next = tabs[(i + delta + tabs.length) % tabs.length];
+        next.focus();
+        next.click();
+      }
+    });
     tab.addEventListener('click', () => send(node.id, 'set_index', i));
     bar.appendChild(tab);
     tabs.push(tab);
@@ -2099,10 +2218,27 @@ function renderTabs(node) {
       pages.push({ele, node: c.node});
     }
   });
-  const n0 = nodes.get(node.id);
+  let selected = -1;
   const update = n => {
     const idx = Number(n.currentIndex) || 0;
-    tabs.forEach((t, i) => t.classList.toggle('on', i === idx));
+    tabs.forEach((t, i) => {
+      const label = n.children[i].title || ('页 ' + (i + 1));
+      if (t.textContent !== label) t.textContent = label;
+      t.classList.toggle('on', i === idx);
+      t.setAttribute('aria-selected', String(i === idx));
+      t.tabIndex = i === idx ? 0 : -1;
+    });
+    if (idx !== selected && tabs[idx]) {
+      selected = idx;
+      // Select the matching tab after mounting without scrolling the page.
+      requestAnimationFrame(() => {
+        if (idx !== selected || !bar.isConnected) return;
+        const target = tabs[idx].getBoundingClientRect();
+        const viewport = bar.getBoundingClientRect();
+        if (target.left < viewport.left) bar.scrollLeft += target.left - viewport.left;
+        else if (target.right > viewport.right) bar.scrollLeft += target.right - viewport.right;
+      });
+    }
     pages.forEach((p, i) => {
       p.ele._stackHidden = i !== idx;
       if (p.node.kind === 'layout') p.ele.style.display = p.ele._stackHidden ? 'none' : '';
@@ -2145,12 +2281,17 @@ function renderContainerWidget(node) {
     const box = el('div', 'groupbox');
     const title = el('div', 'gtitle');
     const cb = el('span', 'box');
-    cb.style.cssText = 'display:none;width:14px;height:14px;border:1.5px solid #999;border-radius:3px;vertical-align:-2px;margin-right:6px;text-align:center;line-height:12px;font-size:11px';
     const titleTx = el('span', '', node.text || node.label || '');
     title.appendChild(cb); title.appendChild(titleTx);
     let checkable = !!node.checkable, checked = !!node.checked;
     title.addEventListener('click', () => {
       if (checkable) send(node.id, 'set_flag', !checked);
+    });
+    title.addEventListener('keydown', ev => {
+      if (checkable && (ev.key === 'Enter' || ev.key === ' ')) {
+        ev.preventDefault();
+        title.click();
+      }
     });
     box.appendChild(title);
     const body = el('div');
@@ -2164,10 +2305,17 @@ function renderContainerWidget(node) {
         const tx = st.text || st.label || '';
         titleTx.textContent = tx;
         title.style.display = (tx || checkable) ? '' : 'none';
-        cb.style.display = checkable ? 'inline-block' : 'none';
-        cb.style.background = checked ? '#111' : 'transparent';
-        cb.style.color = '#fff';
-        cb.textContent = checked ? '✓' : '';
+        cb.hidden = !checkable;
+        cb.classList.toggle('on', checked);
+        if (checkable) {
+          title.tabIndex = 0;
+          title.setAttribute('role', 'checkbox');
+          title.setAttribute('aria-checked', String(checked));
+        } else {
+          title.removeAttribute('tabindex');
+          title.removeAttribute('role');
+          title.removeAttribute('aria-checked');
+        }
         title.style.cursor = checkable ? 'pointer' : '';
       }
     };
@@ -2228,6 +2376,7 @@ function syncAvailability(node, visible = true, enabled = true) {
   visible = visible && node.visible !== false;
   enabled = enabled && node.enabled !== false;
   node._inactive = !visible || !enabled;
+  node._hidden = !visible;
   if (node.type === 'GroupBox' && node.checkable && !node.checked) enabled = false;
   const stack = ['TabWidget', 'StackedWidget', 'stack'].includes(node.type);
   const index = Number(node.currentIndex) || 0;
@@ -2252,7 +2401,8 @@ function treeKey(node) {
   }
   let k = node.id + ':' + node.type;
   if (node.type === 'Splitter') k += ':' + node.orientation;
-  if (node.children) k += '[' + node.children.map(childKey).join(',') + ']';
+  if (node.type === 'TabWidget') k += '[' + (node.children || []).map(c => treeKey(c.node)).join(',') + ']';
+  else if (node.children) k += '[' + node.children.map(childKey).join(',') + ']';
   return k;
 }
 
@@ -2293,7 +2443,9 @@ function applyTree(msg) {
   } else {
     updateTree(tree);
   }
-  document.getElementById('stat').textContent = '已连接';
+  const stat = document.getElementById('stat');
+  if (stat.textContent !== '已连接') stat.textContent = '已连接';
+  stat.classList.add('online');
 }
 
 async function refresh() {
@@ -2302,7 +2454,11 @@ async function refresh() {
     const msg = JSON.parse(await r.text());
     if (!wsOk) applyTree(msg);
   } catch (e) {
-    document.getElementById('stat').textContent = '断开';
+    if (!wsOk) {
+      const stat = document.getElementById('stat');
+      stat.textContent = '断开';
+      stat.classList.remove('online');
+    }
   }
 }
 
@@ -2463,6 +2619,6 @@ setInterval(() => { if (!wsOk) refresh(); }, 1000);
   };
 })();
 
-console.log('AnsyLab page v4');
+console.log('AnsyLab page v5');
 </script></body></html>
 """

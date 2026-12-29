@@ -50,7 +50,7 @@ _Native = jclass("com.ansylab.vision.NativeCamera")
 
 __all__ = [
     "Camera", "Frame", "display", "clear_widgets", "YOLO", "log", "stats",
-    "Imu", "imu", "imu_available", "Magnetometer", "magnetometer",
+    "Imu", "imu", "imu_available", "Magnetometer", "magnetometer", "Speaker",
     "magnetometer_available", "Serial", "serial_list", "running", "sleep", "web",
     "exec_", "exec", "process_events",
     # 布局
@@ -65,7 +65,7 @@ __all__ = [
     "Switch", "Slider", "SpinBox", "DoubleSpinBox", "LineEdit", "TextEdit",
     "PlainTextEdit", "TextBrowser", "ProgressBar", "Dial", "LCDNumber",
     "ComboBox", "ListWidget", "TableWidget", "Plot", "ImageWidget",
-    "Joystick", "VideoWidget",
+    "Joystick", "VideoWidget", "Gauge", "Sparkline",
     # 旧版工厂（兼容老程序）
     "slider", "button", "toggle", "label", "text_input", "text_output",
     "joystick", "double_joystick", "combo_box", "progress_bar", "image",
@@ -74,6 +74,13 @@ __all__ = [
 ]
 
 _display_cache = None  # (w, h, ndarray)
+
+
+def __getattr__(name):
+    if name == "Speaker":
+        from ansylab_speaker import Speaker
+        return Speaker
+    raise AttributeError("module 'ansylab' has no attribute %r" % name)
 
 
 def _view(addr, width, height, row_stride=None):
@@ -164,7 +171,9 @@ def sleep(seconds):
         _check_stop()
         if _poll_owners:
             process_events()
-        time.sleep(0.01)
+        remaining = end - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.01, remaining))
 
 
 # 旋转用的复用缓冲（同一时刻只有一帧在被处理，所以单块够用）
@@ -720,7 +729,7 @@ def stats():
 
 # ---------------------------------------------------------------- 资源注册表
 #
-# 脚本被强制结束时（切页、停止、崩溃），Python 侧持有的 YOLO/串口/相机/IMU/磁力计
+# 脚本被强制结束时（切页、停止、崩溃），Python 侧持有的 YOLO/串口/相机/IMU/磁力计/扬声器
 # 必须逐个 close，否则下一轮会拿到泄漏的 ORT/QNN 会话或打不开同一串口。
 # 函数局部变量可能在 finally 前回收。每种设备由一个后端单例提供，保留最近的所有者。
 _RESOURCES = {}
@@ -2518,6 +2527,88 @@ class ProgressBar(Widget):
         return "<ProgressBar %.0f>" % self.value()
 
 
+class _Meter(Widget):
+    """只读数值控件。数值按量程截断，decimals 仅控制显示精度。"""
+
+    def __init__(self, title="", minimum=0, maximum=100, value=0,
+                 unit="", decimals=1, parent=None):
+        lo, hi = self._range(minimum, maximum)
+        value = self._finite(value)
+        decimals = self._precision(decimals)
+        super().__init__(label=title)
+        _Bridge.widgetSetRange(self.id, lo, hi, 1.0)
+        self.setDecimals(decimals)
+        self.setUnit(unit)
+        self.setValue(value)
+        if parent is not None:
+            self._attach_initial(parent)
+
+    @staticmethod
+    def _finite(v):
+        v = float(v)
+        if not math.isfinite(v):
+            raise ValueError("仪表数值必须为有限数")
+        return v
+
+    @classmethod
+    def _range(cls, minimum, maximum):
+        lo, hi = cls._finite(minimum), cls._finite(maximum)
+        if hi <= lo or not math.isfinite(hi - lo):
+            raise ValueError("量程必须有限，且 maximum 大于 minimum")
+        return lo, hi
+
+    @staticmethod
+    def _precision(n):
+        if not 0 <= int(n) <= 6:
+            raise ValueError("decimals 应为 0 到 6")
+        return int(n)
+
+    def minimum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[0])
+
+    def maximum(self):
+        return float(str(_Bridge.widgetRange(self.id)).split(",")[1])
+
+    def setRange(self, minimum, maximum):
+        lo, hi = self._range(minimum, maximum)
+        _Bridge.widgetSetRange(self.id, lo, hi, 1.0)
+
+    def setValue(self, value):
+        _Bridge.widgetSetValue(self.id, self._finite(value))
+
+    def value(self):
+        return float(_Bridge.widgetValue(self.id))
+
+    def setUnit(self, unit):
+        self._setStr("suffix", str(unit))
+
+    def unit(self):
+        return self._getStr("suffix")
+
+    def setDecimals(self, decimals):
+        _Bridge.widgetSetInt(self.id, "decimals", self._precision(decimals))
+
+    def decimals(self):
+        return int(_Bridge.widgetInt(self.id, "decimals"))
+
+
+class Gauge(_Meter):
+    """半圆仪表盘，可显示负数、单位和当前值。"""
+    NODE_TYPE = "gauge"
+
+
+class Sparkline(_Meter):
+    """最近 60 次读数的趋势线，初始值为第一个采样点。"""
+    NODE_TYPE = "sparkline"
+
+    def points(self):
+        return list(_Bridge.sparklinePoints(self.id))
+
+    def clear(self):
+        """清空历史点，保留当前读数。"""
+        _Bridge.plotClear(self.id)
+
+
 class Dial(Widget):
     """圆形旋钮（PyQt Dial）。"""
 
@@ -3071,7 +3162,8 @@ class Plot(Widget):
     def __init__(self, points=200, channels=1, y_min=None, y_max=None,
                  window=0.0, title="", parent=None):
         super().__init__(parent=None)
-        _Bridge.widgetSetInt(self.id, "plotPoints", int(points))
+        self._n = max(2, int(points))
+        _Bridge.widgetSetInt(self.id, "plotPoints", self._n)
         _Bridge.widgetSetInt(self.id, "plotChannels", int(channels))
         if y_min is not None:
             _Bridge.widgetSetFloat(self.id, "plotYMin", float(y_min))
@@ -3081,7 +3173,6 @@ class Plot(Widget):
             _Bridge.widgetSetFloat(self.id, "plotWindow", float(window))
         if title:
             self.setLabel(str(title))
-        self._n = max(2, int(points))
         self._ch = max(1, min(5, int(channels)))
         self._y = (y_min, y_max)
         self._win = float(window or 0.0)
@@ -3093,7 +3184,7 @@ class Plot(Widget):
     def push(self, *values):
         """推一个点：1~5 个数。"""
         vals = [float(v) for v in values[:5]]
-        if not vals:
+        if not vals or not all(math.isfinite(v) for v in vals):
             return self
         self._plot.append(vals)
         self._times.append(time.monotonic())

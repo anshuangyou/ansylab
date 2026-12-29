@@ -124,7 +124,7 @@ def _patch_cv2():
 
 # 只隔离用户项目。标准库和应用自身的桥接模块始终从运行时加载。
 _RUNTIME_NAMES = getattr(sys, "stdlib_module_names", frozenset()) | {
-    "ansylab", "ansylab_web", "runner", "java", "android", "chaquopy", "cv2", "numpy",
+    "ansylab", "ansylab_web", "ansylab_speaker", "runner", "java", "android", "chaquopy", "cv2", "numpy",
 }
 
 
@@ -223,6 +223,8 @@ def run_file(path, generation=None):
 
         ansylab._bind_session(gen)
         ansylab._check_stop()
+        # 入口目录与项目导入路径一致，脚本可自行修改 sys.path 而不改变资源根目录。
+        ansylab._script_dir = os.path.dirname(os.path.abspath(path))
         ansylab._autostart_web()      # 设置里开了「网页控制」就自动起服务
         ansylab.log("[py] 开始执行 " + str(path))
         with open(path, encoding="utf-8") as f:

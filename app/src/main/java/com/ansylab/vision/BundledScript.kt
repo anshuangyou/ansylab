@@ -15,11 +15,38 @@ internal object BundledScript {
         "widget" to "39fb4a28c58d9136bbccf50e44eb1455049a53c6f06b24643e17aabaa2a41ce4",
         "yolo" to "86372452f236160d98b3dda6291ecd18f414545db48834add590763f230a90ed",
         "serial" to "c095e96cb3193c080209f37430961eeb0a879711a57365652a16798ef3898cb6",
-        "imu" to "29baaa37e7b41155ecd62d4cb6cd2176309a2d3cd76bf85196e543bc15310bc7"
+        "imu" to "29baaa37e7b41155ecd62d4cb6cd2176309a2d3cd76bf85196e543bc15310bc7",
+        // sensor 首次安装时记录当前入口的指纹，没有可直接覆盖的旧版本。
+        "sensor" to ""
     )
 
     private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { "%02x".format(it) }
+
+    /** sensor 是原 imu 的后继示例，已删除旧示例的用户不重复安装。 */
+    fun imuWasRemoved(apps: File, seeded: Set<String>): Boolean =
+        "imu" in seeded && !File(apps, "imu").exists()
+
+    /** 仅在 sensor 安装成功后归档完全未改动的旧示例。用户项目、额外文件和旧备份均保留原位。 */
+    fun archiveOriginalImu(apps: File, recorded: String, icon: ByteArray): Boolean =
+        synchronized(AppInstaller) {
+            val dir = AppInstaller.child(apps, "imu") ?: return false
+            val files = dir.listFiles() ?: return false
+            if (files.map { it.name }.toSet() != setOf("main.py", "icon.png") ||
+                files.any { Files.isSymbolicLink(it.toPath()) || !it.isFile }) return false
+            val entry = File(dir, "main.py")
+            val oldIcon = File(dir, "icon.png")
+            if (entry.length() > 1024 * 1024 ||
+                digest(entry.readBytes()) != recorded.ifEmpty { original.getValue("imu") } ||
+                oldIcon.length() != icon.size.toLong() || !oldIcon.readBytes().contentEquals(icon)) return false
+
+            val backup = File(apps.parentFile, ".demo-backup")
+            if (Files.isSymbolicLink(backup.toPath()) || (!backup.isDirectory && !backup.mkdir())) return false
+            val target = AppInstaller.child(backup, "imu") ?: return false
+            if (target.exists()) return false
+            Files.move(dir.toPath(), target.toPath())
+            true
+        }
 
     /** 仅限旧版已登记、尚未写入新版入口指纹的 yolo。保留已存在的所有文件。 */
     fun repairLegacyModel(entry: File, originalEntry: String, open: (String) -> InputStream): Boolean {

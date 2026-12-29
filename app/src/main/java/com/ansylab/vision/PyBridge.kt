@@ -35,6 +35,7 @@ object PyBridge {
 
     fun leaveScript() {
         stopRequested.set(true)
+        SpeakerOutput.endSession(sessionGen())
         cameraRef = null
         owner = null
     }
@@ -643,10 +644,7 @@ object PyBridge {
      * 网页上点确定就没有任何反应。
      */
     @JvmStatic
-    fun widgetSubmitText(id: String, text: String) {
-        WidgetStore.setText(id, text)
-        WidgetStore.markSubmitted(id)
-    }
+    fun widgetSubmitText(id: String, text: String) = WidgetStore.submitText(id, text)
 
     @JvmStatic
     fun widgetJoystickEpoch(id: String): Long = WidgetStore.joystickEpoch(id)
@@ -724,6 +722,9 @@ object PyBridge {
     /** 模型 metadata 里的输入尺寸；0 表示模型没写。 */
     @JvmStatic
     fun yoloImgsz(): Int = YoloSession.modelImgsz
+
+    @JvmStatic
+    fun sparklinePoints(id: String): DoubleArray = WidgetStore.sparklinePoints(id)
 
     /** 折线图时间戳（毫秒），导出 CSV 用。 */
     @JvmStatic
@@ -856,6 +857,8 @@ object PyBridge {
     fun requestStop() {
         // 停止请求不会转移所有权，原任务仍需清理自己的资源。
         stopRequested.set(true)
+        // 脚本可能阻塞在第三方库中。立即取消当前会话的音频，异步释放播放器。
+        SpeakerOutput.endSession(sessionGen())
     }
 
     /** 开新会话：清掉停止标志并换一个代号，返回给脚本记住。 */

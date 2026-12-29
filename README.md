@@ -1,10 +1,16 @@
 # AnsyLab
 
-在 Android 手机上用 Python 调用相机、骁龙 NPU、IMU 和 USB 串口。把 `main.py` 和模型放进同一文件夹即可导入运行，修改脚本后无需重新编译 APK。
+在 Android 手机上用 Python 调用相机、骁龙 NPU、传感器、扬声器和 USB 串口。把 `main.py` 和模型放进同一文件夹即可导入运行，修改脚本后无需重新编译 APK。
 
 [下载正式签名 APK](https://github.com/anshuangyou/ansylab/releases/latest) · [快速开始](#3-快速开始) · [Python API](#7-python-api) · [模型要求](#8-模型要求)
 
-**[v1.10 正式版](https://github.com/anshuangyou/ansylab/releases/tag/v1.10) · 自定义界面布局和磁力计**
+**[v1.11 正式版](https://github.com/anshuangyou/ansylab/releases/tag/v1.11) · 仪表、扬声器和多页传感器示例**
+
+- 打开 `widget → 仪表`，拖动滑块查看半圆仪表和最近 60 次调节的趋势，点击「试听 150 毫秒」播放提示音。详见 [扬声器 API](docs/speaker.md)。
+- 打开 `sensor`，在加速度、陀螺仪、姿态和磁力计四页间切换。可同时采集可用通道，暂停后查看曲线、导出 CSV。原版 `imu` 的升级规则见 [内置程序](#11-内置程序)。
+- 手机和网页减少标签页、分组与控件的重复边框，修复隐藏表单行、只读输入、网页草稿丢失和部分曲线显示问题。版本号 28，沿用原正式签名。
+
+**[v1.10](https://github.com/anshuangyou/ansylab/releases/tag/v1.10) · 自定义界面布局和磁力计**
 
 - 打开内置 `widget` 示例，查看布局、标签页和控件回调。新脚本可用 `VBoxLayout`、`GridLayout` 等组织界面。旧工厂函数仍可使用，`region` 参数不再决定分区。画面缩放改由 `VideoWidget.setScaleMode()` 设置。
 - 手机和网页切换标签页、禁用分组或隐藏控件时，摇杆回中，已失效的点击不会带到下一页。重新操作摇杆时请松开后再按。
@@ -97,7 +103,8 @@ while ansylab.running():
 | 相机 | CameraX 取帧，零拷贝到 Python，支持多摄像头、固定帧率、对焦模式、闪光灯 |
 | NPU | ONNX Runtime + QNN EP，Hexagon HTP 上运行；设计覆盖骁龙 888 ~ 8 Elite Gen 5，实测 888 / 8 Gen 2 / 8 Gen 3 / 8 Elite |
 | 显示 | `AHardwareBuffer` 零拷贝上屏，支持等比留边 / 铺满 / 裁切 |
-| 控件 | PyQt 风格布局（VBox/HBox/Grid/Form/Stacked）+ 容器（分组框/滚动区/标签页/堆叠/分割）+ 29 种控件，支持信号槽 |
+| 控件 | PyQt 风格布局（VBox/HBox/Grid/Form/Stacked）+ 容器（分组框/滚动区/标签页/堆叠/分割），支持仪表、趋势线和信号槽 |
+| 扬声器 | `ansylab.Speaker` 可播放本地音频与短提示音，支持循环、异步播放和独立音量 |
 | 传感器 | IMU（加速度、陀螺仪、旋转矢量、欧拉角）与独立磁力计接口（磁场、强度、航向、倾角、校准），可调采样率 |
 | 串口 | USB 转串口（CH340/CP210x/FTDI/PL2303），文本与 HEX |
 | 网页 | 局域网内浏览器看画面、操作控件、截图录制，无额外依赖 |
@@ -129,7 +136,7 @@ while ansylab.running():
 2. App 从 `apps/<名字>/` 读取 `main.py`，在独立线程里用 CPython 3.10（Chaquopy 内置）执行
 3. 脚本调用 `ansylab` 的 API，通过 JNI 驱动 Kotlin 层；界面更新被投递到主线程
 4. 返回主页或切页 → 脚本收到停止信号，`while ansylab.running()` 退出
-5. 框架统一释放资源：相机、串口、IMU、YOLO 会话，不会残留到下一个程序
+5. 框架在脚本结束时释放相机、串口、传感器、播放器和 YOLO 会话
 
 同一时刻只运行一个脚本，启动新程序会先停止旧脚本。运行期间可用 `import helper` 导入与 `main.py` 同目录的 `helper.py` 或项目内的包。退出时清理本次项目模块，避免同名文件串用。请避开标准库和运行时保留名称。
 
@@ -183,7 +190,7 @@ adb shell am start -n com.ansylab.vision/.MainActivity \
 | 自己训练模型 | 见第 10 节：标注 → 训练 → `tools/model_convert` 转 ONNX → 导入 |
 | 加新的传感器算法 | 用 `imu.sample()` 取原始数据，在 Python 里做滤波 / 融合（自带 scipy） |
 | 接硬件协议 | `ansylab.Serial` 收发，自定义帧格式与校验 |
-| 自定义界面 | PyQt 风格布局与控件自由组合：`VBoxLayout` / `GridLayout` / `FormLayout` + 29 种控件 + 信号槽 |
+| 自定义界面 | PyQt 风格布局与控件自由组合：`VBoxLayout` / `GridLayout` / `FormLayout` + 仪表、趋势线等控件 + 信号槽 |
 | 远程控制 / 看画面 | 设置里打开「网页控制」，浏览器即可操作，脚本无需改代码 |
 | 新增一个程序 | 新建目录 + `main.py` + `icon.png`，导入即出现在主页 |
 
@@ -232,6 +239,8 @@ app/src/main/
     LogFragment.kt         日志页
     WidgetStore.kt         控件模型仓库
     WidgetViews.kt         控件视图构建
+    MeterView.kt           半圆仪表盘与趋势线
+    SpeakerOutput.kt       本地音频播放和提示音
     JoystickView.kt        自绘摇杆
     CameraController.kt    CameraX 取帧、闪光灯、帧率控制
     CameraCatalog.kt       相机枚举、手电筒能力
@@ -248,7 +257,8 @@ app/src/main/
     LocaleHelper.kt        语言切换
     PyBridge.kt            Python ↔ Kotlin 桥
   python/
-    ansylab.py             Python API（相机/显示/控件/IMU/串口/YOLO/网页）
+    ansylab.py             Python API（相机/显示/控件/传感器/扬声器/串口/YOLO/网页）
+    ansylab_speaker.py     扬声器接口与脚本资源管理
     ansylab_web.py         网页控制台（标准库 http.server）
     runner.py              脚本执行器
   cpp/native-lib.cpp       零拷贝帧池、AHardwareBuffer 显示缓冲
@@ -266,7 +276,7 @@ wheels/                    离线 pip 依赖
 
 1. 在 [Releases](https://github.com/anshuangyou/ansylab/releases/latest) 下载 `AnsyLab-<版本>.apk`，安装到 Android 11 或以上的 arm64 手机。已安装同签名旧版时可直接覆盖升级。
 2. 打开 `yolo`，授权相机。画面左上角显示当前后端和帧率。首次运行需等待模型编译。
-3. 主页还有串口助手 `serial`、姿态曲线 `imu` 和控件示例 `widget`。点「+」可导入自己的项目文件夹或 ZIP。
+3. 主页还有串口助手 `serial`、传感器演示 `sensor` 和控件示例 `widget`。点「+」可导入自己的项目文件夹或 ZIP。
 4. 需要远程控制时，在可信局域网内打开「设置 → 网页控制」，设置访问密码，再用浏览器访问应用显示的地址。
 
 ### 构建
@@ -354,7 +364,7 @@ apps/yolo/
 
 首次启动会请求相机权限；未授权时 `Camera.open()` 拿不到画面，其余功能正常。
 
-预置示例：APK 内置 `yolo` / `serial` / `imu` / `widget` 四个程序（`assets/demo/`）。
+预置示例：APK 内置 `yolo` / `serial` / `sensor` / `widget` 四个程序（`assets/demo/`）。
 示例按目录逐项安装。已删除的示例不会随升级恢复。原版入口脚本的更新规则见[内置程序](#11-内置程序)。
 
 卸载：长按图标进入选择模式（显示 ×），点击 × 确认删除；点击空白处或图标退出。
@@ -620,6 +630,8 @@ ansylab.root.addLayout(page)
 | `DoubleSpinBox(..., decimals=2)` | 浮点输入框 | `.value()` | `.setDecimals(n)` | `valueChanged(float)` |
 | `Dial(minimum=0, maximum=100, value=0, step=1)` | 圆形旋钮：旋钮完整不裁切，相对角度拖动（不会从左侧滑到右侧跳变），可加刻度 / 环绕 | `.value()`、`.wrapping()`、`.notchesVisible()` | `.setValue(v)`、`.setWrapping(b)`、`.setNotchesVisible(b)` | `valueChanged(float)` |
 | `LCDNumber(digits=4)` | 数码管数字，支持 10/16/8/2 进制 | `.value()`、`.intValue()`、`.mode()` | `.display(v)` / `.setValue(v)`、`.setDigitCount(n)`、`.setMode(k)` / `.setHexMode()` 等 | — |
+| `Gauge(title="", minimum=0, maximum=100, value=0, unit="", decimals=1, parent=None)` | 半圆仪表盘 | `.value()`、`.minimum()`、`.maximum()`、`.unit()`、`.decimals()` | `.setValue(v)`、`.setRange(lo,hi)`、`.setUnit(s)`、`.setDecimals(n)` | 只读 |
+| `Sparkline(...)` | 参数同 `Gauge`，显示最近 60 个点 | 同上，`.points()` 读取历史 | 同上，`.clear()` 清空历史、保留当前读数 | 只读 |
 | `ProgressBar(minimum=0, maximum=100, value=0)` | 进度条，可自定义文本（`%p` `%v` `%m`）、隐藏文本、忙碌动画 | `.value()`、`.format()` | `.setValue(v)`、`.setRange`、`.setFormat("%p%")`、`.setTextVisible(b)`、`.setIndeterminate(bool)`、`.reset()` | — |
 | `ComboBox(items=None, index=0)` | 下拉框 | `.currentIndex()`、`.currentText()`、`.items()`、`.count()` | `.setCurrentIndex(i)`、`.addItem(s)`、`.addItems(l)`、`.insertItems(i, l)`、`.removeItem(i)`、`.setItemText(i, s)`、`.findText(s)`、`.clear()` | `currentIndexChanged(int)`、`currentTextChanged(str)`、`activated(int)` |
 | `ListWidget()` | 列表（不设高度时按内容撑开） | `.currentRow()`、`.currentItem()`、`.items()` | `.addItem(s)` / `.addItems(l)`、`.insertItem(i, s)`、`.takeItem(i)`、`.removeItem(i)`、`.findText(s)`、`.setCurrentRow(i)`、`.clear()` | `currentRowChanged(int)`、`itemClicked(int)` |
@@ -709,6 +721,22 @@ ansylab.exec_()          # 事件循环：阻塞在这里，自动派发信号�
 - 旧工厂忽略 `region=`（已无固定区 / 折叠区），直接创建对应的新控件并挂到 `root`（按顺序从上到下排），返回带旧属性风格的包装对象
 - `double_joystick` 内部用 `GroupBox + HBoxLayout` 放两个 `Joystick` 实现
 - 新程序请直接用 7.4 的 `VBoxLayout` + `VideoWidget/Slider/Label...`；兼容层只为老程序保留，网页控制台同样兼容旧接口
+
+#### 仪表与趋势线
+
+两种控件都支持负值。量程须满足 `minimum < maximum`，读数会限制在量程内。`decimals` 取 0 到 6，仅影响显示。趋势线的第一个点为初始值，每次写入新点都保留，含重复读数。
+
+```python
+import ansylab as lab
+
+gauge = lab.Gauge("温度", -20, 80, 23.5, "°C", parent=lab.root)
+trend = lab.Sparkline("温度趋势", -20, 80, 23.5, "°C", parent=lab.root)
+slider = lab.Slider(lab.Horizontal, minimum=-20, maximum=80,
+                    value=23.5, step=0.1, parent=lab.root)
+slider.valueChanged.connect(gauge.setValue)
+slider.valueChanged.connect(trend.setValue)
+lab.exec_()
+```
 
 ### 7.5 折线图
 
@@ -1002,6 +1030,19 @@ web.stop()
 
 ---
 
+### 7.10 扬声器
+
+```python
+import ansylab
+
+with ansylab.Speaker(volume=0.3) as speaker:
+    speaker.beep(880, 150, wait=True)
+    # 项目中有 sounds/ok.wav 时可播放文件
+    # speaker.play("sounds/ok.wav", wait=True)
+```
+
+默认异步播放，脚本退出会停止声音。短脚本可用 `wait=True`。相对路径从入口脚本目录解析。播放器使用 Android 当前媒体输出，连接耳机或蓝牙音箱时可能从外设播放。单通道，新声音会替换上一段，仅调整本播放器音量。详见 [文件播放、循环与停止示例](docs/speaker.md)。
+
 ## 8. 模型要求
 
 NPU 通过 ONNX Runtime 的 QNN EP 执行，模型图必须满足以下条件：
@@ -1251,10 +1292,14 @@ python tools/model_convert/convert.py runs/detect/train/weights/best.pt \
 | `apps/serial` | 串口助手：文本/HEX 双栏、折线图（`%f,%f,...`，最多 5 路）、自定义指令、命令序列、接收自动保存、导出日志、自动发送、DTR/RTS |
 | `apps/yolo` | NPU 检测：摄像头/闪光灯选择、分辨率/帧率下拉、置信度、类别过滤、类别名开关、统计重置 |
 | `apps/mouse` | 单类别鼠标检测（yolov8n，自训练；未随 APK 预置，需自行导入） |
-| `apps/widget` | 全部布局、控件与信号演示（4 个标签页） |
-| `apps/imu` | 姿态曲线：加速度 / 角速度 / 欧拉角，固定量程 + 10 秒窗口，可调采样率、暂停清零、导出 CSV |
+| `apps/widget` | 仪表与提示音、布局、选择、图表和摇杆，共 5 页 |
+| `apps/sensor` | 用 `TabWidget` 展示加速度、陀螺仪、姿态、磁力计。10 秒曲线，支持暂停、清零、分通道导出 CSV |
 
-四个内置程序来自 `assets/demo/`。`mouse` 需要自行导入。升级时会检查 `serial`、`yolo`、`imu` 和 `widget` 的入口文件指纹。只有仍与已知原版一致的 `main.py` 才会自动更新，现有模型、命令和设置保持原样。
+四个内置程序来自 `assets/demo/`。`mouse` 需要自行导入。升级时会检查 `serial`、`yolo`、`sensor` 和 `widget` 的入口文件指纹。只有仍与已知原版一致的 `main.py` 才会自动更新，现有模型、命令和设置保持原样。
+
+首次升级到 v1.11，应用会先安装 `sensor`。已登记的原版 `imu` 若入口和图标均未改动，且目录没有额外文件，会归档至数据目录的 `.demo-backup/imu`。改过的 `imu`、同名导入的项目和已有归档均保留。若此前已删除内置 `imu`，则跳过自动安装 `sensor`。可手动导入 [sensor 示例目录](app/src/main/assets/demo/sensor)。原有的 `ansylab.imu()` 接口继续可用。
+
+`sensor` 的 25、50、100、200 Hz 是请求频率。页面显示有效轮询频率，可能包含同一硬件采样的重复读取。游戏旋转向量给出相对方位角，需要磁航向时请查看磁力计页。各页可用性取决于设备硬件。导出时每个有数据的通道各写一份 CSV 到 `captures/`。
 
 旧版首次复制曾中断的 `yolo` 示例可能缺少模型。升级时会检查安装记录、入口及其余文件。符合原版特征且缺少 `yolov8n.onnx` 时会补齐一次。旧版没有单独记录模型删除操作，因此手动只删过原版模型的目录也可能触发此次补齐。删除整个示例或其入口后不会自动恢复。
 
@@ -1315,7 +1360,7 @@ python -m unittest discover -s app/src/test/python -p "test_serial_demo.py" -v
 | NPU 性能模式固定 burst | 不提供降频选项 |
 | 模型须整图可接管 | 见第 8 节；分段会导致 HTP 执行失败 |
 | 无 context 缓存 | 每次启动重新编译图，1.5–6 秒 |
-| APK 体积 | v1.10 正式版约 142 MiB，包含 Python 环境、QNN 运行库及内置模型 |
+| APK 体积 | v1.11 正式版约 142 MiB，包含 Python 环境、QNN 运行库及内置模型 |
 | NPU 机型覆盖 | SM8350（V68）、SM8550（V73）、SM8650（V75）和 SM8750（V79）的实测记录见页首。其他机型和自定义模型需单独验证 |
 
 ---

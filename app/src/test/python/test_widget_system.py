@@ -190,13 +190,14 @@ class FakeBridge:
         n = self._node(nid)
         if n:
             n["min"], n["max"], n["step"] = lo, (hi if hi > lo else lo + 1e-6), step
+            n["num"] = self._clamp(n, n["num"])
 
     def widgetRange(self, nid):
         n = self._node(nid)
         return "%s,%s,%s" % (n["min"], n["max"], n["step"]) if n else "0,1,0.01"
 
     def _clamp(self, n, v):
-        if n["type"] in ("slider", "progress", "spinbox", "dial"):
+        if n["type"] in ("slider", "progress", "spinbox", "dial", "gauge", "sparkline"):
             return max(n["min"], min(n["max"], v))
         return v
 
@@ -204,6 +205,8 @@ class FakeBridge:
         n = self._node(nid)
         if n:
             n["num"] = self._clamp(n, v)
+            if n["type"] == "sparkline":
+                n["samples"] = (n.get("samples", []) + [n["num"]])[-60:]
             self.rev += 1
 
     def widgetValue(self, nid):
@@ -370,7 +373,10 @@ class FakeBridge:
         pass
 
     def plotClear(self, nid):
-        pass
+        self.nodes[nid]["samples"] = []
+
+    def sparklinePoints(self, nid):
+        return self.nodes[nid].get("samples", [])
 
     def imageSet(self, nid, data):
         pass
@@ -483,6 +489,52 @@ class WidgetSystemTest(unittest.TestCase):
         spec2.loader.exec_module(self.web)
         self.app._bind_session(1)
         self.addCleanup(lambda: setattr(self.bridge, "stopped", True))
+
+    def test_meters_clamp_preserve_samples_and_sync_with_web(self):
+        box = self.app.VBoxLayout()
+        for cls in (self.app.Gauge, self.app.Sparkline):
+            meter = cls("温度", -60, 70, -10.25, "°C", 2, parent=box)
+            self.assertEqual((meter.unit(), meter.decimals(), meter.value()), ("°C", 2, -10.25))
+            meter.setValue(80)
+            self.assertEqual(meter.value(), 70)
+            meter.setRange(-20, 50)
+            self.assertEqual((meter.minimum(), meter.maximum(), meter.value()), (-20, 50, 50))
+            meter.setDecimals(1)
+            meter.setUnit("℃")
+            for i in range(70):
+                meter.setValue(i - 20)
+            state = self.web._describe(meter, self.bridge)
+            self.assertEqual((state["value"], state["unit"], state["decimals"]), (49, "℃", 1))
+        self.assertEqual(state["points"], list(range(-10, 50)))
+        meter.clear()
+        self.assertEqual(meter.points(), [])
+        self.assertEqual(meter.value(), 49)
+
+    def test_meter_rejects_invalid_range_and_nonfinite_before_registration(self):
+        count = len(self.bridge.nodes)
+        for args in ({"maximum": 0}, {"value": math.nan}, {"minimum": -math.inf},
+                     {"decimals": -1}, {"minimum": -1e308, "maximum": 1e308}):
+            with self.assertRaises(ValueError):
+                self.app.Gauge(**args)
+        self.assertEqual(len(self.bridge.nodes), count)
+        meter = self.app.Sparkline()
+        with self.assertRaises(ValueError):
+            meter.setValue(math.inf)
+        self.assertEqual(meter.points(), [0.0])
+
+    def test_plot_ignores_nonfinite_points_and_uses_same_point_limit(self):
+        p = self.app.Plot(points=1)
+        for v in (1, math.inf, 2, 3, math.nan):
+            p.push(v)
+        self.assertEqual(p.window_points(), [[2.0], [3.0]])
+        self.assertEqual(self.bridge.widgetInt(p.id, "plotPoints"), 2)
+
+    def test_short_sleep_uses_remaining_time(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 0, .001, .005]
+        with patch.object(self.app, "time", clock):
+            self.app.sleep(.005)
+        clock.sleep.assert_called_once_with(.004)
 
     # ---------------------------------------------------------- 布局
     def test_box_layout_builds_tree_and_stretch(self):
