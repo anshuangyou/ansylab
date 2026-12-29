@@ -1,6 +1,5 @@
 package com.ansylab.vision
 
-import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -12,32 +11,32 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object PyBridge {
 
-    @Volatile private var host: WeakReference<MainActivity>? = null
-    @Volatile private var owner: WeakReference<MainActivity>? = null
-    private val activityRef get() = owner ?: host
-    @Volatile private var cameraRef: CameraController? = null
+    private val bindings = ScriptBindings<MainActivity, CameraController>()
+    private val activityRef get() = bindings.activityRef
+    private val cameraRef get() = bindings.cameraRef?.get()
 
     private val stopRequested = AtomicBoolean(false)
 
     fun attach(activity: MainActivity) {
-        host = WeakReference(activity)
+        bindings.attach(activity)
     }
 
     fun detach(activity: MainActivity) {
-        if (host?.get() === activity) host = null
+        bindings.detach(activity)
     }
 
     /** 新 Activity 可能已创建，旧任务仍须在原宿主上完成清理。 */
     fun enterScript(activity: MainActivity, camera: CameraController) {
-        owner = WeakReference(activity)
-        cameraRef = camera
+        bindings.enter(activity, camera)
     }
 
     fun leaveScript() {
         stopRequested.set(true)
-        SpeakerOutput.endSession(sessionGen())
-        cameraRef = null
-        owner = null
+        try {
+            SpeakerOutput.endSession(sessionGen())
+        } finally {
+            bindings.leave()
+        }
     }
 
     /** 当前 Activity（可能为空）；给需要 Context 的模块用。 */

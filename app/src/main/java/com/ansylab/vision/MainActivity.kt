@@ -39,9 +39,6 @@ class MainActivity : AppCompatActivity() {
 
     private var displayBitmap: Bitmap? = null
 
-    /** 崩溃记录文件名。 */
-    private val CRASH_FILE = "crash_last.txt"
-
     /** 当前正在跑的脚本绝对路径 / 最近一次启动来源（防重复启动用）。 */
     private var runningPath: String? = null
 
@@ -133,10 +130,14 @@ class MainActivity : AppCompatActivity() {
      * 写完后把异常交回系统默认处理器，保证行为和原来一致（对话框/杀进程）。
      */
     private fun installCrashHandler() {
+        // 进程只注册一次。不要让默认异常处理器长期持有 Activity 或串起旧页面。
+        if (crashHandlerInstalled) return
+        val app = applicationContext
+        val version = appVersionSafe()
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
-                val f = java.io.File(Storage.logs(this), CRASH_FILE)
+                val f = java.io.File(Storage.logs(app), CRASH_FILE)
                 val sw = java.io.StringWriter()
                 error.printStackTrace(java.io.PrintWriter(sw))
                 val text = buildString {
@@ -146,15 +147,16 @@ class MainActivity : AppCompatActivity() {
                     append("thread: ").append(thread.name).append('\n')
                     append("device: ").append(DeviceInfo.model()).append('\n')
                     append("android: ").append(DeviceInfo.androidVersion()).append('\n')
-                    append("app: ").append(appVersionSafe()).append('\n')
+                    append("app: ").append(version).append('\n')
                     append("\n").append(sw.toString())
                 }
                 f.writeText(text)
-                log("[crash] 已记录到 " + f.absolutePath)
+                PyBridge.log("[crash] 已记录到 " + f.absolutePath)
             } catch (_: Throwable) {
             }
             prev?.uncaughtException(thread, error)
         }
+        crashHandlerInstalled = true
     }
 
     /** 上次是否异常退出：是就弹提示，可直接跳日志页。 */
@@ -614,6 +616,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val CRASH_FILE = "crash_last.txt"
+        private var crashHandlerInstalled = false
         private val scripts = ScriptQueue(PyBridge::newSession, PyBridge::requestStop)
 
         init {

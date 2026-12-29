@@ -22,6 +22,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
+import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -38,11 +39,12 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
  * Python 侧再按这个值转一次（见 ansylab.Frame）。
  */
 @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
-@android.annotation.SuppressLint("StaticFieldLeak")  // 传入的是 applicationContext
 class CameraController(
-    private val context: Context,
+    context: Context,
     host: LifecycleOwner
 ) {
+    // 传入的是 applicationContext，控制器只保留应用上下文。
+    private val context = context.applicationContext
     // CameraX 在宿主 DESTROYED 时会自行解绑，解绑后 ImageProxy 的地址立即失效。
     // 随页面暂停取帧，等最后一个读者归还后再销毁相机的生命周期。
     private val lifecycleOwner = CameraLifetime(host)
@@ -119,9 +121,8 @@ class CameraController(
         }
 
         /** 当前实例（用于运行中切对焦）。 */
-        @Volatile
-        var active: CameraController? = null
-            private set
+        @Volatile private var activeRef: WeakReference<CameraController>? = null
+        val active: CameraController? get() = activeRef?.get()
     }
 
     enum class Mode { ANALYSIS, PREVIEW, HIGH_SPEED }
@@ -149,7 +150,7 @@ class CameraController(
             PyBridge.log("[camera] 已在运行，忽略重复启动")
             return
         }
-        active = this
+        activeRef = WeakReference(this)
         requestedId = cameraId
         requestedFps = fps
         running = true
@@ -300,7 +301,7 @@ class CameraController(
                 deliver = { owner, buffer, width, height, rotation ->
                     frameGate.read {
                         if (running && token == generation.get()) {
-                            if (active === this && CameraCatalog.currentId != id) CameraCatalog.currentId = id
+                            if (CameraCatalog.currentId != id && active === this) CameraCatalog.currentId = id
                             NativeCamera.pushFrame(owner, buffer, width * 4, width, height, rotation)
                         } else owner.close()
                     }
@@ -389,7 +390,7 @@ class CameraController(
             useCase = null
             fast = null
             provider = null
-            if (active === this) active = null
+            if (active === this) activeRef = null
             // native 的硬件显示缓冲已经被 reset 释放，UI 侧的 hwBitmaps 也必须一起清，
             // 否则下次 prepareDisplay() 会认为缓冲还可用，直接画到已释放的内存上（黑屏）。
             try {
@@ -406,6 +407,8 @@ class CameraController(
     /** Activity 可先销毁。仍有脚本时，最终释放由 stopAndWait 完成。 */
     fun dispose() {
         disposed = true
+        // 立即解除宿主观察。相机自己的生命周期仍等所有帧归还后再销毁。
+        lifecycleOwner.detachHost()
         if (!running && useCase == null && closing == null) releaseOwner()
     }
 
@@ -505,8 +508,12 @@ class CameraController(
 }
 
 /** 前后台状态跟随宿主，最后一次销毁由 CameraController 在解绑后显式执行。 */
-private class CameraLifetime(private val host: LifecycleOwner) : LifecycleOwner, DefaultLifecycleObserver {
-    private var state = LifecycleRegistry(this)
+internal class CameraLifetime(
+    host: LifecycleOwner,
+    private val createRegistry: (LifecycleOwner) -> LifecycleRegistry = ::LifecycleRegistry
+) : LifecycleOwner, DefaultLifecycleObserver {
+    private val hostRef = WeakReference(host)
+    private var state = createRegistry(this)
     override val lifecycle: Lifecycle get() = state
 
     init {
@@ -524,14 +531,19 @@ private class CameraLifetime(private val host: LifecycleOwner) : LifecycleOwner,
 
     fun reset() {
         state.currentState = Lifecycle.State.DESTROYED
-        state = LifecycleRegistry(this)
-        state.currentState = if (host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+        state = createRegistry(this)
+        state.currentState = if (hostRef.get()?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true) {
             Lifecycle.State.STARTED
         } else Lifecycle.State.CREATED
     }
 
+    fun detachHost() {
+        hostRef.get()?.lifecycle?.removeObserver(this)
+        hostRef.clear()
+    }
+
     fun destroy() {
-        host.lifecycle.removeObserver(this)
+        detachHost()
         state.currentState = Lifecycle.State.DESTROYED
     }
 }

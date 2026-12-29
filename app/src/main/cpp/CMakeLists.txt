@@ -14,6 +14,7 @@ set(CMAKE_C_VISIBILITY_PRESET default)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN OFF)
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
+        soc-info.cpp
         native-lib.cpp)
 
 target_link_libraries(${CMAKE_PROJECT_NAME}

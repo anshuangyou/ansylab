@@ -40,8 +40,8 @@ object NpuInfo {
     /**
      * 板级/内核代号 → 架构。
      *
-     * Android 11（本 App 的 minSdk）没有 `Build.SOC_MODEL`，那时
-     * `ro.board.platform` 是唯一可靠的线索，值是 kona/lahaina/kalama 这类代号。
+     * Android 11（本 App 的 minSdk）没有 Build.SOC_MODEL，可参考 BOARD、
+     * HARDWARE 或系统允许读取的 ro.board.platform（如 lahaina/kalama）。
      */
     private val ARCH_BY_CODENAME: Map<String, Int> = mapOf(
         "LAHAINA" to 68, "SHIMA" to 68, "YUPIK" to 68,          // 888 系
@@ -75,32 +75,37 @@ object NpuInfo {
     /**
      * 优先采用能识别的 SoC 标识，跳过厂商填入的 unknown 或无关主板名称。
      *
-     * 顺序按可靠性排：SOC_MODEL（Android 12+ 的系统属性）> BOARD（ro.product.board）
-     * > HARDWARE > ro.board.platform（反射读系统属性）。
+     * 先查公开型号，缺少精确型号时再尝试 NDK 可读的旧版字段。具体型号优于代号。
+     * 型号在同一进程内不变，无须反复从 JNI 查询。
      */
-    private fun socKey(): String {
-        val candidates = ArrayList<String>(5)
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) candidates += Build.SOC_MODEL
-        } catch (_: Throwable) {
+    private val detectedSoc by lazy {
+        val model = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
+        selectSoc(listOfNotNull(model, Build.BOARD, Build.HARDWARE)) {
+            listOf(legacyChipProperty(false), legacyChipProperty(true))
         }
-        candidates += Build.BOARD
-        candidates += Build.HARDWARE
-        candidates += systemProp("ro.soc.model")
-        candidates += systemProp("ro.board.platform")
-        val keys = candidates.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != "UNKNOWN" }
-        return keys.firstOrNull { key -> ARCH_BY_SOC.keys.any { key.startsWith(it) } }
-            ?: keys.firstOrNull { key -> ARCH_BY_CODENAME.keys.any { key.startsWith(it) } }
-            ?: keys.firstOrNull().orEmpty()
     }
 
-    /** 读系统属性；反射失败返回空串（Android 9+ 对非公开 API 有告警，捕获掉即可）。 */
-    private fun systemProp(key: String): String = try {
-        val cls = Class.forName("android.os.SystemProperties")
-        val get = cls.getMethod("get", String::class.java)
-        (get.invoke(null, key) as? String) ?: ""
-    } catch (_: Throwable) {
-        ""
+    private fun socKey() = detectedSoc
+
+    @JvmStatic private external fun legacyChipProperty(board: Boolean): String
+
+    internal fun selectSoc(fields: List<String>, legacy: () -> List<String>): String {
+        fun normalized(values: List<String>) = values.map { it.trim().uppercase() }
+            .filter { it.isNotEmpty() && it != "UNKNOWN" }
+        fun model(key: String) = ARCH_BY_SOC.keys.any { key.startsWith(it) }
+        val primary = normalized(fields)
+        primary.firstOrNull(::model)?.let { return it }
+        val extra = try {
+            normalized(legacy())
+        } catch (_: LinkageError) {
+            emptyList()
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+        val all = primary + extra
+        return extra.firstOrNull(::model)
+            ?: all.firstOrNull { key -> ARCH_BY_CODENAME.keys.any { key.startsWith(it) } }
+            ?: all.firstOrNull().orEmpty()
     }
 
     /** 本机 Hexagon 架构编号；未知返回 [ARCH_UNKNOWN]。 */
@@ -150,8 +155,8 @@ object NpuInfo {
      * 报 `Skel lib id mismatch` / 1008，deviceCreate 失败，整个 QNN EP 起不来。
      * 这正是「换个芯片就只剩 CPU」的成因：8 Gen 3 那台机器的厂商 skel 恰好对得上。
      *
-     * `filesDir` 是 DSP 读得到的（同 UID 的非签名 PD），所以把当前架构那一份
-     * 复制过去、放开读权限，并排在 ADSP_LIBRARY_PATH 最前面。
+     * 只在应用私有目录暂存当前架构的库。缓存不可用时仍保留 nativeLibraryDir
+     * 和厂商目录的搜索顺序，不更改系统目录或库加载器权限。
      */
     fun ensureSkelOnDisk(arch: Int): java.io.File? {
         if (arch == ARCH_UNKNOWN) return null
@@ -159,21 +164,12 @@ object NpuInfo {
             val src = java.io.File(PyBridge.nativeLibDir(), "libQnnHtpV${arch}Skel.so")
             if (!src.isFile || src.length() <= 0) return null
             val dir = java.io.File(PyBridge.appFilesDir(), "qnn")
-            if (!dir.isDirectory && !dir.mkdirs()) return null
-            val dst = java.io.File(dir, src.name)
-            // 用「文件长度 + 当前版本号」判断是否需要重拷：换包后必须重来一遍
-            val stamp = java.io.File(dir, ".ver")
-            val want = "${arch}:${src.length()}:${appVersionCode()}"
-            val ok = dst.isFile && dst.length() == src.length() &&
-                stamp.isFile && stamp.readText().trim() == want
-            if (!ok) {
-                src.copyTo(dst, overwrite = true)
-                // DSP 跑在 App 之外的 UID 上，0600 等于不存在
-                dst.setReadable(true, false)
-                stamp.writeText(want)
+            QnnSkelCache.prepare(src, dir, appVersionCode()) { file ->
+                android.system.Os.chmod(file.absolutePath, android.system.OsConstants.S_IRUSR)
+                file.canRead()
             }
-            if (dst.isFile && dst.length() == src.length()) dir else null
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            PyBridge.log("[npu] V$arch 私有库准备失败，继续搜索原生库和厂商目录 (${e.javaClass.simpleName})")
             null
         }
     }
