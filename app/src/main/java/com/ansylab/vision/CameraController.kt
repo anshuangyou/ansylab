@@ -34,8 +34,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 /**
  * 普通档走 CameraX ImageAnalysis，显式选择的纹理预览和高速档走单独的 Camera2 会话。
  *
- * 方向：`setTargetRotation(ROTATION_0)` + `setOutputImageRotationEnabled(true)`，
- * 让 CameraX 按竖屏把画面转正；个别机型/预览尺寸不支持时，rotationDegrees 会非 0，
+ * 方向：按当前屏幕旋转设置目标方向，让 CameraX 把画面转正。
+ * 个别机型/预览尺寸不支持时，rotationDegrees 会非 0，
  * Python 侧再按这个值转一次（见 ansylab.Frame）。
  */
 @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
@@ -203,7 +203,7 @@ class CameraController(
 
                 val analysisBuilder = ImageAnalysis.Builder()
                     .setResolutionSelector(resolutionSelector)
-                    .setTargetRotation(Surface.ROTATION_0)
+                    .setTargetRotation(lifecycleOwner.displayRotation)
                     .setOutputImageRotationEnabled(true)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
@@ -298,6 +298,7 @@ class CameraController(
             val counter = AtomicLong()
             captureCounter = counter
             val camera = FastCamera(context, id, w, h, range, highSpeed, counter,
+                displayRotation = lifecycleOwner.displayRotation,
                 deliver = { owner, buffer, width, height, rotation ->
                     frameGate.read {
                         if (running && token == generation.get()) {
@@ -513,6 +514,8 @@ internal class CameraLifetime(
     private val createRegistry: (LifecycleOwner) -> LifecycleRegistry = ::LifecycleRegistry
 ) : LifecycleOwner, DefaultLifecycleObserver {
     private val hostRef = WeakReference(host)
+    val displayRotation: Int
+        get() = (hostRef.get() as? android.app.Activity)?.display?.rotation ?: Surface.ROTATION_0
     private var state = createRegistry(this)
     override val lifecycle: Lifecycle get() = state
 

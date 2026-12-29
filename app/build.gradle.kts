@@ -10,8 +10,7 @@ android {
     namespace = "com.ansylab.vision"
 
     // AGP 8.13 官方只验证到 compile SDK 36.1，用 37 会刷警告。
-    // 本机只装了 platform 35 和 37.0，所以取 35，既不警告也不触发下载。
-    compileSdk = 35
+    compileSdk = 36
 
     // 与 facefusion-mobile 保持一致：NDK r27c，本机已安装。
     ndkVersion = "27.2.12479018"
@@ -19,9 +18,9 @@ android {
     defaultConfig {
         applicationId = "com.ansylab.vision"
         minSdk = 30
-        targetSdk = 35
-        versionCode = 29
-        versionName = "1.12"
+        targetSdk = 36
+        versionCode = 30
+        versionName = "1.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

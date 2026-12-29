@@ -1,4 +1,4 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
+<resources>
     <!-- 界面固定黑白两色，夜间也用同一套配色（不做 DayNight 反转） -->
     <style name="Theme.Ansylab" parent="Theme.MaterialComponents.Light.NoActionBar">
         <item name="colorPrimary">@color/ink</item>
@@ -17,6 +17,5 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
 
-        <item name="android:windowOptOutEdgeToEdgeEnforcement" tools:targetApi="35">true</item>
     </style>
 </resources>

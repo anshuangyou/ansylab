@@ -33,6 +33,7 @@ internal class FastCamera(
     private val mode: CameraRates.Mode,
     private val highSpeed: Boolean,
     private val counter: AtomicLong,
+    private val displayRotation: Int,
     private val deliver: (AutoCloseable, ByteBuffer, Int, Int, Int) -> Unit,
     private val onError: (Throwable) -> Unit
 ) : AutoCloseable {
@@ -65,8 +66,12 @@ internal class FastCamera(
             if (closing.get()) return@post
             try {
                 val manager = context.getSystemService(CameraManager::class.java)
-                val sensor = manager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                val info = manager.getCameraCharacteristics(id)
+                val rotation = WindowPolicy.frameRotation(
+                    info.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+                    displayRotation,
+                    info.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                )
                 // 表面尺寸必须精确匹配相机档位。只在 GPU 读回前等比缩小，减少 CPU 带宽。
                 val w = minOf(width, 640)
                 val h = maxOf(1, (height.toLong() * w / width).toInt())
@@ -81,7 +86,7 @@ internal class FastCamera(
                     submit = { buffer ->
                         val owner = checkNotNull(writing)
                         check(owner.buffer === buffer)
-                        if (closing.get()) owner.close() else deliver(owner, buffer, w, h, sensor)
+                        if (closing.get()) owner.close() else deliver(owner, buffer, w, h, rotation)
                         writing = null
                     },
                     failure = ::fail

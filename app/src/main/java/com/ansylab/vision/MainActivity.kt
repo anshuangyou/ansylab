@@ -69,21 +69,24 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        // 普通手机维持原有竖屏。大屏与多窗口跟随系统，避免在折叠屏或分屏中反复请求方向。
+        val orientation = WindowPolicy.orientation(resources.configuration.smallestScreenWidthDp, isInMultiWindowMode)
+        if (requestedOrientation != orientation) requestedOrientation = orientation
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        // Android 15+ 强制边到边，setDecorFitsSystemWindows(true) 不再生效，
-        // 内容会画到状态栏/手势条下面（底部「控件」按钮点不到）。
-        // 这里手动补系统栏留白。
+        // 系统栏、挖孔和键盘取每个方向的最大边距。每次覆盖，不叠加旋转前的边距。
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
             val bars = insets.getInsets(
                 androidx.core.view.WindowInsetsCompat.Type.systemBars() or
-                    androidx.core.view.WindowInsetsCompat.Type.displayCutout()
+                    androidx.core.view.WindowInsetsCompat.Type.displayCutout() or
+                    androidx.core.view.WindowInsetsCompat.Type.ime()
             )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
+        androidx.core.view.ViewCompat.requestApplyInsets(binding.root)
 
         if (!Python.isStarted()) {
             Python.start(AndroidPlatform(this))
