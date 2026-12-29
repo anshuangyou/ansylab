@@ -124,7 +124,7 @@ def _patch_cv2():
 
 # 只隔离用户项目。标准库和应用自身的桥接模块始终从运行时加载。
 _RUNTIME_NAMES = getattr(sys, "stdlib_module_names", frozenset()) | {
-    "ansylab", "ansylab_web", "ansylab_speaker", "runner", "java", "android", "chaquopy", "cv2", "numpy",
+    "ansylab", "ansylab_web", "ansylab_speaker", "ansylab_microphone", "runner", "java", "android", "chaquopy", "cv2", "numpy",
 }
 
 

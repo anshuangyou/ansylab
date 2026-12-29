@@ -63,6 +63,107 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val recordPermissionLock = Any()
+    private val recordPermissionWaiters = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
+    private var recordPermissionPending = false
+
+    private val requestRecord =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted: Boolean ->
+            // 麦克风只在脚本真正使用时申请；拒绝后脚本收到 PermissionError。
+            if (granted) {
+                log("[app] 麦克风权限已授予")
+            } else {
+                log("[app] 没有麦克风权限，ansylab.Microphone 无法录音")
+            }
+            finishRecordPermission(granted)
+        }
+
+    private fun finishRecordPermission(granted: Boolean) {
+        val waiters = synchronized(recordPermissionLock) {
+            recordPermissionPending = false
+            recordPermissionWaiters.toList().also { recordPermissionWaiters.clear() }
+        }
+        for (waiter in waiters) waiter.complete(granted)
+    }
+
+    /**
+     * 供脚本线程同步调用：已授权立即返回，否则在主线程弹出系统权限对话框并等待结果。
+     * 等待期间检查停止标志，切页时不会把旧脚本卡在对话框上。
+     */
+    fun ensureRecordPermission(timeoutMs: Long): String {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return "granted"
+        }
+        if (timeoutMs <= 0) return "denied"
+
+        val waiter = java.util.concurrent.CompletableFuture<Boolean>()
+        var launch = false
+        synchronized(recordPermissionLock) {
+            if (isFinishing || isDestroyed) return "unavailable"
+            recordPermissionWaiters.add(waiter)
+            if (!recordPermissionPending) {
+                recordPermissionPending = true
+                launch = true
+            }
+        }
+        if (launch) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) {
+                    finishRecordPermission(false)
+                } else {
+                    try {
+                        requestRecord.launch(Manifest.permission.RECORD_AUDIO)
+                    } catch (t: Throwable) {
+                        log("[app] 申请麦克风权限失败: $t")
+                        finishRecordPermission(false)
+                    }
+                }
+            }
+        }
+
+        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+        try {
+            while (true) {
+                if (waiter.isDone) {
+                    val granted = try {
+                        waiter.get()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (granted) return "granted"
+                    if (PyBridge.shouldStop()) return "cancelled"
+                    return "denied"
+                }
+                if (PyBridge.shouldStop()) return "cancelled"
+                val remaining = deadline - android.os.SystemClock.uptimeMillis()
+                if (remaining <= 0) {
+                    // 回调可能刚好在超时这一刻完成，优先采用真实结果。
+                    if (!waiter.isDone) return "timeout"
+                    continue
+                }
+                try {
+                    val granted = waiter.get(minOf(remaining, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                    if (granted) return "granted"
+                    if (PyBridge.shouldStop()) return "cancelled"
+                    return "denied"
+                } catch (_: java.util.concurrent.TimeoutException) {
+                    // 继续检查停止标志与总超时。
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return "cancelled"
+                } catch (_: Throwable) {
+                    return "denied"
+                }
+            }
+        } finally {
+            if (!waiter.isDone) {
+                synchronized(recordPermissionLock) { recordPermissionWaiters.remove(waiter) }
+            }
+        }
+    }
+
     override fun attachBaseContext(newBase: android.content.Context) {
         // 先按用户选的语言包一层，再让系统加载资源
         super.attachBaseContext(LocaleHelper.wrap(newBase))
@@ -614,6 +715,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         scripts.stop(pageToken)
+        finishRecordPermission(false)
         PyBridge.detach(this)
         camera.dispose()
         super.onDestroy()

@@ -4,21 +4,21 @@
 
 [导入与示例](#12-功能介绍) · [运行截图](#13-运行截图) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建) · [Lint 警告](#61-android-lint-警告)
 
-安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测。
+安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测，`audio` 录音回放并实时显示时域波形与 FFT 频谱。
 
 ## 1. 项目介绍
 ### 1.1 项目简介
 
-AnsyLab 是一个在 Android 上运行 Python 程序的端侧开发平台。它把手机的相机、屏幕、界面控件、传感器、USB 串口、扬声器和骁龙 NPU 统一封装成 `ansylab` Python API，开发者只用 Python 编写业务逻辑与页面，把脚本以文件夹或压缩包的形式导入应用即可运行，不需要搭建 Android 工程，也不用重新编译 APK。
+AnsyLab 是一个在 Android 上运行 Python 程序的端侧开发平台。它把手机的相机、屏幕、界面控件、传感器、USB 串口、扬声器、麦克风和骁龙 NPU 统一封装成 `ansylab` Python API，开发者只用 Python 编写业务逻辑与页面，把脚本以文件夹或压缩包的形式导入应用即可运行，不需要搭建 Android 工程，也不用重新编译 APK。
 
 应用内置 CPython 3.10 以及 numpy、OpenCV、SciPy、Pillow 等常用库，适合机器视觉、端侧目标检测、传感器采集、硬件控制与交互式工具的快速开发：
 
 - **脚本即程序**：一个程序就是一个包含 `main.py` 的目录或 zip，支持导入、覆盖更新、拖拽排序和卸载，修改脚本后重新导入即可生效。
-- **端侧硬件能力**：多镜头相机与多档位采集、零拷贝读帧，姿态传感器与磁力计，USB 转串口，本地音频与提示音播放。
+- **端侧硬件能力**：多镜头相机与多档位采集、零拷贝读帧，姿态传感器与磁力计，USB 转串口，本地音频与提示音播放，麦克风 PCM 录音。
 - **用 Python 搭界面**：提供多种布局、容器以及按钮、滑块、旋钮、仪表、趋势线、表格、折线图、视频画面、摇杆等控件，支持信号槽与事件循环。
 - **网页镜像**：同一套页面会同步渲染到浏览器，同一局域网内可查看实时画面并远程操作控件，也支持截图与录制。
 - **端侧 AI**：`ansylab.YOLO` 基于 ONNX Runtime 的 QNN EP 调用骁龙 Hexagon NPU 运行 YOLO 模型，失败时自动回退 CPU，并附带模型转换、校验与量化工具。
-- **示例与配套工具**：内置 `yolo`、`sensor`、`serial`、`widget` 四个示例程序，以及模型转换、数据集转换等脚本。
+- **示例与配套工具**：内置 `yolo`、`sensor`、`serial`、`widget`、`audio` 五个示例程序，以及模型转换、数据集转换等脚本。
 
 **NPU 支持说明与实测机型**
 
@@ -100,7 +100,7 @@ ansylab.exec_()
 
 #### 1.2.2 传感器与外设 Python API
 
-相机、姿态传感器、磁力计、USB 串口和扬声器都封装为 `ansylab` 模块中的 Python 对象，与界面控件一样直接 `import` 使用：
+相机、姿态传感器、磁力计、USB 串口、扬声器和麦克风都封装为 `ansylab` 模块中的 Python 对象，与界面控件一样直接 `import` 使用：
 
 | 硬件 | Python 入口 | 主要能力 |
 |---|---|---|
@@ -109,9 +109,10 @@ ansylab.exec_()
 | 磁力计 | `ansylab.Magnetometer` | 三轴磁场、磁场总强度、倾斜补偿磁航向与磁倾角，支持硬铁 / 软铁校准 |
 | USB 串口 | `ansylab.Serial` | 枚举 CH340 / CP210x / FTDI / PL2303 等 USB 转串口设备，文本 / HEX 收发、按行读取、DTR / RTS 控制 |
 | 扬声器 | `ansylab.Speaker` | 播放正弦提示音与本地音频，支持循环、异步播放和独立音量 |
+| 麦克风 | `ansylab.Microphone` | 采集 16 位 PCM 音频，采样率、声道数和音频源可调，支持带超时读取与丢帧统计 |
 
-- 打开前可用 `imu_available()`、`magnetometer_available()`、`Camera.list()`、`Serial.list()` 查询本机可用硬件
-- 脚本切换或结束时，框架自动释放本次打开的相机、串口、传感器和扬声器
+- 打开前可用 `imu_available()`、`magnetometer_available()`、`Camera.list()`、`Serial.list()`、`Microphone.available()` 查询本机可用硬件
+- 脚本切换或结束时，框架自动释放本次打开的相机、串口、传感器、扬声器和麦克风
 
 #### 1.2.3 端侧 YOLO 与骁龙 NPU 推理
 
@@ -124,7 +125,7 @@ ansylab.exec_()
 
 ### 1.3 运行截图
 
-以下八张截图均为内置示例在真机上的实际运行画面：前四张为应用内界面，后四张为同一程序在浏览器中打开的网页镜像。每张图由同一示例不同标签页的画面横向拼接而成。
+以下八张截图为 `widget`、`sensor`、`serial`、`yolo` 四个内置示例在真机上的实际运行画面：前四张为应用内界面，后四张为同一程序在浏览器中打开的网页镜像。每张图由同一示例不同标签页的画面横向拼接而成。
 
 **应用内界面**
 
@@ -222,7 +223,7 @@ while ansylab.running():
 - `ansylab.root` 是页面根布局（`VBoxLayout`），控件通过 `addWidget()` / `addLayout()` 加入才会显示
 - `while ansylab.running():` 是约定的主循环。切页后 `running()` 变为 `False`，循环自然退出
 - 用 `ansylab.sleep()` 代替 `time.sleep()`：切页时会立刻抛出停止信号，不必等睡眠结束，同时会顺带派发已连接的信号
-- 脚本结束（正常退出或异常）时，框架会自动释放本次打开的相机、串口、传感器、扬声器和 YOLO 会话
+- 脚本结束（正常退出或异常）时，框架会自动释放本次打开的相机、串口、传感器、扬声器、麦克风和 YOLO 会话
 - 脚本抛出的异常会在界面上显示红色提示条，完整堆栈写入日志
 
 如果界面完全由信号驱动、不需要自己写循环，可以改用事件循环：
@@ -504,9 +505,10 @@ AnsyLab 把手机外设封装成少量 Python 对象，统一通过 `ansylab` �
 |---|---|---|---|
 | 相机 | `ansylab.Camera`、`ansylab.Frame` | 枚举镜头与档位、分析 / 预览 / 高速三档采集、零拷贝读帧、闪光灯 | 4.1.1 |
 | 扬声器 | `ansylab.Speaker` | 正弦提示音、本地音频文件、循环、异步 / 等待、独立音量 | 4.1.2 |
-| 姿态传感器 | `ansylab.imu()`（`ansylab.Imu`） | 加速度、陀螺仪、重力、线性加速度、旋转矢量、四元数、欧拉角 | 4.1.3 |
-| 磁力计 | `ansylab.Magnetometer` | 三轴磁场、磁场强度、倾斜补偿磁航向、磁倾角、硬铁 / 软铁校准 | 4.1.4 |
-| USB 串口 | `ansylab.Serial` | 枚举 USB 转串口设备、文本 / HEX 收发、按行读取、DTR / RTS 控制 | 4.1.5 |
+| 麦克风 | `ansylab.Microphone` | 16 位 PCM 录音、采样率 / 声道 / 音频源可调、带超时读取、丢帧统计 | 4.1.3 |
+| 姿态传感器 | `ansylab.imu()`（`ansylab.Imu`） | 加速度、陀螺仪、重力、线性加速度、旋转矢量、四元数、欧拉角 | 4.1.4 |
+| 磁力计 | `ansylab.Magnetometer` | 三轴磁场、磁场强度、倾斜补偿磁航向、磁倾角、硬铁 / 软铁校准 | 4.1.5 |
+| USB 串口 | `ansylab.Serial` | 枚举 USB 转串口设备、文本 / HEX 收发、按行读取、DTR / RTS 控制 | 4.1.6 |
 
 硬件可用性查询：
 
@@ -516,6 +518,7 @@ AnsyLab 把手机外设封装成少量 Python 对象，统一通过 `ansylab` �
 | `ansylab.imu_available()` | 本机可用传感器名称与最大采样率 |
 | `ansylab.magnetometer_available()` | 磁力计 / 加速度计名称与最大采样率，没有时返回空串 |
 | `ansylab.Serial.list()` / `ansylab.Serial.describe()` | USB 串口设备列表 / 多行文本描述 |
+| `ansylab.Microphone.available()` | 本机是否有可用的麦克风硬件（不触发权限申请） |
 | `ansylab.npu_quick()` | 本机 NPU 环境概览（SoC、Hexagon 架构、随包 skel 等） |
 
 ### 4.1 各硬件 API 调用方法
@@ -811,7 +814,45 @@ with ansylab.Speaker(volume=0.3) as speaker:
 - 切换声音会打断正在播放或准备的片段，建议复用同一个播放器；创建新的 `Speaker` 会关闭旧实例
 - 播放使用 Android 当前媒体输出，连接耳机或蓝牙音箱时可能从外设发声
 
-#### 4.1.3 Imu 姿态传感器
+#### 4.1.3 Microphone 麦克风
+
+[`ansylab.Microphone`](docs/microphone.md) 采集 16 位有符号 PCM（int16，小端），支持 8000–48000 Hz、单声道 / 双声道和多种音频源。创建对象时才会在界面弹出系统录音权限对话框；拒绝或未授权时抛出 `PermissionError`。创建后自动开始采集，脚本结束或切换程序时自动释放。
+
+```python
+import ansylab
+
+with ansylab.Microphone(sample_rate=16000, channels=1, source="mic") as mic:
+    for _ in range(5):
+        data = mic.read(1600, timeout_ms=1000)   # int16 ndarray：单声道 (n,)，双声道 (n, 2)
+        print(data.shape, data.dtype, float(abs(data).max()) if len(data) else 0)
+
+    mic.stop()                                    # 暂停并清空未读缓冲
+    mic.start()                                   # 重新开始采集
+```
+
+| 成员 | 说明 |
+|---|---|
+| `ansylab.Microphone(sample_rate=16000, channels=1, source="mic")` | 申请权限并打开麦克风，自动开始采集；采样率 8000–48000 Hz，声道数 1 / 2；支持 `with` |
+| `ansylab.Microphone.available()` | 查询本机是否有麦克风，不申请权限 |
+| `mic.read(frames=None, timeout_ms=2000)` | 读取最多 `frames` 帧 PCM，返回 int16 numpy 数组；默认读取 100 ms；`timeout_ms=0` 不等待；超时返回已收到部分，无数据返回空数组 |
+| `mic.start()` / `mic.stop()` | 开始或恢复采集 / 暂停并丢弃未读缓冲，可重复调用 |
+| `mic.is_recording()` | 正在采集时返回 `True` |
+| `mic.sample_rate` / `mic.channels` / `mic.sample_width` / `mic.source` | 当前配置；`sample_width` 固定为 2 |
+| `mic.dropped_frames()` | 因读取不及时被覆盖的旧帧数（内部环形缓冲 2 秒） |
+| `mic.last_error` | 最近一次采集错误说明，无错误为空字符串 |
+| `mic.close()` / `mic.release()` | 停止并释放，可重复调用；脚本结束自动调用 |
+
+音频源 `source` 可选：`mic`（主麦克风，默认）、`default`、`voice_recognition`、`voice_communication`、`unprocessed`。`frames` 须为 1 至采样率 × 10 的整数帧数；`timeout_ms` 为 0 至 3600000。
+
+注意：
+
+- 权限只在首次使用麦克风时申请；拒绝后抛出 `PermissionError`，等待超过 60 秒抛出 `TimeoutError`，没有麦克风硬件抛出 `RuntimeError`
+- 同一时刻保留一个麦克风实例：创建新实例会释放旧实例，旧对象再操作会抛 `RuntimeError`
+- 一次只能读一个麦克风；`stop()` 后再 `read()` 会抛 `RuntimeError`，需先 `start()`
+- 双声道数据按帧交错，`read()` 返回形如 `(n, 2)` 的数组；`ansylab.Microphone` 只负责采集，保存 WAV、FFT 与时域显示可参考内置 [`audio` 示例](app/src/main/assets/demo/audio/main.py)
+- 切页、按返回键或脚本异常退出时，框架会立即唤醒阻塞读取并释放麦克风
+
+#### 4.1.4 Imu 姿态传感器
 
 `ansylab.imu()` 返回 `Imu` 对象。先 `enable()` 订阅需要的通道，再在循环里按需读取；读取频率与采样率解耦。
 
@@ -877,7 +918,7 @@ finally:
 - `rotation_vector` 的原始顺序是 `[x, y, z, w]`，不要自行重排
 - 用 `game` 时航向角相对上电朝向，需要绝对航向时用 `rotation` 或独立磁力计
 
-#### 4.1.4 Magnetometer 磁力计
+#### 4.1.5 Magnetometer 磁力计
 
 独立的 `ansylab.Magnetometer` 只注册地磁与加速度计（用于倾斜补偿），直接给出磁场强度、磁航向角和磁倾角，并支持硬铁 / 软铁校准。
 
@@ -952,7 +993,7 @@ with ansylab.Magnetometer() as mag:
 - 单轴无变化或样本包含非有限值时，`compute_calibration()` 抛 `ValueError`
 - 脚本结束时自动停止采集并重置自定义校准，下一个脚本从系统校准开始
 
-#### 4.1.5 Serial USB 串口
+#### 4.1.6 Serial USB 串口
 
 `ansylab.Serial` 通过 Android USB Host 访问 CH340/CH341/CH343、CP210x、FTDI、PL2303 等 USB 转串口芯片。首次打开会弹出系统 USB 授权框，必须先允许。
 
@@ -2157,13 +2198,13 @@ macOS / Linux 使用 `./gradlew`。调试包位于 `app/build/outputs/apk/debug/
 
 ### 6.1 Android Lint 警告
 
-1.13 的 `compileSdk` 和 `targetSdk` 为 36，最低版本仍是 Android 11（API 30）。普通手机全屏保持竖屏，大屏和分屏跟随系统。可在项目根目录同时复查两个构建类型。
+1.14 的 `compileSdk` 和 `targetSdk` 为 36，最低版本仍是 Android 11（API 30）。普通手机全屏保持竖屏，大屏和分屏跟随系统。可在项目根目录同时复查两个构建类型。
 
 ```powershell
 .\gradlew.bat :app:lintDebug :app:lintRelease
 ```
 
-1.12 的 57 条警告中，已处理相机和 NPU 3 条、首页和日志 5 条、SDK 和方向适配 3 条、布局与资源及代码维护 44 条。1.13 保留以下两类分发提示。每个构建类型各报告 0 个错误、2 条警告，HTML 报告位于 `app/build/reports/lint-results-{debug,release}.html`。
+1.12 的 57 条警告中，已处理相机和 NPU 3 条、首页和日志 5 条、SDK 和方向适配 3 条、布局与资源及代码维护 44 条。1.13 起保留以下两类分发提示；1.14 仍为 0 个错误。当前环境重新运行 lint 还会提示 `OldTargetApi`、`GradleDependency`、`NewerVersionAvailable` 三条版本更新信息，共 5 条警告，不影响构建与运行。HTML 报告位于 `app/build/reports/lint-results-{debug,release}.html`。
 
 | 保留的警告 | 目前的影响 | 何时需要处理 |
 |---|---|---|

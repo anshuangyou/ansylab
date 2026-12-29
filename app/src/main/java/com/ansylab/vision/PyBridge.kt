@@ -34,6 +34,7 @@ object PyBridge {
         stopRequested.set(true)
         try {
             SpeakerOutput.endSession(sessionGen())
+            MicrophoneInput.endSession(sessionGen(), true)
         } finally {
             bindings.leave()
         }
@@ -109,6 +110,24 @@ object PyBridge {
     fun cameraFrameCounts(): LongArray = longArrayOf(
         cameraRef?.capturedFrames() ?: 0L, FramePreviewView.drawnFrames()
     )
+
+    // ------------------------------------------------------------------ 麦克风
+
+    @JvmStatic
+    fun microphoneAvailable(): Boolean {
+        val ctx = activityRef?.get() ?: return false
+        return MicrophoneInput.available(ctx)
+    }
+
+    /**
+     * 脚本首次打开麦克风时在主线程申请录音权限，并等待用户操作。
+     * 返回值："granted" / "denied" / "timeout" / "cancelled" / "unavailable"。
+     */
+    @JvmStatic
+    fun ensureRecordPermission(timeoutMs: Int): String {
+        val ctx = activityRef?.get() ?: return "unavailable"
+        return ctx.ensureRecordPermission(timeoutMs.coerceAtLeast(0).toLong())
+    }
 
     // ------------------------------------------------------------------ 显示
 
@@ -858,6 +877,7 @@ object PyBridge {
         stopRequested.set(true)
         // 脚本可能阻塞在第三方库中。立即取消当前会话的音频，异步释放播放器。
         SpeakerOutput.endSession(sessionGen())
+        MicrophoneInput.endSession(sessionGen(), false)
     }
 
     /** 开新会话：清掉停止标志并换一个代号，返回给脚本记住。 */
