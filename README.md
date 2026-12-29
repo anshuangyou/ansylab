@@ -2,7 +2,7 @@
 
 **[下载最新版 APK](https://github.com/anshuangyou/ansylab/releases/latest)** · Android 11 及以上 · arm64-v8a
 
-[导入与示例](#12-功能介绍) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建) · [Lint 警告](#61-android-lint-警告)
+[导入与示例](#12-功能介绍) · [运行截图](#13-运行截图) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建) · [Lint 警告](#61-android-lint-警告)
 
 安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测。
 
@@ -121,6 +121,46 @@ ansylab.exec_()
 - **检测接口**：`model.detect(frame)` 对 BGR 图像完成预处理、推理与 NMS，返回 `[x1, y1, x2, y2, cls, score]` 列表，类别名与数量从模型自动读取
 - **性能与自检**：`model.benchmark_npu()` 测量 NPU 帧率与延迟；`ansylab.probe_model(path)` 在部署前检查模型能否被 QNN 完整接管，`ansylab.npu_diag(path)` 逐档排查配置
 - **设备与模型**：APK 附带多档 HTP 运行库。支持 YOLOv8 / v11 / v5u 导出的单输出检测模型。[转换工具](tools/model_convert/)负责导出和静态校验，骁龙 888 的 A16W8 量化使用 [quantize_v68.py](tools/quantize_v68.py)。
+
+### 1.3 运行截图
+
+以下八张截图均为内置示例在真机上的实际运行画面：前四张为应用内界面，后四张为同一程序在浏览器中打开的网页镜像。每张图由同一示例不同标签页的画面横向拼接而成。
+
+**应用内界面**
+
+`widget`：表单、网格与水平布局，以及下拉框、开关、单选、列表、表格、旋钮、进度条、折线图和摇杆等控件。
+
+![widget 示例应用内界面](image/demo_widget.png)
+
+`sensor`：加速度、陀螺仪、姿态与磁力计页面，仪表盘读数配合趋势曲线，支持调节采样率与导出 CSV。
+
+![sensor 示例应用内界面](image/demo_sensor.png)
+
+`serial`：接收、发送、参数与显示设置，包含文本 / HEX 模式、波特率与校验位、自定义指令、命令序列和收发日志。
+
+![serial 示例应用内界面](image/demo_serial.png)
+
+`yolo`：实时检测、参数设置与统计信息，画面叠加检测框、置信度，以及 NPU 采集 / 推理 / 绘制的实时帧率。
+
+![yolo 示例应用内界面](image/demo_yolo.png)
+
+**网页端**
+
+`widget` 网页镜像：
+
+![widget 示例网页端](image/web_widget.png)
+
+`sensor` 网页镜像：
+
+![sensor 示例网页端](image/web_sensor.png)
+
+`serial` 网页镜像：
+
+![serial 示例网页端](image/web_serial.png)
+
+`yolo` 网页镜像：
+
+![yolo 示例网页端](image/web_yolo.png)
 
 
 ## 2. Python环境
