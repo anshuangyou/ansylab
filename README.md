@@ -2,7 +2,7 @@
 
 **[下载最新版 APK](https://github.com/anshuangyou/ansylab/releases/latest)** · Android 11 及以上 · arm64-v8a
 
-[导入与示例](#12-功能介绍) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建)
+[导入与示例](#12-功能介绍) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建) · [Lint 警告](#61-android-lint-警告)
 
 安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测。
 
@@ -636,7 +636,7 @@ try:
     print("模式", cam.capture_mode, "硬件档位", cam.fps, "实测 CAP", cam.actual_fps)
     frame = cam.read()
     if frame is not None:
-        print(frame.shape)        # 预览 / 高速档最多 640 宽，并按传感器方向转正
+        print(frame.shape)        # 预览 / 高速档缩放后按相机会话建立时的屏幕方向转正
 finally:
     cam.release()
 ```
@@ -727,7 +727,7 @@ finally:
 | 超时 | `read()` / `read_into()` / `frame()` 的 `timeout_ms` 默认 2000ms，超时返回 `None` |
 | 释放 | 必须调用 `cam.release()`，建议放在 `finally`；脚本结束框架也会兜底释放 |
 | 帧池 | 三个帧槽，Python 借用期间不能复用；用 `ansylab.stats()` 观察丢帧数 |
-| 旋转 | 预览和高速档会先把取景等比缩到宽度最多 640，再按传感器方向转正；例如 1920×1080 在竖屏上得到 360×640 的 BGR 帧 |
+| 旋转 | 预览和高速档先等比缩到宽度最多 640，再按传感器和屏幕的相对角度转正。常见后摄取景 1920×1080，竖屏得到 360×640，横屏可得到 640×360。读帧时以实际 `frame.shape` 为准 |
 
 #### 4.1.2 Speaker 扬声器
 
@@ -2105,7 +2105,7 @@ ansylab.exec_()        # 阻塞在这里自动派发信号；切页 / 返回时�
 
 ## 6. 源码构建
 
-只写 Python 项目可直接下载 APK。修改 Android 宿主时，准备 JDK 17、Python 3.10、Android SDK 35、NDK `27.2.12479018` 和 CMake `3.22.1`。在 Android Studio 中指定 SDK，或设置 `ANDROID_HOME`。保留仓库的 [wheels](wheels/) 目录。首次构建需要下载 Gradle 和 Android 依赖。
+只写 Python 项目可直接下载 APK。修改 Android 宿主时，准备 JDK 17、Python 3.10、Android SDK 36、NDK `27.2.12479018` 和 CMake `3.22.1`。在 Android Studio 中指定 SDK，或设置 `ANDROID_HOME`。保留仓库的 [wheels](wheels/) 目录。首次构建需要下载 Gradle 和 Android 依赖。
 
 在项目根目录用 Windows PowerShell 运行
 
@@ -2114,4 +2114,19 @@ ansylab.exec_()        # 阻塞在这里自动派发信号；切页 / 返回时�
 ```
 
 macOS / Linux 使用 `./gradlew`。调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。调试签名无法直接覆盖正式版，建议使用独立测试设备。正式构建的本地签名配置见 [app/build.gradle.kts](app/build.gradle.kts)，仓库不包含发布密钥。
+
+### 6.1 Android Lint 警告
+
+1.13 的 `compileSdk` 和 `targetSdk` 为 36，最低版本仍是 Android 11（API 30）。普通手机全屏保持竖屏，大屏和分屏跟随系统。可在项目根目录同时复查两个构建类型。
+
+```powershell
+.\gradlew.bat :app:lintDebug :app:lintRelease
+```
+
+1.12 的 57 条警告中，已处理相机和 NPU 3 条、首页和日志 5 条、SDK 和方向适配 3 条、布局与资源及代码维护 44 条。1.13 保留以下两类分发提示。每个构建类型各报告 0 个错误、2 条警告，HTML 报告位于 `app/build/reports/lint-results-{debug,release}.html`。
+
+| 保留的警告 | 目前的影响 | 何时需要处理 |
+|---|---|---|
+| `AppBundleLocaleChanges` | 应用支持中英文切换，GitHub 发布的独立 APK 已包含两种语言资源 | 改用 Android App Bundle 分发时，先配置[语言拆分或按需安装](https://developer.android.com/guide/app-bundle/configure-base)，再验证离线切换 |
+| `ChromeOsAbiSupport` | 当前 APK 只包含 `arm64-v8a`，不提供原生 x86_64 构建 | 支持 x86_64 Chromebook 前，需同时核对 Python 扩展、OpenCV、JNI 库及推理后端 |
 

@@ -163,7 +163,9 @@ object NpuInfo {
         return try {
             val src = java.io.File(PyBridge.nativeLibDir(), "libQnnHtpV${arch}Skel.so")
             if (!src.isFile || src.length() <= 0) return null
-            val dir = java.io.File(PyBridge.appFilesDir(), "qnn")
+            // 项目可改存到外置目录。运行库始终留在内部私有目录，不随项目迁移或备份。
+            val parent = PyBridge.appContext()?.noBackupFilesDir ?: return null
+            val dir = java.io.File(parent, "qnn")
             QnnSkelCache.prepare(src, dir, appVersionCode()) { file ->
                 android.system.Os.chmod(file.absolutePath, android.system.OsConstants.S_IRUSR)
                 file.canRead()
@@ -188,7 +190,7 @@ object NpuInfo {
      * dlopen 之前设好；Java 改不了 env，走 native。
      *
      * 顺序（重要，别随手调）：
-     *   1. filesDir/qnn      —— 我们随包的那份，DSP 读得到，版本和 libQnnHtp.so 对齐
+     *   1. noBackupFilesDir/qnn —— 我们随包的那份，版本和 libQnnHtp.so 对齐
      *   2. nativeLibraryDir  —— 有些机型 DSP 也能读，作为第二选择
      *   3. 厂商目录           —— 最后兜底；版本通常对不上，只在前面都失败时才该用到
      */

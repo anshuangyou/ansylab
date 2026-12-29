@@ -143,10 +143,10 @@ chaquopy {
 dependencies {
     implementation(libs.androidx.appcompat)
     // 导入「程序文件夹」时用 SAF 的 DocumentFile 递归拷贝
-    implementation("androidx.documentfile:documentfile:1.0.1")
-    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation(libs.androidx.documentfile)
+    implementation(libs.androidx.recyclerview)
     // USB 转串口（CH340/CH341/CH343、CP210x、FTDI、PL2303 等）
-    implementation("com.github.mik3y:usb-serial-for-android:3.8.1")
+    implementation(libs.usb.serial)
     implementation(libs.androidx.constraintlayout)
     implementation(libs.androidx.core.ktx)
     implementation(libs.material)
@@ -158,7 +158,7 @@ dependencies {
 
     // ONNX Runtime 的 QNN EP 构建：模型在设备上由 QNN 编译到 HTP 执行，
     // 不需要离线 qnn-onnx-converter。
-    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
+    implementation(libs.onnx.qnn)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.espresso.core)

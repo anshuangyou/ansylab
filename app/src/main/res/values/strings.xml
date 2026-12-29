@@ -33,15 +33,7 @@
 
     <!-- 程序页 -->
     <string name="back">返回</string>
-    <string name="display_area">显示区</string>
-    <string name="display_hint">运行后，cv2.imshow 的画面显示在这里</string>
-    <string name="widgets">控件</string>
-    <string name="no_widgets">该程序没有控件</string>
     <string name="program">程序</string>
-    <string name="empty_value">（空）</string>
-    <string name="please_choose">请选择</string>
-    <string name="joystick_left">左 %1$s/%2$s</string>
-    <string name="joystick_right">右 %1$s/%2$s</string>
 
     <!-- 设置 -->
 
@@ -57,11 +49,6 @@
     <string name="language">语言</string>
     <string name="language_zh">中文</string>
     <string name="language_en">English</string>
-
-    <string name="display_scale">画面缩放</string>
-    <string name="scale_fit">等比留边</string>
-    <string name="scale_crop">裁切填满</string>
-    <string name="scale_stretch">拉伸填满</string>
 
     <string name="camera">摄像头</string>
     <string name="not_found">没有找到</string>
@@ -99,8 +86,9 @@
     <string name="save">保存</string>
     <string name="password_empty">密码不能为空</string>
     <string name="password_updated">密码已更新，已连接的浏览器需重新登录</string>
-    <string name="ok">确定</string>
 
+    <string name="log_file_native" translatable="false">native.log</string>
+    <string name="log_file_last_run" translatable="false">last_run.log</string>
     <string name="logs">日志</string>
     <string name="logs_desc">查看运行日志</string>
     <string name="log_refresh">刷新</string>
@@ -116,6 +104,5 @@
     <string name="crash_dismiss">忽略</string>
     <string name="crash_empty">（没有详细信息）</string>
     <string name="log_loading">读取中…</string>
-    <string name="joystick_value">x=%1$+.2f  y=%2$+.2f</string>
     <string name="script_stopping">正在等待上一个程序退出，完成后自动启动。</string>
 </resources>

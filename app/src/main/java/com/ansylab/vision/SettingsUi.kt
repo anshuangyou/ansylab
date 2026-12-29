@@ -4,6 +4,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.isNotEmpty
 import com.ansylab.vision.databinding.ItemSettingRowBinding
 
 /** 设置列表的行构造：统一处理分隔线、右侧值和箭头。 */
@@ -25,7 +26,7 @@ object SettingsUi {
         chevron: Boolean = true,
         onClick: (() -> Unit)? = null
     ): View {
-        if (container.childCount > 0) addDivider(container)
+        if (container.isNotEmpty()) addDivider(container)
         val item = ItemSettingRowBinding.inflate(inflater(container), container, false)
         item.rowTitle.text = title
         if (value.isNullOrEmpty()) {
@@ -57,7 +58,7 @@ object SettingsUi {
         checked: Boolean,
         onToggle: (Boolean) -> Unit
     ) {
-        if (container.childCount > 0) addDivider(container)
+        if (container.isNotEmpty()) addDivider(container)
         val item = com.ansylab.vision.databinding.ItemSettingSwitchBinding
             .inflate(inflater(container), container, false)
         item.rowTitle.text = title

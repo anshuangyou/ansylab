@@ -1,6 +1,7 @@
 package com.ansylab.vision
 
 import android.content.Context
+import androidx.core.content.edit
 import java.io.File
 import java.io.IOException
 
@@ -48,7 +49,7 @@ object Storage {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
     private fun setString(ctx: Context, key: String, value: String) {
-        prefs(ctx).edit().putString(key, value).apply()
+        prefs(ctx).edit { putString(key, value) }
     }
 
     fun location(ctx: Context): String =
@@ -156,7 +157,7 @@ object Storage {
             }
         }
         // 旧版只在首次运行时复制示例。仅替换指纹匹配的原版入口，保留自定义内容。
-        val updates = p.edit()
+        val updates = mutableMapOf<String, String>()
         for ((name, initial) in BundledScript.original) {
             if (name !in seeded || name !in names) continue
             val entry = File(dir, "$name/main.py")
@@ -173,13 +174,16 @@ object Storage {
                 val asset = ctx.assets.open("demo/$name/main.py").use { it.readBytes() }
                 val known = recorded.ifEmpty { initial }
                 val current = BundledScript.refresh(entry, asset, known)
-                if (current != null && known != current) updates.putString(key, current)
+                if (current != null && known != current) updates[key] = current
             } catch (e: Exception) {
                 PyBridge.log("[apps] 内置脚本 $name 更新失败，保留原文件: ${e.message}")
             }
         }
 
-        updates.putStringSet(KEY_SEEDED_DEMOS, seeded).apply()
+        p.edit {
+            for ((key, value) in updates) putString(key, value)
+            putStringSet(KEY_SEEDED_DEMOS, seeded)
+        }
         if (copied > 0) {
             PyBridge.log("[apps] 已释放 $copied 个内置示例")
         }
@@ -319,7 +323,7 @@ object Storage {
     fun webEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_WEB_ON, false)
 
     fun setWebEnabled(ctx: Context, v: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_WEB_ON, v).apply()
+        prefs(ctx).edit { putBoolean(KEY_WEB_ON, v) }
         writeSnapshot(ctx)
     }
 
@@ -332,7 +336,7 @@ object Storage {
         prefs(ctx).getBoolean(KEY_WEB_NEED_PW, true)
 
     fun setWebUsePassword(ctx: Context, v: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_WEB_NEED_PW, v).apply()
+        prefs(ctx).edit { putBoolean(KEY_WEB_NEED_PW, v) }
         writeSnapshot(ctx)
     }
 

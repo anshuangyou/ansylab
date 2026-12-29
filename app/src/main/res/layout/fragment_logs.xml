@@ -2,7 +2,6 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/paper"
     android:orientation="vertical">
 
     <!-- 顶栏：返回 + 标题 -->
@@ -11,6 +10,7 @@
         android:layout_height="56dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
+        android:paddingStart="0dp"
         android:paddingEnd="16dp">
 
         <ImageButton
@@ -44,7 +44,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="native.log"
+            android:text="@string/log_file_native"
             android:textSize="12sp" />
 
         <Button
@@ -53,7 +53,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="last_run.log"
+            android:text="@string/log_file_last_run"
             android:textSize="12sp" />
     </LinearLayout>
 

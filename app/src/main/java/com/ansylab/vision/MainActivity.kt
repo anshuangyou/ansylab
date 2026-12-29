@@ -13,6 +13,7 @@ import android.view.View
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.createBitmap
 import androidx.core.view.WindowCompat
 import com.ansylab.vision.databinding.ActivityMainBinding
 import com.chaquo.python.Python
@@ -555,7 +556,7 @@ class MainActivity : AppCompatActivity() {
 
         var bitmap = displayBitmap
         if (bitmap == null || bitmap.width != width || bitmap.height != height) {
-            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap = createBitmap(width, height, Bitmap.Config.ARGB_8888)
             displayBitmap = bitmap
         }
         val buffer = NativeCamera.displayBuffer() ?: return

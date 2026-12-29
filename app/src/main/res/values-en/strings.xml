@@ -33,15 +33,7 @@
 
     <!-- Program page -->
     <string name="back">Back</string>
-    <string name="display_area">Display</string>
-    <string name="display_hint">Frames from cv2.imshow show up here</string>
-    <string name="widgets">Widgets</string>
-    <string name="no_widgets">This program has no widgets</string>
     <string name="program">Program</string>
-    <string name="empty_value">(empty)</string>
-    <string name="please_choose">Select</string>
-    <string name="joystick_left">L %1$s/%2$s</string>
-    <string name="joystick_right">R %1$s/%2$s</string>
 
     <!-- Settings -->
 
@@ -57,11 +49,6 @@
     <string name="language">Language</string>
     <string name="language_zh">中文</string>
     <string name="language_en">English</string>
-
-    <string name="display_scale">Display scaling</string>
-    <string name="scale_fit">Fit</string>
-    <string name="scale_crop">Crop to fill</string>
-    <string name="scale_stretch">Stretch to fill</string>
 
     <string name="camera">Camera</string>
     <string name="not_found">Not found</string>
@@ -99,7 +86,6 @@
     <string name="save">Save</string>
     <string name="password_empty">Password cannot be empty</string>
     <string name="password_updated">Password updated — connected browsers must log in again</string>
-    <string name="ok">OK</string>
 
     <string name="logs">Logs</string>
     <string name="logs_desc">View runtime logs</string>
@@ -116,6 +102,5 @@
     <string name="crash_dismiss">Dismiss</string>
     <string name="crash_empty">(no details)</string>
     <string name="log_loading">Loading…</string>
-    <string name="joystick_value">x=%1$+.2f  y=%2$+.2f</string>
     <string name="script_stopping">Waiting for the previous program to exit. This program will start automatically.</string>
 </resources>

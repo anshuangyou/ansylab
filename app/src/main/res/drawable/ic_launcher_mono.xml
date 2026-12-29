@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 主题图标使用单色 AL 字标，默认图标继续显示完整 AnsyLab。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FF000000" android:fillType="evenOdd"
+        android:pathData="M28,69 L39,38 L48,38 L59,69 L51,69 L49,62 L38,62 L36,69 Z M40,55 L47,55 L43.5,44 Z M61,38 L69,38 L69,62 L81,62 L81,69 L61,69 Z" />
+</vector>
