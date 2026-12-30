@@ -22,6 +22,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 internal interface BluetoothLink {
     fun close(wait: Boolean)
@@ -158,7 +159,6 @@ object BluetoothHub {
         generation: Int,
         durationMs: Int,
         serviceUuidsJson: String,
-        namePrefix: String,
     ): String {
         if (!hasScanPermission(ctx)) return bluetoothError("缺少蓝牙扫描权限")
         val adapter = adapter(ctx) ?: return bluetoothError("本机没有蓝牙适配器")
@@ -187,7 +187,7 @@ object BluetoothHub {
             }
         }
 
-        var scanError = ""
+        val scanError = AtomicReference("")
         val bleCallback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val record = result.scanRecord
@@ -206,7 +206,7 @@ object BluetoothHub {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                scanError = "BLE 扫描失败（错误码 $errorCode）"
+                scanError.set("BLE 扫描失败（错误码 $errorCode）")
             }
         }
 
@@ -258,7 +258,7 @@ object BluetoothHub {
                     scanner.startScan(filters, settings, bleCallback)
                     bleStarted = true
                 } catch (t: Throwable) {
-                    scanError = "无法启动 BLE 扫描: ${t.message}"
+                    scanError.set("无法启动 BLE 扫描: ${t.message}")
                 }
             }
             val filter = IntentFilter().apply {
@@ -304,8 +304,9 @@ object BluetoothHub {
         val out = synchronized(mapLock) {
             devices.values.sortedByDescending { it.rssi }
         }
-        if (out.isEmpty() && scanError.isNotEmpty()) {
-            return bluetoothError(scanError)
+        val failure = scanError.get()
+        if (out.isEmpty() && failure.isNotEmpty()) {
+            return bluetoothError(failure)
         }
         val arr = JSONArray()
         for (e in out) {
@@ -342,8 +343,16 @@ object BluetoothHub {
             return "发起配对失败"
         }
         val deadline = SystemClock.uptimeMillis() + timeoutMs.coerceAtLeast(1000)
+        var bondingSeen = false
         while (SystemClock.uptimeMillis() < deadline) {
-            if (device.bondState == BluetoothDevice.BOND_BONDED) return ""
+            val state = try {
+                device.bondState
+            } catch (_: Throwable) {
+                BluetoothDevice.BOND_NONE
+            }
+            if (state == BluetoothDevice.BOND_BONDED) return ""
+            if (state == BluetoothDevice.BOND_BONDING) bondingSeen = true
+            if (bondingSeen && state == BluetoothDevice.BOND_NONE) return "配对已取消或被拒绝"
             if (PyBridge.shouldStop() || PyBridge.sessionGen() != generation) return "配对已取消"
             try {
                 Thread.sleep(50)
@@ -351,7 +360,7 @@ object BluetoothHub {
                 return "配对已取消"
             }
         }
-        return if (device.bondState == BluetoothDevice.BOND_BONDED) "" else "配对超时（可能需要在系统弹窗中确认）"
+        return "配对超时（可能需要在系统弹窗中确认）"
     }
 
     // ------------------------------------------------------------------ 经典 SPP

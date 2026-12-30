@@ -48,25 +48,27 @@ object SerialPortManager {
         @Volatile var takenBytes: Long = 0
             private set
 
+        fun put(data: ByteArray) = put(data, 0, data.size)
+
         @Synchronized
-        fun put(data: ByteArray) {
-            if (data.isEmpty()) return
-            putBytes += data.size
-            if (data.size >= capacity) {
-                System.arraycopy(data, data.size - capacity, buf, 0, capacity)
+        fun put(data: ByteArray, offset: Int, length: Int) {
+            if (length <= 0) return
+            putBytes += length
+            if (length >= capacity) {
+                System.arraycopy(data, offset + length - capacity, buf, 0, capacity)
                 // 整块替换时，原队列里尚未读取的字节也会被覆盖。
-                dropped += count.toLong() + (data.size - capacity)
+                dropped += count.toLong() + (length - capacity)
                 head = 0
                 count = capacity
                 return
             }
             val tail = (head + count) % capacity
-            val first = minOf(data.size, capacity - tail)
-            System.arraycopy(data, 0, buf, tail, first)
-            if (first < data.size) {
-                System.arraycopy(data, first, buf, 0, data.size - first)
+            val first = minOf(length, capacity - tail)
+            System.arraycopy(data, offset, buf, tail, first)
+            if (first < length) {
+                System.arraycopy(data, offset + first, buf, 0, length - first)
             }
-            count += data.size
+            count += length
             if (count > capacity) {
                 val over = count - capacity
                 dropped += over.toLong()

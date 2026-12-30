@@ -99,6 +99,13 @@ class SettingsFragment : Fragment() {
         SettingsUi.addValueRow(b.groupAbout, getString(R.string.version), appVersion())
         SettingsUi.addValueRow(b.groupAbout, "Python", pythonVersion())
         SettingsUi.addValueRow(b.groupAbout, getString(R.string.package_name), ctx.packageName)
+        val githubRow = SettingsUi.addRow(
+            b.groupAbout, "GitHub", "https://github.com/anshuangyou/ansylab", chevron = false
+        )
+        githubRow.findViewById<TextView>(R.id.rowValue).apply {
+            maxLines = 2
+            textSize = 11f
+        }
 
         // ---- 本机 / NPU
         SettingsUi.addValueRow(

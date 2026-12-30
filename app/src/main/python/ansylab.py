@@ -3221,6 +3221,30 @@ class Plot(Widget):
         _Bridge.plotPush(self.id, vals)
         return self
 
+    def push_many(self, points):
+        """批量推入多个等宽点：单通道传数值序列，多通道每项为 1~5 个数。"""
+        rows = []
+        for item in points:
+            try:
+                vals = [float(v) for v in item][:5]
+            except TypeError:
+                vals = [float(item)]
+            if vals and all(math.isfinite(v) for v in vals):
+                rows.append(vals)
+        if not rows:
+            return self
+        width = len(rows[0])
+        if any(len(vals) != width for vals in rows):
+            raise ValueError("push_many 中每个点的通道数必须一致")
+        now = time.monotonic()
+        self._plot.extend(rows)
+        self._times.extend([now] * len(rows))
+        flat = []
+        for vals in rows:
+            flat.extend(vals)
+        _Bridge.plotPushMany(self.id, flat, width)
+        return self
+
     def clear(self):
         """清空曲线。"""
         self._plot.clear()

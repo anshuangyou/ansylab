@@ -204,7 +204,7 @@ class MicrophoneInput private constructor(
                 }
             }
         }
-        return out.copyOf(got)
+        return if (got == need) out else out.copyOf(got)
     }
 
     fun isRecording(): Boolean = synchronized(lock) { activeRun != 0 && !closed }

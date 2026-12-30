@@ -37,7 +37,7 @@ class SensorDemoTest(unittest.TestCase):
         sys.modules["ansylab"] = self.api
         spec.loader.exec_module(self.api)
         self.api._bind_session(1)
-        spec = importlib.util.spec_from_file_location("sensor_demo", SOURCE.parent / "assets/demo/sensor/main.py")
+        spec = importlib.util.spec_from_file_location("imu_demo", SOURCE.parent / "assets/demo/imu/main.py")
         self.demo = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.demo)
         self.demo.time = types.SimpleNamespace(monotonic=lambda: self.clock)

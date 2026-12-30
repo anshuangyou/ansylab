@@ -372,6 +372,9 @@ class FakeBridge:
     def plotPush(self, nid, values):
         pass
 
+    def plotPushMany(self, nid, values, stride):
+        pass
+
     def plotClear(self, nid):
         self.nodes[nid]["samples"] = []
 
@@ -545,6 +548,23 @@ class WidgetSystemTest(unittest.TestCase):
             p.push(v)
         self.assertEqual(p.window_points(), [[2.0], [3.0]])
         self.assertEqual(self.bridge.widgetInt(p.id, "plotPoints"), 2)
+
+    def test_plot_push_many_batches_points_and_validates_width(self):
+        p = self.app.Plot(points=2)
+        single = Mock()
+        self.bridge.plotPushMany = single
+        p.push_many([1, math.nan, 2])
+        single.assert_called_once_with(p.id, [1.0, 2.0], 1)
+        self.assertEqual(p.window_points(), [[1.0], [2.0]])
+
+        multi = self.app.Plot(points=3, channels=2)
+        pair = Mock()
+        self.bridge.plotPushMany = pair
+        multi.push_many([[1, 2], [math.nan, 0], [3, 4], [5, 6]])
+        pair.assert_called_once_with(multi.id, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2)
+        self.assertEqual(multi.window_points(), [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        with self.assertRaises(ValueError):
+            multi.push_many([[1, 2], [3]])
 
     def test_short_sleep_uses_remaining_time(self):
         clock = Mock()

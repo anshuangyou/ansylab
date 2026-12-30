@@ -81,7 +81,7 @@ class BluetoothTest(unittest.TestCase):
         )
         self.bridge.ensureBluetoothPermissions.assert_called_once_with(True, 60000)
         self.bridge.bluetoothScan.assert_called_once_with(
-            41, 2000, json.dumps(["0000FFE0-0000-1000-8000-00805F9B34FB"]), "ansy"
+            41, 2000, json.dumps(["0000FFE0-0000-1000-8000-00805F9B34FB"])
         )
         self.assertEqual([r["name"] for r in rows], ["AnsyLab-ESP32-BLE"])
         for bad in (0, 31, float("nan")):
@@ -146,6 +146,26 @@ class BluetoothTest(unittest.TestCase):
         self.bridge.bluetoothCloseClassic.assert_called_once_with()
         bt.close()
         self.bridge.bluetoothCloseClassic.assert_called_once_with()
+
+    def test_classic_read_line_waits_and_keeps_pending_remainder(self):
+        bt = self.app.BluetoothSerial(ADDR)
+        bt.open()
+        self.bridge.bluetoothClassicRead.side_effect = [b"par", b"tial\nrest", b""]
+        self.assertEqual(bt.read_line(timeout_ms=500), "partial\n")
+        self.assertEqual(bt.read(64), b"rest")
+        calls = self.bridge.bluetoothClassicRead.call_args_list
+        self.assertEqual([len(c.args) for c in calls], [2, 2, 2])
+        self.assertEqual(calls[0].args[1], 20)
+        self.assertGreater(calls[1].args[1], 0)
+        bt.close()
+
+    def test_bleuart_write_validates_timeout(self):
+        uart = self.app.BleUart(ADDR)
+        uart.connect()
+        with self.assertRaises(ValueError):
+            uart.write("x", timeout_ms=10)
+        self.bridge.bluetoothBleWrite.assert_not_called()
+        uart.close()
 
     def test_classic_open_failure_and_invalid_args(self):
         for kwargs in ({"address": "bad"}, {"address": ADDR, "timeout_ms": 0}):
@@ -230,6 +250,7 @@ class BluetoothTest(unittest.TestCase):
         self.bridge.bluetoothCloseBle.assert_called_once_with()
         self.bridge.bluetoothOpenBle.assert_called_once_with(41, ADDR, 10000)
         self.assertEqual(self.bridge.bluetoothBleSubscribe.call_count, 2)
+        self.assertEqual(self.bridge.bluetoothBleRequestMtu.call_count, 2)
         uart.close()
 
     def test_bleuart_read_line_buffers_remaining_bytes(self):

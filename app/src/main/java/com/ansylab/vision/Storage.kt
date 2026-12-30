@@ -113,6 +113,25 @@ object Storage {
 
         val p = prefs(ctx)
         val previous = p.getStringSet(KEY_SEEDED_DEMOS, emptySet()).orEmpty()
+        // 旧版内置示例 sensor 已恢复原名 imu；改名保留用户改动，并沿用其入口指纹与排序。
+        val sensorKey = entryKey(ctx, "sensor")
+        val sensorEntry = p.getString(sensorKey, "").orEmpty()
+        if (sensorEntry != IMPORTED_ENTRY) {
+            try {
+                if (BundledScript.migrateSensorToImu(dir)) {
+                    p.edit {
+                        remove(sensorKey)
+                        if (sensorEntry.isNotEmpty()) putString(entryKey(ctx, "imu"), sensorEntry)
+                        else remove(entryKey(ctx, "imu"))
+                    }
+                    val order = appOrder(ctx)
+                    if ("sensor" in order) setAppOrder(ctx, order.map { if (it == "sensor") "imu" else it })
+                    PyBridge.log("[apps] 已恢复示例名称 imu")
+                }
+            } catch (e: Exception) {
+                PyBridge.log("[apps] 示例 sensor 改名为 imu 失败: ${e.message}")
+            }
+        }
         val seeded = HashSet(previous)
         var copied = 0
         for (name in names) {
@@ -122,10 +141,6 @@ object Storage {
                 continue
             }
             if (name in seeded) continue   // 释放过但被用户删了，尊重删除
-            if (name == "sensor" && BundledScript.imuWasRemoved(dir, previous)) {
-                seeded.add(name)
-                continue
-            }
             // 完整复制并确认目录仍未被用户占用后才提交。失败时不写成功标记，下次启动重试。
             val installed = try {
                 AppInstaller.install(dir, name, validate = {
@@ -140,20 +155,6 @@ object Storage {
             if (installed != null) {
                 seeded.add(name)
                 copied++
-                if (name == "sensor" && "imu" in previous) {
-                    try {
-                        val known = p.getString(entryKey(ctx, "imu"), "").orEmpty()
-                        if (known != IMPORTED_ENTRY &&
-                            BundledScript.archiveOriginalImu(dir, known, File(installed, "icon.png").readBytes())) {
-                            val order = appOrder(ctx)
-                            if ("imu" in order && "sensor" !in order) {
-                                setAppOrder(ctx, order.map { if (it == "imu") "sensor" else it })
-                            }
-                        }
-                    } catch (e: Exception) {
-                        PyBridge.log("[apps] 已安装 sensor，旧示例 imu 归档失败: ${e.message}")
-                    }
-                }
             }
         }
         // 旧版只在首次运行时复制示例。仅替换指纹匹配的原版入口，保留自定义内容。

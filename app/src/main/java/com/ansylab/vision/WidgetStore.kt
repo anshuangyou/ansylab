@@ -248,15 +248,31 @@ object WidgetStore {
         if (onChanged != null) main.post { onChanged?.invoke() }
     }
 
+    // 同一控件在主线程刷新前又发生变化时不重复投递，避免高频数据刷屏阻塞主线程。
+    private val pendingLive = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun scheduleLive(ids: Collection<String>) {
+        if (ids.isEmpty() || onLiveChanged == null) return
+        val added = ArrayList<String>(ids.size)
+        for (id in ids) if (pendingLive.add(id)) added.add(id)
+        if (added.isEmpty()) return
+        main.post {
+            for (id in added) {
+                pendingLive.remove(id)
+                onLiveChanged?.invoke(id)
+            }
+        }
+    }
+
     private fun liveChanged(id: String) {
         bump()
-        if (onLiveChanged != null) main.post { onLiveChanged?.invoke(id) }
+        scheduleLive(listOf(id))
     }
 
     private fun liveChangedMany(ids: Collection<String>) {
         if (ids.isEmpty()) return
         bump()
-        if (onLiveChanged != null) main.post { for (id in ids) onLiveChanged?.invoke(id) }
+        scheduleLive(ids)
     }
 
     private fun nextId(prefix: String): String = prefix + seq.incrementAndGet()
@@ -930,19 +946,40 @@ object WidgetStore {
             val now = android.os.SystemClock.elapsedRealtime()
             m.plotData.addLast(values)
             m.plotTimes.addLast(now)
-            if (m.plotWindowSec > 0f) {
-                val cutoff = now - (m.plotWindowSec * 1000).toLong()
-                while (m.plotTimes.size > 1 && m.plotTimes.first() < cutoff) {
-                    m.plotTimes.removeFirst()
-                    if (m.plotData.isNotEmpty()) m.plotData.removeFirst()
-                }
-            }
-            while (m.plotData.size > m.plotMax) {
-                m.plotData.removeFirst()
-                if (m.plotTimes.isNotEmpty()) m.plotTimes.removeFirst()
-            }
+            trimPlotLocked(m, now)
         }
         liveChanged(id)
+    }
+
+    /** 批量推入多个等宽点，只触发一次界面刷新。 */
+    fun pushPlotMany(id: String, values: FloatArray, stride: Int) {
+        val m = find(id) ?: return
+        if (stride <= 0 || values.isEmpty()) return
+        synchronized(m) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            var offset = 0
+            while (offset + stride <= values.size) {
+                m.plotData.addLast(values.copyOfRange(offset, offset + stride))
+                m.plotTimes.addLast(now)
+                offset += stride
+            }
+            trimPlotLocked(m, now)
+        }
+        liveChanged(id)
+    }
+
+    private fun trimPlotLocked(m: Model, now: Long) {
+        if (m.plotWindowSec > 0f) {
+            val cutoff = now - (m.plotWindowSec * 1000).toLong()
+            while (m.plotTimes.size > 1 && m.plotTimes.first() < cutoff) {
+                m.plotTimes.removeFirst()
+                if (m.plotData.isNotEmpty()) m.plotData.removeFirst()
+            }
+        }
+        while (m.plotData.size > m.plotMax) {
+            m.plotData.removeFirst()
+            if (m.plotTimes.isNotEmpty()) m.plotTimes.removeFirst()
+        }
     }
 
     fun plotTimes(id: String): List<Long> {
@@ -1203,7 +1240,7 @@ object WidgetStore {
 
     private fun notifyAxis(id: String) {
         bump()
-        if (onLiveChanged != null) main.post { onLiveChanged?.invoke(id) }
+        scheduleLive(listOf(id))
     }
 
     /** 只有远程输入需要保活。脚本设置的坐标保持原有语义。 */

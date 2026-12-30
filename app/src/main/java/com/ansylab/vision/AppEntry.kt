@@ -31,7 +31,7 @@ object AppRepository {
     fun root(context: Context): File = Storage.apps(context)
 
     /** 主页图标的固定顺序；不在表里的（用户自己导入的）排在后面按名字排。 */
-    private val PREFERRED_ORDER = listOf("yolo", "serial", "sensor", "widget")
+    private val PREFERRED_ORDER = listOf("yolo", "imu", "audio", "serial", "bluetooth", "widget")
 
     fun list(context: Context): List<AppEntry> {
         val root = root(context)

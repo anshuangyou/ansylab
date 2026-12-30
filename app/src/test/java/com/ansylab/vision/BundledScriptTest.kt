@@ -42,46 +42,20 @@ class BundledScriptTest {
         assertFalse(entry.exists())
     }
 
-    @Test fun sensorRetainsTheOriginalImuBackupAndRespectsDeletion() {
+    @Test fun sensorDemoRenamesBackToImuAndKeepsExistingFiles() {
         val apps = tmp.newFolder("apps")
-        assertFalse(BundledScript.imuWasRemoved(apps, emptySet()))
-        assertTrue(BundledScript.imuWasRemoved(apps, setOf("imu")))
-        val imu = File(apps, "imu").apply { mkdir() }
-        val entry = File(imu, "main.py").apply { writeText("v1") }
-        val icon = File(imu, "icon.png").apply { writeText("icon") }
-        assertFalse(BundledScript.imuWasRemoved(apps, setOf("imu")))
-        val known = BundledScript.refresh(entry, entry.readBytes(), null)!!
-        assertTrue(BundledScript.archiveOriginalImu(apps, known, icon.readBytes()))
-        assertFalse(imu.exists())
-        val backup = File(tmp.root, ".demo-backup/imu")
-        assertEquals("v1", File(backup, "main.py").readText())
-        assertEquals("icon", File(backup, "icon.png").readText())
-        assertTrue(imu.mkdir())
-        entry.writeText("v1")
-        icon.writeText("icon")
-        assertFalse(BundledScript.archiveOriginalImu(apps, known, icon.readBytes()))
-        assertTrue(entry.exists())
-    }
+        val sensor = File(apps, "sensor").apply { mkdir() }
+        File(sensor, "main.py").writeText("custom")
+        File(sensor, "notes.txt").writeText("keep")
+        assertTrue(BundledScript.migrateSensorToImu(apps))
+        assertFalse(sensor.exists())
+        assertEquals("custom", File(apps, "imu/main.py").readText())
+        assertEquals("keep", File(apps, "imu/notes.txt").readText())
 
-    @Test fun sensorNeverArchivesAnImportedOrEditedImuOrExtraFiles() {
-        val apps = tmp.newFolder("apps")
-        val imu = File(apps, "imu").apply { mkdir() }
-        val entry = File(imu, "main.py").apply { writeText("v1") }
-        val icon = File(imu, "icon.png").apply { writeText("icon") }
-        val known = BundledScript.refresh(entry, entry.readBytes(), null)!!
-        fun archive(hash: String = known) = BundledScript.archiveOriginalImu(apps, hash, "icon".toByteArray())
-        assertFalse(archive("imported"))
-        assertFalse(archive(""))
-        entry.writeText("my script")
-        assertFalse(archive())
-        entry.writeText("v1")
-        icon.writeText("mine")
-        assertFalse(archive())
-        icon.writeText("icon")
-        val extra = File(imu, "my.py").apply { writeText("extra") }
-        assertFalse(archive())
-        assertEquals("extra", extra.readText())
-        assertEquals("v1", entry.readText())
+        assertTrue(File(apps, "sensor").mkdir())
+        assertFalse(BundledScript.migrateSensorToImu(apps))
+        assertTrue(File(apps, "sensor").exists())
+        assertEquals("custom", File(apps, "imu/main.py").readText())
     }
 
     @Test fun interruptedModelRepairCanRetryAndNeverReplacesFiles() {

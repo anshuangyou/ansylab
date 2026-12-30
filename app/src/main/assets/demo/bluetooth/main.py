@@ -7,12 +7,9 @@
 """
 
 from collections import deque
-import time
 
 import ansylab
-from ansylab_bluetooth import (
-    FFE0_SERVICE, FFE1_CHAR, NUS_NOTIFY, NUS_SERVICE, NUS_WRITE, SPP_UUID,
-)
+from ansylab_bluetooth import NUS_NOTIFY, NUS_SERVICE, NUS_WRITE, SPP_UUID
 
 MODES = ["BLE UART · NUS", "BLE UART · FFE0", "BLE 通用", "经典 SPP"]
 MAX_LOG_LINES = 80

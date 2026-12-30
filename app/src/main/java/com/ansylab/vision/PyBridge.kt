@@ -163,9 +163,9 @@ object PyBridge {
     }
 
     @JvmStatic
-    fun bluetoothScan(generation: Int, durationMs: Int, serviceUuidsJson: String, namePrefix: String): String {
+    fun bluetoothScan(generation: Int, durationMs: Int, serviceUuidsJson: String): String {
         val ctx = activityRef?.get() ?: return "[]"
-        return BluetoothHub.scan(ctx, generation, durationMs, serviceUuidsJson, namePrefix)
+        return BluetoothHub.scan(ctx, generation, durationMs, serviceUuidsJson)
     }
 
     @JvmStatic
@@ -877,6 +877,10 @@ object PyBridge {
     /** 推一个点：values 是 1~3 个数（x / x,y / x,y,z）。 */
     @JvmStatic
     fun plotPush(id: String, values: FloatArray) = WidgetStore.pushPlot(id, values)
+
+    @JvmStatic
+    fun plotPushMany(id: String, values: FloatArray, stride: Int) =
+        WidgetStore.pushPlotMany(id, values, stride)
 
     @JvmStatic
     fun plotClear(id: String) = WidgetStore.clearPlot(id)

@@ -4,7 +4,7 @@
 
 [导入与示例](#12-功能介绍) · [运行截图](#13-运行截图) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建) · [Lint 警告](#61-android-lint-警告)
 
-安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测，`audio` 录音回放并实时显示时域波形与 FFT 频谱，`bluetooth` 扫描并收发经典蓝牙 / BLE 设备。
+安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`imu` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测，`audio` 录音回放并实时显示时域波形与 FFT 频谱，`bluetooth` 扫描并收发经典蓝牙 / BLE 设备。
 
 ## 1. 项目介绍
 ### 1.1 项目简介
@@ -18,7 +18,7 @@ AnsyLab 是一个在 Android 上运行 Python 程序的端侧开发平台。它�
 - **用 Python 搭界面**：提供多种布局、容器以及按钮、滑块、旋钮、仪表、趋势线、表格、折线图、视频画面、摇杆等控件，支持信号槽与事件循环。
 - **网页镜像**：同一套页面会同步渲染到浏览器，同一局域网内可查看实时画面并远程操作控件，也支持截图与录制。
 - **端侧 AI**：`ansylab.YOLO` 基于 ONNX Runtime 的 QNN EP 调用骁龙 Hexagon NPU 运行 YOLO 模型，失败时自动回退 CPU，并附带模型转换、校验与量化工具。
-- **示例与配套工具**：内置 `yolo`、`sensor`、`serial`、`widget`、`audio`、`bluetooth` 六个示例程序，以及模型转换、数据集转换等脚本。
+- **示例与配套工具**：内置 `yolo`、`imu`、`audio`、`serial`、`bluetooth`、`widget` 六个示例程序，以及模型转换、数据集转换等脚本。
 
 **NPU 支持说明与实测机型**
 
@@ -126,7 +126,7 @@ ansylab.exec_()
 
 ### 1.3 运行截图
 
-以下八张截图为 `widget`、`sensor`、`serial`、`yolo` 四个内置示例在真机上的实际运行画面：前四张为应用内界面，后四张为同一程序在浏览器中打开的网页镜像。每张图由同一示例不同标签页的画面横向拼接而成。
+以下八张截图为 `widget`、`imu`、`serial`、`yolo` 四个内置示例在真机上的实际运行画面：前四张为应用内界面，后四张为同一程序在浏览器中打开的网页镜像。每张图由同一示例不同标签页的画面横向拼接而成。
 
 **应用内界面**
 
@@ -134,9 +134,9 @@ ansylab.exec_()
 
 ![widget 示例应用内界面](image/demo_widget.png)
 
-`sensor`：加速度、陀螺仪、姿态与磁力计页面，仪表盘读数配合趋势曲线，支持调节采样率与导出 CSV。
+`imu`：加速度、陀螺仪、姿态与磁力计页面，仪表盘读数配合趋势曲线，支持调节采样率与导出 CSV。
 
-![sensor 示例应用内界面](image/demo_sensor.png)
+![imu 示例应用内界面](image/demo_imu.png)
 
 `serial`：接收、发送、参数与显示设置，包含文本 / HEX 模式、波特率与校验位、自定义指令、命令序列和收发日志。
 
@@ -152,9 +152,9 @@ ansylab.exec_()
 
 ![widget 示例网页端](image/web_widget.png)
 
-`sensor` 网页镜像：
+`imu` 网页镜像：
 
-![sensor 示例网页端](image/web_sensor.png)
+![imu 示例网页端](image/web_imu.png)
 
 `serial` 网页镜像：
 
@@ -1594,7 +1594,7 @@ split.setStretchFactor(0, 1)              # 修改第 0 个子项的权重
 | `LineEdit(text="", parent=None, placeholder="")` | 单行输入 | `.text()`、`.placeholderText()`、`.maxLength()`、`.isReadOnly()`、`.submitted` | `.setText(s)`、`.setPlaceholderText(s)`、`.setMaxLength(n)`、`.setEchoMode(LineEdit.Normal/Password/NoEcho/PasswordEchoOnEdit)`、`.setReadOnly(b)`、`.clear()` | `textChanged(str)`、`textEdited(str)`、`returnPressed` |
 | `TextEdit(text="", parent=None, max_height=None, placeholder="")` / `PlainTextEdit` | 多行输入，带「确定」按钮 | `.toPlainText()`、`.submitted` | `.setPlainText(s)`、`.setPlaceholderText(s)`、`.setReadOnly(b)`、`.append(s)`、`.clear()` | `editingFinished` |
 | `TextBrowser(text="", parent=None, max_height=None)` | 只读多行输出 | `.toPlainText()` | `.setText(s)` / `.setPlainText(s)`、`.append(s)`、`.clear()` | — |
-| `Plot(points=200, channels=1, y_min=None, y_max=None, window=0.0, title="")` | 折线图，1–5 条曲线 | `.window_points()`、`.points()` | `.push(*values)`、`.setPoints(n)`、`.setYRange(lo,hi)`、`.setWindow(sec)`、`.clear()`、`.export_csv(path=None)` | — |
+| `Plot(points=200, channels=1, y_min=None, y_max=None, window=0.0, title="")` | 折线图，1–5 条曲线 | `.window_points()`、`.points()` | `.push(*values)`、`.push_many(points)`、`.setPoints(n)`、`.setYRange(lo,hi)`、`.setWindow(sec)`、`.clear()`、`.export_csv(path=None)` | — |
 | `ImageWidget(parent=None, height=None, title="")` | 静态图片 | `.pixmap()` | `.setImage(ndarray/PNG字节/Pixmap)`、`.setPixmap(p)`、`.clear()` | — |
 | `VideoWidget()` | 视频显示（默认完整显示不裁剪，高度跟随画面比例） | `.scaleMode()` | `.show(frame)`、`.setScaleMode(ScaleFit/ScaleCrop/ScaleStretch)` | — |
 | `Joystick(parent=None, label="")` | 单摇杆，返回归一化坐标 | `.x()`、`.y()`、`.value()` | `.set(x, y)` | — |
@@ -2056,7 +2056,7 @@ ansylab.exec_()
 
 ##### Plot 折线图
 
-实时折线图，最多 5 条曲线，自动缩放 Y 轴（也可固定范围）。`channels` 指定通道数，每次 `push()` 按通道顺序传入一组数值。`points` 控制缓存容量，`window` 大于 0 时显示最近一段时间内的数据。
+实时折线图，最多 5 条曲线，自动缩放 Y 轴（也可固定范围）。`channels` 指定通道数，每次 `push()` 按通道顺序传入一组数值；高频数据可用 `push_many(points)` 一次批量推入多个点，减少跨语言调用和界面刷新次数（单通道传数值序列，多通道每项为一组等宽数值）。`points` 控制缓存容量，`window` 大于 0 时显示最近一段时间内的数据。
 
 ```python
 import math
@@ -2329,13 +2329,13 @@ macOS / Linux 使用 `./gradlew`。调试包位于 `app/build/outputs/apk/debug/
 
 ### 6.1 Android Lint 警告
 
-1.14 的 `compileSdk` 和 `targetSdk` 为 36，最低版本仍是 Android 11（API 30）。普通手机全屏保持竖屏，大屏和分屏跟随系统。可在项目根目录同时复查两个构建类型。
+1.15 的 `compileSdk` 和 `targetSdk` 为 36，最低版本仍是 Android 11（API 30）。普通手机全屏保持竖屏，大屏和分屏跟随系统。可在项目根目录同时复查两个构建类型。
 
 ```powershell
 .\gradlew.bat :app:lintDebug :app:lintRelease
 ```
 
-1.12 的 57 条警告中，已处理相机和 NPU 3 条、首页和日志 5 条、SDK 和方向适配 3 条、布局与资源及代码维护 44 条。1.13 起保留以下两类分发提示；1.14 仍为 0 个错误。当前环境重新运行 lint 还会提示 `OldTargetApi`、`GradleDependency`、`NewerVersionAvailable` 三条版本更新信息，共 5 条警告，不影响构建与运行。HTML 报告位于 `app/build/reports/lint-results-{debug,release}.html`。
+1.12 的 57 条警告中，已处理相机和 NPU 3 条、首页和日志 5 条、SDK 和方向适配 3 条、布局与资源及代码维护 44 条。1.13 起保留以下两类分发提示；1.15 仍为 0 个错误。当前环境重新运行 lint 还会提示 `OldTargetApi`、`GradleDependency`、`NewerVersionAvailable` 三条版本更新信息，共 5 条警告，不影响构建与运行。HTML 报告位于 `app/build/reports/lint-results-{debug,release}.html`。
 
 | 保留的警告 | 目前的影响 | 何时需要处理 |
 |---|---|---|

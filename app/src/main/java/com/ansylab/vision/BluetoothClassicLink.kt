@@ -80,7 +80,7 @@ internal class BluetoothClassicLink(
                 runCatching { sock.close() }
                 done.await(500, TimeUnit.MILLISECONDS)
                 close(false)
-                return if (closed) "连接已取消" else "连接已取消"
+                return "连接已取消"
             }
             val remain = deadline - SystemClock.uptimeMillis()
             if (remain <= 0) {
@@ -128,7 +128,7 @@ internal class BluetoothClassicLink(
                 }
                 if (count > 0) {
                     bytesReceived += count
-                    rx.put(buffer.copyOf(count))
+                    rx.put(buffer, 0, count)
                 }
             }
         } catch (e: IOException) {

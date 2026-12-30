@@ -2,7 +2,6 @@
 
 import json
 import math
-import operator
 import re
 import time
 import uuid as _uuidlib
@@ -113,7 +112,7 @@ class Bluetooth:
 
     @staticmethod
     def enabled():
-        """蓝牙是否已开启（无权限时返回同系统实际状态）。"""
+        """蓝牙是否已开启；Android 12 及以上未授权时返回 False。"""
         return bool(_app._Bridge.bluetoothEnabled())
 
     @staticmethod
@@ -137,7 +136,7 @@ class Bluetooth:
         _prepare(True)
         generation = _app._bound_generation()
         raw = _app._Bridge.bluetoothScan(
-            generation, int(duration * 1000), json.dumps(uuids), prefix
+            generation, int(duration * 1000), json.dumps(uuids)
         )
         rows = _json_response(raw, [])
         if prefix:
@@ -237,6 +236,9 @@ class BluetoothSerial:
     def write_line(self, text, ending="\n"):
         return self.write(str(text) + ending)
 
+    def _read_native(self, size, timeout_ms):
+        return bytes(_app._Bridge.bluetoothClassicRead(size, timeout_ms))
+
     def read(self, max_bytes=256, timeout_ms=0):
         """读取字节。timeout_ms=0 非阻塞；>0 最多等待指定毫秒。"""
         self._check()
@@ -248,16 +250,16 @@ class BluetoothSerial:
             chunk = bytes(self._pending[:size])
             del self._pending[:len(chunk)]
             if len(chunk) < size:
-                rest = bytes(_app._Bridge.bluetoothClassicRead(size - len(chunk), 0))
-                chunk += rest
+                chunk += self._read_native(size - len(chunk), 0)
             return chunk
-        return bytes(_app._Bridge.bluetoothClassicRead(size, timeout))
+        return self._read_native(size, timeout)
 
     def read_text(self, max_bytes=256, timeout_ms=0, encoding="utf-8"):
         return self.read(max_bytes, timeout_ms).decode(encoding, errors="replace")
 
     def read_line(self, timeout_ms=1000, max_bytes=4096):
         """读到首个换行为止的文本，含换行；超时返回已读部分。"""
+        self._check()
         limit = int(max_bytes)
         if limit <= 0:
             return ""
@@ -270,20 +272,23 @@ class BluetoothSerial:
                 size = newline + 1
                 break
             offset = len(self._pending)
-            if offset >= limit or time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if offset >= limit or remaining <= 0:
                 size = min(offset, limit)
                 break
-            chunk = self.read(limit - offset, timeout_ms=20)
+            wait_ms = max(1, min(20, int(remaining * 1000)))
+            chunk = self._read_native(min(limit - offset, 4096), wait_ms)
             if chunk:
                 self._pending.extend(chunk)
             else:
-                _app._check_stop()
+                self._check()
         line = bytes(self._pending[:size])
         del self._pending[:size]
         return line.decode("utf-8", errors="replace")
 
     def read_until(self, timeout_ms=1000, max_bytes=4096):
         """持续读取，直到暂时没有新数据或超时。"""
+        self._check()
         buf = bytearray()
         deadline = time.monotonic() + float(timeout_ms) / 1000.0
         idle = 0
@@ -347,6 +352,7 @@ class Ble:
         self._opened = False
         self._generation = None
         self._subscribed = []
+        self._mtu = None
 
     def _owns(self):
         return (
@@ -586,10 +592,15 @@ class BleUart(Ble):
         self._rxbuf = bytearray()
 
     def connect(self, timeout_ms=None, mtu=None):
+        if mtu is not None:
+            mtu = int(mtu)
+            if not 23 <= mtu <= 517:
+                raise ValueError("MTU 须在 23 至 517 之间")
+            self._mtu = mtu
         super().connect(timeout_ms)
         try:
-            if mtu is not None:
-                self.request_mtu(mtu)
+            if self._mtu is not None:
+                self.request_mtu(self._mtu)
             self.subscribe(self.notify_uuid, True)
         except Exception:
             self.close()
@@ -617,6 +628,7 @@ class BleUart(Ble):
         payload = bytes(data)
         if not payload:
             return 0
+        timeout = _timeout(timeout_ms, "timeout_ms", 100, 60000)
 
         def op():
             self._check()
@@ -628,7 +640,7 @@ class BleUart(Ble):
             while sent < len(payload):
                 part = payload[sent:sent + step]
                 err = str(_app._Bridge.bluetoothBleWrite(
-                    self.write_uuid, part, bool(response), timeout_ms
+                    self.write_uuid, part, bool(response), timeout
                 ))
                 if err:
                     raise RuntimeError("BLE 写入失败：" + err)

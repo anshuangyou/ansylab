@@ -176,7 +176,7 @@ internal class BleLink(
             if (uuid !in subscriptions) return
             notifyRings.getOrPut(uuid) { SerialPortManager.ByteRing(128 * 1024) }
         }
-        ring.put(value.copyOf())
+        ring.put(value)
     }
 
     private fun <T> await(future: CompletableFuture<T>?, timeoutMs: Int): T? {
@@ -240,6 +240,11 @@ internal class BleLink(
             return error
         }
         synchronized(stateLock) { connectFuture = null }
+        if (!connected || closed) {
+            if (error.isEmpty()) error = "连接已断开"
+            close(false)
+            return error
+        }
 
         val discovered = CompletableFuture<Int>()
         synchronized(stateLock) { discoverFuture = discovered }

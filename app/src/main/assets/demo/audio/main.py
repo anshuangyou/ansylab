@@ -248,8 +248,7 @@ class AudioDemo:
     def _reset_wave(self):
         self.time_plot.clear()
         self.spec_plot.clear()
-        for _ in range(FFT_BINS):
-            self.spec_plot.push(FFT_DB_MIN)
+        self.spec_plot.push_many([FFT_DB_MIN] * FFT_BINS)
 
     def _peak_text(self):
         return ("%.0f Hz" % self.peak_hz) if self.peak_db > -85.0 else "--"
@@ -284,9 +283,8 @@ class AudioDemo:
             if new_range > self.time_range:
                 self._set_time_range(new_range)
                 self._update_plot_titles()
-        # 抽取显示：每 8 个采样画 1 个点，保留原始 int16 幅度。
-        for value in samples[::TIME_DECIMATE].tolist():
-            self.time_plot.push(value)
+        # 抽取显示：每 8 个采样画 1 个点，保留原始 int16 幅度；整批推送避免逐点跨语言调用。
+        self.time_plot.push_many(samples[::TIME_DECIMATE].tolist())
 
     def _push_fft(self, samples):
         count = samples.size
@@ -308,8 +306,7 @@ class AudioDemo:
     def _refresh_analysis(self):
         bins, self.level_db, self.peak_hz, self.peak_db = self.spectrum.analyze(self.fft_buf)
         self.spec_plot.clear()
-        for value in bins.tolist():
-            self.spec_plot.push(value)
+        self.spec_plot.push_many(bins.tolist())
 
     # ------------------------------------------------------------------ 录音
 
