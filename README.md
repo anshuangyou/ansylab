@@ -4,21 +4,21 @@
 
 [导入与示例](#12-功能介绍) · [运行截图](#13-运行截图) · [Python 环境](#2-python环境) · [YOLO 模型](#3-yolo模型) · [硬件 API](#4-硬件api) · [GUI API](#5-gui-api) · [源码构建](#6-源码构建) · [Lint 警告](#61-android-lint-警告)
 
-安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测，`audio` 录音回放并实时显示时域波形与 FFT 频谱。
+安装后可直接打开 [内置示例](app/src/main/assets/demo)。`widget` 演示控件，`sensor` 查看传感器，`serial` 连接 USB 串口，`yolo` 运行目标检测，`audio` 录音回放并实时显示时域波形与 FFT 频谱，`bluetooth` 扫描并收发经典蓝牙 / BLE 设备。
 
 ## 1. 项目介绍
 ### 1.1 项目简介
 
-AnsyLab 是一个在 Android 上运行 Python 程序的端侧开发平台。它把手机的相机、屏幕、界面控件、传感器、USB 串口、扬声器、麦克风和骁龙 NPU 统一封装成 `ansylab` Python API，开发者只用 Python 编写业务逻辑与页面，把脚本以文件夹或压缩包的形式导入应用即可运行，不需要搭建 Android 工程，也不用重新编译 APK。
+AnsyLab 是一个在 Android 上运行 Python 程序的端侧开发平台。它把手机的相机、屏幕、界面控件、传感器、USB 串口、扬声器、麦克风、蓝牙和骁龙 NPU 统一封装成 `ansylab` Python API，开发者只用 Python 编写业务逻辑与页面，把脚本以文件夹或压缩包的形式导入应用即可运行，不需要搭建 Android 工程，也不用重新编译 APK。
 
 应用内置 CPython 3.10 以及 numpy、OpenCV、SciPy、Pillow 等常用库，适合机器视觉、端侧目标检测、传感器采集、硬件控制与交互式工具的快速开发：
 
 - **脚本即程序**：一个程序就是一个包含 `main.py` 的目录或 zip，支持导入、覆盖更新、拖拽排序和卸载，修改脚本后重新导入即可生效。
-- **端侧硬件能力**：多镜头相机与多档位采集、零拷贝读帧，姿态传感器与磁力计，USB 转串口，本地音频与提示音播放，麦克风 PCM 录音。
+- **端侧硬件能力**：多镜头相机与多档位采集、零拷贝读帧，姿态传感器与磁力计，USB 转串口，本地音频与提示音播放，麦克风 PCM 录音，经典蓝牙串口与 BLE GATT 通信。
 - **用 Python 搭界面**：提供多种布局、容器以及按钮、滑块、旋钮、仪表、趋势线、表格、折线图、视频画面、摇杆等控件，支持信号槽与事件循环。
 - **网页镜像**：同一套页面会同步渲染到浏览器，同一局域网内可查看实时画面并远程操作控件，也支持截图与录制。
 - **端侧 AI**：`ansylab.YOLO` 基于 ONNX Runtime 的 QNN EP 调用骁龙 Hexagon NPU 运行 YOLO 模型，失败时自动回退 CPU，并附带模型转换、校验与量化工具。
-- **示例与配套工具**：内置 `yolo`、`sensor`、`serial`、`widget`、`audio` 五个示例程序，以及模型转换、数据集转换等脚本。
+- **示例与配套工具**：内置 `yolo`、`sensor`、`serial`、`widget`、`audio`、`bluetooth` 六个示例程序，以及模型转换、数据集转换等脚本。
 
 **NPU 支持说明与实测机型**
 
@@ -100,7 +100,7 @@ ansylab.exec_()
 
 #### 1.2.2 传感器与外设 Python API
 
-相机、姿态传感器、磁力计、USB 串口、扬声器和麦克风都封装为 `ansylab` 模块中的 Python 对象，与界面控件一样直接 `import` 使用：
+相机、姿态传感器、磁力计、USB 串口、扬声器、麦克风和蓝牙都封装为 `ansylab` 模块中的 Python 对象，与界面控件一样直接 `import` 使用：
 
 | 硬件 | Python 入口 | 主要能力 |
 |---|---|---|
@@ -110,9 +110,10 @@ ansylab.exec_()
 | USB 串口 | `ansylab.Serial` | 枚举 CH340 / CP210x / FTDI / PL2303 等 USB 转串口设备，文本 / HEX 收发、按行读取、DTR / RTS 控制 |
 | 扬声器 | `ansylab.Speaker` | 播放正弦提示音与本地音频，支持循环、异步播放和独立音量 |
 | 麦克风 | `ansylab.Microphone` | 采集 16 位 PCM 音频，采样率、声道数和音频源可调，支持带超时读取与丢帧统计 |
+| 蓝牙 | `ansylab.Bluetooth`、`BluetoothSerial`、`Ble`、`BleUart` | 扫描与配对、经典蓝牙 SPP 串口、BLE GATT 读写通知、NUS / FFE0 BLE 串口封装 |
 
-- 打开前可用 `imu_available()`、`magnetometer_available()`、`Camera.list()`、`Serial.list()`、`Microphone.available()` 查询本机可用硬件
-- 脚本切换或结束时，框架自动释放本次打开的相机、串口、传感器、扬声器和麦克风
+- 打开前可用 `imu_available()`、`magnetometer_available()`、`Camera.list()`、`Serial.list()`、`Microphone.available()`、`Bluetooth.available()` 查询本机可用硬件
+- 脚本切换或结束时，框架自动释放本次打开的相机、串口、传感器、扬声器、麦克风和蓝牙连接
 
 #### 1.2.3 端侧 YOLO 与骁龙 NPU 推理
 
@@ -223,7 +224,7 @@ while ansylab.running():
 - `ansylab.root` 是页面根布局（`VBoxLayout`），控件通过 `addWidget()` / `addLayout()` 加入才会显示
 - `while ansylab.running():` 是约定的主循环。切页后 `running()` 变为 `False`，循环自然退出
 - 用 `ansylab.sleep()` 代替 `time.sleep()`：切页时会立刻抛出停止信号，不必等睡眠结束，同时会顺带派发已连接的信号
-- 脚本结束（正常退出或异常）时，框架会自动释放本次打开的相机、串口、传感器、扬声器、麦克风和 YOLO 会话
+- 脚本结束（正常退出或异常）时，框架会自动释放本次打开的相机、串口、传感器、扬声器、麦克风、蓝牙连接和 YOLO 会话
 - 脚本抛出的异常会在界面上显示红色提示条，完整堆栈写入日志
 
 如果界面完全由信号驱动、不需要自己写循环，可以改用事件循环：
@@ -509,6 +510,7 @@ AnsyLab 把手机外设封装成少量 Python 对象，统一通过 `ansylab` �
 | 姿态传感器 | `ansylab.imu()`（`ansylab.Imu`） | 加速度、陀螺仪、重力、线性加速度、旋转矢量、四元数、欧拉角 | 4.1.4 |
 | 磁力计 | `ansylab.Magnetometer` | 三轴磁场、磁场强度、倾斜补偿磁航向、磁倾角、硬铁 / 软铁校准 | 4.1.5 |
 | USB 串口 | `ansylab.Serial` | 枚举 USB 转串口设备、文本 / HEX 收发、按行读取、DTR / RTS 控制 | 4.1.6 |
+| 蓝牙 | `ansylab.Bluetooth`、`BluetoothSerial`、`Ble`、`BleUart` | 扫描 / 配对、经典 SPP 串口、BLE GATT 读写与通知、NUS / FFE0 串口封装 | 4.1.7 |
 
 硬件可用性查询：
 
@@ -519,6 +521,8 @@ AnsyLab 把手机外设封装成少量 Python 对象，统一通过 `ansylab` �
 | `ansylab.magnetometer_available()` | 磁力计 / 加速度计名称与最大采样率，没有时返回空串 |
 | `ansylab.Serial.list()` / `ansylab.Serial.describe()` | USB 串口设备列表 / 多行文本描述 |
 | `ansylab.Microphone.available()` | 本机是否有可用的麦克风硬件（不触发权限申请） |
+| `ansylab.Bluetooth.available()` / `enabled()` | 是否有蓝牙适配器 / 蓝牙是否已开启 |
+| `ansylab.Bluetooth.list()` / `scan()` | 已配对设备 / 扫描附近的经典蓝牙与 BLE 设备 |
 | `ansylab.npu_quick()` | 本机 NPU 环境概览（SoC、Hexagon 架构、随包 skel 等） |
 
 ### 4.1 各硬件 API 调用方法
@@ -1081,6 +1085,133 @@ tail = ser.close_and_drain()       # 关闭并取回尚未读取的字节（含 
 - `stats()["drop"]` 统计应用环形缓冲区覆盖的字节数，不能反映线缆、芯片或驱动丢失的数据
 - 插拔设备会触发系统广播，重新调用 `Serial.list()` 即可枚举到新端口
 - 脚本结束或异常退出时框架会兜底关闭串口
+
+#### 4.1.7 Bluetooth 蓝牙
+
+AnsyLab 同时支持**经典蓝牙 SPP 串口**与 **BLE GATT**，两者共用设备扫描与权限申请。首次扫描或连接时才会请求附近的设备权限；Android 11 及以下会请求定位权限用于扫描。蓝牙关闭时会在界面弹出系统开启确认框。
+
+```python
+import ansylab
+
+# 同时扫描 BLE 和经典蓝牙（返回 name/address/rssi/type/bonded）
+for item in ansylab.Bluetooth.scan(duration=4.0):
+    print(item["type"], item["address"], item["name"], item["rssi"])
+
+# 经典蓝牙 SPP：HC-05/06、ESP32 SPP 等
+with ansylab.BluetoothSerial("24:62:AB:EF:AD:36", secure=False) as spp:
+    spp.write("PING\r\n")
+    print(spp.read_line(timeout_ms=2000))
+
+# BLE UART 预设：nus（Nordic UART）或 ffe0 / hm10（服务 FFE0、特征 FFE1）
+with ansylab.BleUart("24:62:AB:EF:AD:36", preset="nus", auto_reconnect=True) as uart:
+    uart.write("PING")
+    print(uart.read(64, timeout_ms=1000))
+
+# 通用 BLE：按特征 UUID 读写与订阅通知
+with ansylab.Ble("24:62:AB:EF:AD:36") as ble:
+    ble.request_mtu(247)
+    ble.subscribe("6E400003-B5A3-F393-E0A9-E50E24DCCA9E", True)
+    ble.write("6E400002-B5A3-F393-E0A9-E50E24DCCA9E", b"hello")
+    data = ble.recv(64, timeout_ms=1000)
+```
+
+**扫描、配对与设备列表**
+
+| 成员 | 说明 |
+|---|---|
+| `ansylab.Bluetooth.available()` / `enabled()` | 是否有蓝牙适配器 / 蓝牙是否开启 |
+| `ansylab.Bluetooth.scan(duration=5.0, service_uuids=None, name_prefix="")` | 同时扫描 BLE 与经典蓝牙，默认 5 秒（0.2–30 秒）；返回 `[{"name", "address", "rssi", "type", "bonded"}]`，`type` 为 `ble` / `classic` / `dual`；`service_uuids` 仅用于 BLE 扫描过滤 |
+| `ansylab.Bluetooth.list()` | 返回已配对设备（`name` / `address` / `type` / `bonded`） |
+| `ansylab.Bluetooth.pair(address, timeout_ms=15000)` | 发起系统配对并等待完成，可能需要在系统弹窗中确认 |
+
+**经典蓝牙串口：`ansylab.BluetoothSerial`**
+
+```python
+spp = ansylab.BluetoothSerial(
+    "24:62:AB:EF:AD:36",
+    service_uuid="00001101-0000-1000-8000-00805F9B34FB",
+    secure=True,
+    timeout_ms=10000,
+)
+spp.open()
+spp.write("AT\r\n")
+print(spp.read(256, timeout_ms=1000))
+spp.close()
+```
+
+| 成员 | 说明 |
+|---|---|
+| `ansylab.BluetoothSerial(address, service_uuid=SPP_UUID, secure=True, timeout_ms=10000)` | `address` 为 `AA:BB:CC:DD:EE:FF`；`secure=False` 使用不加密 RFCOMM（适合未配对且允许不安全连接的模块）；支持 `with` |
+| `spp.open(timeout_ms=None)` / `spp.close()` | 连接 / 断开；打开失败抛 `RuntimeError`，权限问题抛 `PermissionError` |
+| `spp.is_open` / `spp.available` / `spp.last_error` | 是否已连接 / 尚未读取的字节数 / 最近错误 |
+| `spp.write(data)` / `spp.write_line(text, ending="\n")` | 发送 `str`（UTF-8）或 `bytes`，返回写入字节数 |
+| `spp.read(max_bytes=256, timeout_ms=0)` | 读取字节；`timeout_ms=0` 非阻塞，`>0` 最多等待指定毫秒；连接断开时抛 `RuntimeError` |
+| `spp.read_text(...)` / `spp.read_line(timeout_ms=1000, max_bytes=4096)` / `spp.read_until(...)` | 文本读取、到换行为止（含换行）、读到暂时无新数据 |
+| `spp.reconnect(timeout_ms=None)` | 关闭后使用相同参数重新连接 |
+| `spp.flush_input()` / `spp.stats()` | 丢弃缓存输入 / 统计字典（`connected`、`available`、`rx`、`tx`、`pending`、`error` 等） |
+
+**BLE GATT：`ansylab.Ble`**
+
+```python
+ble = ansylab.Ble("24:62:AB:EF:AD:36", auto_reconnect=True)
+ble.connect(timeout_ms=10000)
+for svc in ble.services():
+    print(svc["uuid"], [(c["uuid"], c["properties"]) for c in svc["characteristics"]])
+print("MTU:", ble.request_mtu(247))
+ble.subscribe("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+ble.write("6E400002-B5A3-F393-E0A9-E50E24DCCA9E", b"hello", response=True)
+print(ble.recv(64, timeout_ms=1000))
+ble.close()
+```
+
+| 成员 | 说明 |
+|---|---|
+| `ansylab.Ble(address, timeout_ms=10000, auto_reconnect=False)` | BLE 设备对象；支持 `with`（进入时自动连接） |
+| `ble.connect(timeout_ms=None)` / `ble.open(...)` / `ble.disconnect()` / `ble.close()` | 连接并完成 GATT 服务发现 / 断开释放；连接失败会抛出 `RuntimeError` |
+| `ble.is_connected` / `ble.mtu` / `ble.last_error` | 是否已连接 / 当前协商 MTU（初始 23） / 最近错误 |
+| `ble.services()` | 返回服务和特征列表，特征属性为 `read`、`write`、`write_no_response`、`notify`、`indicate` 等名称列表 |
+| `ble.request_mtu(mtu=247, timeout_ms=2000)` | 协商 MTU（23–517），返回实际协商值 |
+| `ble.read(uuid, timeout_ms=2000)` | 读取特征值，返回 `bytes` |
+| `ble.write(uuid, data, response=True, timeout_ms=2000)` | 写特征值；单包长度不能超过 `mtu - 3`，超出抛 `RuntimeError` |
+| `ble.subscribe(uuid, enable=True, timeout_ms=2000)` / `ble.unsubscribe(uuid)` | 通过 CCCD 开启 / 关闭 notify 或 indicate |
+| `ble.recv(max_bytes=256, timeout_ms=0, characteristic=None)` | 从通知缓冲读取字节；只订阅一个特征时可省略 `characteristic` |
+| `ble.reconnect(timeout_ms=None)` | 断开后重新连接并重新发现服务 |
+
+**BLE UART 封装：`ansylab.BleUart`**
+
+`BleUart` 是 `Ble` 的子类，把 UART 服务封装成类似串口的读写接口。内置预设：
+
+| `preset` | 服务 UUID | 写特征 UUID | 通知特征 UUID |
+|---|---|---|---|
+| `"nus"`（默认） | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` |
+| `"ffe0"` / `"hm10"` | `0000FFE0-0000-1000-8000-00805F9B34FB` | `0000FFE1-0000-1000-8000-00805F9B34FB` | `0000FFE1-0000-1000-8000-00805F9B34FB` |
+
+也可以设置 `preset=None` 并显式传入 `service_uuid`、`write_uuid`、`notify_uuid`。
+
+```python
+uart = ansylab.BleUart("24:62:AB:EF:AD:36", preset="ffe0", auto_reconnect=True)
+uart.connect(mtu=247)              # 连接并自动订阅通知；mtu 可省略
+uart.write("hello")                # 默认按当前 MTU 负载自动分包、无响应写
+print(uart.read(64, timeout_ms=1000))
+uart.close()
+```
+
+| 成员 | 说明 |
+|---|---|
+| `ansylab.BleUart(address, preset="nus", service_uuid=None, write_uuid=None, notify_uuid=None, timeout_ms=10000, auto_reconnect=False)` | 创建 BLE UART 对象；`auto_reconnect=True` 时，下次读写发现连接断开会自动重连并重新订阅通知 |
+| `uart.connect(timeout_ms=None, mtu=None)` | 连接并自动订阅 `notify_uuid`；传入 `mtu` 时先协商 MTU |
+| `uart.write(data, response=False, timeout_ms=2000, chunk=True)` | 发送 `str` / `bytes`，默认按 `mtu - 3` 自动分包；返回发送总字节数 |
+| `uart.read(max_bytes=256, timeout_ms=0)` / `read_text` / `read_line` / `read_until` | 从通知缓冲读取，支持行读取与预读残留 |
+| `uart.flush_input()` | 丢弃通知缓冲与待读数据 |
+| `uart.reconnect()` / `uart.close()` | 重新连接并恢复通知 / 断开释放 |
+
+注意：
+
+- 权限只在首次扫描或连接时申请；拒绝抛 `PermissionError`，超时抛 `TimeoutError`。Android 12 及以上使用 `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`（扫描声明 `neverForLocation`），Android 11 使用定位权限扫描。
+- 同一时刻只保留一个蓝牙连接：打开新的 `BluetoothSerial` / `Ble` / `BleUart` 会自动关闭上一个连接，旧对象的操作会抛出 `RuntimeError`。
+- `BleUart.write()` 的 `response=False` 为无响应写，吞吐更高但不保证对端逐包确认；需要确认时传 `response=True`。
+- `Ble` 连接失败时若返回 GATT 133 会自动重试一次；BLE 服务发现、读写、订阅和 MTU 操作均有超时保护。
+- 切页、按返回键或脚本异常退出时，框架会自动关闭蓝牙连接；使用 `with` 可确保离开代码块时立即释放。
 
 ## 5. GUI API
 

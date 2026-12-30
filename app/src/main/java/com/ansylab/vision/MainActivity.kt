@@ -78,6 +78,216 @@ class MainActivity : AppCompatActivity() {
             finishRecordPermission(granted)
         }
 
+    private val btPermissionLock = Any()
+    private val btPermissionWaiters =
+        ArrayList<java.util.concurrent.CompletableFuture<Map<String, Boolean>>>()
+    private var btPermissionPending = false
+
+    private val requestBtPermissions =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            log("[app] 蓝牙权限结果: $result")
+            finishBtPermissions(result)
+        }
+
+    private val btEnableLock = Any()
+    private val btEnableWaiters = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
+    private var btEnablePending = false
+
+    private val requestBtEnable =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            finishBtEnable(result.resultCode == RESULT_OK)
+        }
+
+    private fun finishBtPermissions(result: Map<String, Boolean>) {
+        val waiters = synchronized(btPermissionLock) {
+            btPermissionPending = false
+            btPermissionWaiters.toList().also { btPermissionWaiters.clear() }
+        }
+        for (waiter in waiters) waiter.complete(result)
+    }
+
+    private fun finishBtEnable(granted: Boolean) {
+        val waiters = synchronized(btEnableLock) {
+            btEnablePending = false
+            btEnableWaiters.toList().also { btEnableWaiters.clear() }
+        }
+        for (waiter in waiters) waiter.complete(granted)
+    }
+
+    private fun requiredBluetoothPermissions(needScan: Boolean): Array<String> {
+        val list = ArrayList<String>()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            list.add(Manifest.permission.BLUETOOTH_CONNECT)
+            if (needScan) list.add(Manifest.permission.BLUETOOTH_SCAN)
+        } else if (needScan) {
+            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return list.toTypedArray()
+    }
+
+    /**
+     * 脚本首次扫描或连接蓝牙时申请权限；返回 granted / denied / timeout / cancelled / unavailable。
+     */
+    fun ensureBluetoothPermissions(needScan: Boolean, timeoutMs: Long): String {
+        val required = requiredBluetoothPermissions(needScan)
+        if (required.isEmpty()) return "granted"
+        if (required.all {
+                ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+            }
+        ) {
+            return "granted"
+        }
+        if (timeoutMs <= 0) return "denied"
+
+        val waiter = java.util.concurrent.CompletableFuture<Map<String, Boolean>>()
+        var launch = false
+        var request = emptyArray<String>()
+        synchronized(btPermissionLock) {
+            if (isFinishing || isDestroyed) return "unavailable"
+            btPermissionWaiters.add(waiter)
+            if (!btPermissionPending) {
+                btPermissionPending = true
+                launch = true
+                request = required.filter {
+                    ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                }.toTypedArray()
+            }
+        }
+        if (launch) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) {
+                    finishBtPermissions(emptyMap())
+                } else {
+                    try {
+                        requestBtPermissions.launch(request)
+                    } catch (t: Throwable) {
+                        log("[app] 申请蓝牙权限失败: $t")
+                        finishBtPermissions(emptyMap())
+                    }
+                }
+            }
+        }
+
+        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+        try {
+            while (true) {
+                if (waiter.isDone) {
+                    try {
+                        waiter.get()
+                    } catch (_: Throwable) {
+                    }
+                    val ok = required.all {
+                        ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+                    }
+                    if (ok) return "granted"
+                    if (PyBridge.shouldStop()) return "cancelled"
+                    return "denied"
+                }
+                if (PyBridge.shouldStop()) return "cancelled"
+                val remaining = deadline - android.os.SystemClock.uptimeMillis()
+                if (remaining <= 0) {
+                    if (!waiter.isDone) return "timeout"
+                    continue
+                }
+                try {
+                    waiter.get(minOf(remaining, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: java.util.concurrent.TimeoutException) {
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return "cancelled"
+                } catch (_: Throwable) {
+                    return "denied"
+                }
+            }
+        } finally {
+            if (!waiter.isDone) {
+                synchronized(btPermissionLock) { btPermissionWaiters.remove(waiter) }
+            }
+        }
+    }
+
+    /** 已获得连接权限的前提下查询蓝牙开关状态。 */
+    fun isBluetoothEnabled(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return try {
+            BluetoothHub.enabled(this)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 蓝牙关闭时弹出系统开启确认框，返回 enabled / disabled / timeout / cancelled / unavailable。 */
+    fun ensureBluetoothEnabled(timeoutMs: Long): String {
+        if (isBluetoothEnabled()) return "enabled"
+        if (BluetoothHub.adapter(this) == null) return "unavailable"
+        if (timeoutMs <= 0) return "disabled"
+
+        val waiter = java.util.concurrent.CompletableFuture<Boolean>()
+        var launch = false
+        synchronized(btEnableLock) {
+            if (isFinishing || isDestroyed) return "unavailable"
+            btEnableWaiters.add(waiter)
+            if (!btEnablePending) {
+                btEnablePending = true
+                launch = true
+            }
+        }
+        if (launch) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) {
+                    finishBtEnable(false)
+                } else {
+                    try {
+                        requestBtEnable.launch(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                    } catch (t: Throwable) {
+                        log("[app] 请求开启蓝牙失败: $t")
+                        finishBtEnable(false)
+                    }
+                }
+            }
+        }
+
+        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+        try {
+            while (true) {
+                if (waiter.isDone) {
+                    val accepted = try {
+                        waiter.get()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (isBluetoothEnabled()) return "enabled"
+                    if (PyBridge.shouldStop()) return "cancelled"
+                    return "disabled"
+                }
+                if (PyBridge.shouldStop()) return "cancelled"
+                val remaining = deadline - android.os.SystemClock.uptimeMillis()
+                if (remaining <= 0) {
+                    if (!waiter.isDone) return "timeout"
+                    continue
+                }
+                try {
+                    waiter.get(minOf(remaining, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: java.util.concurrent.TimeoutException) {
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return "cancelled"
+                } catch (_: Throwable) {
+                    return "disabled"
+                }
+            }
+        } finally {
+            if (!waiter.isDone) {
+                synchronized(btEnableLock) { btEnableWaiters.remove(waiter) }
+            }
+        }
+    }
+
     private fun finishRecordPermission(granted: Boolean) {
         val waiters = synchronized(recordPermissionLock) {
             recordPermissionPending = false
@@ -716,6 +926,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         scripts.stop(pageToken)
         finishRecordPermission(false)
+        finishBtPermissions(emptyMap())
+        finishBtEnable(false)
         PyBridge.detach(this)
         camera.dispose()
         super.onDestroy()

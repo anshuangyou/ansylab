@@ -51,7 +51,7 @@ _Native = jclass("com.ansylab.vision.NativeCamera")
 __all__ = [
     "Camera", "Frame", "display", "clear_widgets", "YOLO", "log", "stats",
     "Imu", "imu", "imu_available", "Magnetometer", "magnetometer", "Speaker",
-    "Microphone",
+    "Microphone", "Bluetooth", "BluetoothSerial", "Ble", "BleUart",
     "magnetometer_available", "Serial", "serial_list", "running", "sleep", "web",
     "exec_", "exec", "process_events",
     # 布局
@@ -84,6 +84,9 @@ def __getattr__(name):
     if name == "Microphone":
         from ansylab_microphone import Microphone
         return Microphone
+    if name in ("Bluetooth", "BluetoothSerial", "Ble", "BleUart"):
+        import ansylab_bluetooth
+        return getattr(ansylab_bluetooth, name)
     raise AttributeError("module 'ansylab' has no attribute %r" % name)
 
 

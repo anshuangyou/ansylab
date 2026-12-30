@@ -35,6 +35,7 @@ object PyBridge {
         try {
             SpeakerOutput.endSession(sessionGen())
             MicrophoneInput.endSession(sessionGen(), true)
+            BluetoothHub.endSession(sessionGen(), true)
         } finally {
             bindings.leave()
         }
@@ -128,6 +129,131 @@ object PyBridge {
         val ctx = activityRef?.get() ?: return "unavailable"
         return ctx.ensureRecordPermission(timeoutMs.coerceAtLeast(0).toLong())
     }
+
+    @JvmStatic
+    fun ensureBluetoothPermissions(needScan: Boolean, timeoutMs: Int): String {
+        val ctx = activityRef?.get() ?: return "unavailable"
+        return ctx.ensureBluetoothPermissions(needScan, timeoutMs.coerceAtLeast(0).toLong())
+    }
+
+    // ------------------------------------------------------------------ 蓝牙
+
+    @JvmStatic
+    fun bluetoothAvailable(): Boolean {
+        val ctx = activityRef?.get() ?: return false
+        return BluetoothHub.available(ctx)
+    }
+
+    @JvmStatic
+    fun bluetoothEnabled(): Boolean {
+        val ctx = activityRef?.get() ?: return false
+        return ctx.isBluetoothEnabled()
+    }
+
+    @JvmStatic
+    fun ensureBluetoothEnabled(timeoutMs: Int): String {
+        val ctx = activityRef?.get() ?: return "unavailable"
+        return ctx.ensureBluetoothEnabled(timeoutMs.coerceAtLeast(0).toLong())
+    }
+
+    @JvmStatic
+    fun bluetoothList(): String {
+        val ctx = activityRef?.get() ?: return "[]"
+        return BluetoothHub.listBonded(ctx)
+    }
+
+    @JvmStatic
+    fun bluetoothScan(generation: Int, durationMs: Int, serviceUuidsJson: String, namePrefix: String): String {
+        val ctx = activityRef?.get() ?: return "[]"
+        return BluetoothHub.scan(ctx, generation, durationMs, serviceUuidsJson, namePrefix)
+    }
+
+    @JvmStatic
+    fun bluetoothPair(generation: Int, address: String, timeoutMs: Int): String {
+        val ctx = activityRef?.get() ?: return "页面不可用"
+        return BluetoothHub.pair(ctx, generation, address, timeoutMs)
+    }
+
+    @JvmStatic
+    fun bluetoothOpenClassic(
+        generation: Int,
+        address: String,
+        uuid: String,
+        secure: Boolean,
+        timeoutMs: Int,
+    ): String {
+        val ctx = activityRef?.get() ?: return "页面不可用"
+        return BluetoothHub.openClassic(ctx, generation, address, uuid, secure, timeoutMs)
+    }
+
+    @JvmStatic
+    fun bluetoothCloseClassic() = BluetoothHub.closeClassic()
+
+    @JvmStatic
+    fun bluetoothClassicActive(): Boolean = BluetoothHub.classicActive()
+
+    @JvmStatic
+    fun bluetoothClassicConnected(): Boolean = BluetoothHub.classicConnected()
+
+    @JvmStatic
+    fun bluetoothClassicError(): String = BluetoothHub.classicError()
+
+    @JvmStatic
+    fun bluetoothClassicWrite(data: ByteArray): String = BluetoothHub.classicWrite(data)
+
+    @JvmStatic
+    fun bluetoothClassicRead(maxBytes: Int, timeoutMs: Int): ByteArray =
+        BluetoothHub.classicRead(maxBytes, timeoutMs)
+
+    @JvmStatic
+    fun bluetoothClassicAvailable(): Int = BluetoothHub.classicAvailable()
+
+    @JvmStatic
+    fun bluetoothClassicStats(): String = BluetoothHub.classicStats()
+
+    @JvmStatic
+    fun bluetoothOpenBle(generation: Int, address: String, timeoutMs: Int): String {
+        val ctx = activityRef?.get() ?: return "页面不可用"
+        return BluetoothHub.openBle(ctx, generation, address, timeoutMs)
+    }
+
+    @JvmStatic
+    fun bluetoothCloseBle() = BluetoothHub.closeBle()
+
+    @JvmStatic
+    fun bluetoothBleActive(): Boolean = BluetoothHub.bleActive()
+
+    @JvmStatic
+    fun bluetoothBleConnected(): Boolean = BluetoothHub.bleConnected()
+
+    @JvmStatic
+    fun bluetoothBleError(): String = BluetoothHub.bleError()
+
+    @JvmStatic
+    fun bluetoothBleServices(): String = BluetoothHub.bleServices()
+
+    @JvmStatic
+    fun bluetoothBleRead(uuid: String, timeoutMs: Int): ByteArray? =
+        BluetoothHub.bleRead(uuid, timeoutMs)
+
+    @JvmStatic
+    fun bluetoothBleWrite(uuid: String, data: ByteArray, response: Boolean, timeoutMs: Int): String =
+        BluetoothHub.bleWrite(uuid, data, response, timeoutMs)
+
+    @JvmStatic
+    fun bluetoothBleSubscribe(uuid: String, enable: Boolean, timeoutMs: Int): String =
+        BluetoothHub.bleSubscribe(uuid, enable, timeoutMs)
+
+    @JvmStatic
+    fun bluetoothBleRecv(uuid: String, maxBytes: Int, timeoutMs: Int): ByteArray =
+        BluetoothHub.bleRecv(uuid, maxBytes, timeoutMs)
+
+    @JvmStatic
+    fun bluetoothBleMtu(): Int = BluetoothHub.bleMtu()
+
+    @JvmStatic
+    fun bluetoothBleRequestMtu(mtu: Int, timeoutMs: Int): String =
+        BluetoothHub.bleRequestMtu(mtu, timeoutMs)
 
     // ------------------------------------------------------------------ 显示
 
@@ -878,6 +1004,7 @@ object PyBridge {
         // 脚本可能阻塞在第三方库中。立即取消当前会话的音频，异步释放播放器。
         SpeakerOutput.endSession(sessionGen())
         MicrophoneInput.endSession(sessionGen(), false)
+        BluetoothHub.endSession(sessionGen(), false)
     }
 
     /** 开新会话：清掉停止标志并换一个代号，返回给脚本记住。 */
